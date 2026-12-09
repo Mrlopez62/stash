@@ -807,10 +807,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     contents.unreadable
                 );
             }
-            // Entries from before the log was encrypted: seal them now.
-            if contents.plain > 0
-                && let Err(e) =
-                    audit::rewrite(&log, None, &stash_core::crypto::x25519_public(&secret))
+            // Entries from before the log was encrypted, or sealed before
+            // it was post-quantum: seal them to the hybrid key now.
+            if contents.plain + contents.classic > 0
+                && let Err(e) = audit::rewrite(&log, None, &secret)
             {
                 eprintln!("stash: warning: could not encrypt older audit entries ({e:#})");
             }
@@ -1009,6 +1009,14 @@ fn touch_id(action: TouchIdAction, path: &Path) -> Result<()> {
                 "no"
             };
             println!("Touch ID unlock on: {enabled}");
+            if touchid::is_enrolled(path) {
+                let protection = if touchid::is_post_quantum(path) {
+                    "post-quantum (Secure Enclave P-256 + ML-KEM-768)"
+                } else {
+                    "P-256 only (moved to post-quantum at the next Touch ID unlock on macOS 26 or later)"
+                };
+                println!("Touch ID keys: {protection}");
+            }
         }
     }
     Ok(())
@@ -1241,10 +1249,7 @@ fn after_new_keys(path: &Path, vault: &Vault, old_audit: &[u8; 32]) {
     let resealed = vault
         .audit_secret()
         .map_err(anyhow::Error::from)
-        .and_then(|new| {
-            let public = stash_core::crypto::x25519_public(&new);
-            audit::rewrite(&audit::path_for(path), Some(old_audit), &public)
-        });
+        .and_then(|new| audit::rewrite(&audit::path_for(path), Some(old_audit), &new));
     if let Err(e) = resealed {
         eprintln!("stash: warning: could not move the audit log to the new keys ({e:#})");
     }

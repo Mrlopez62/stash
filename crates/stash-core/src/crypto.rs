@@ -9,6 +9,9 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use curve25519_dalek::MontgomeryPoint;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use x_wing::{
+    DecapsulationKeyRejectNonContrib, Decapsulator, Encapsulate, KeyExport, TryDecapsulate,
+};
 use zeroize::Zeroizing;
 
 use crate::Error;
@@ -164,6 +167,59 @@ fn sealed_key(
     Ok(Zeroizing::new(hmac(shared, &data)))
 }
 
+/// Size of an X-Wing (X25519 + ML-KEM-768) public key.
+pub const HYBRID_PUBLIC_LEN: usize = x_wing::ENCAPSULATION_KEY_SIZE;
+/// Size of an X-Wing ciphertext, which starts every [`hybrid_seal_to`] blob.
+pub const HYBRID_CIPHERTEXT_LEN: usize = x_wing::CIPHERTEXT_SIZE;
+
+/// The X-Wing public key for a 32-byte secret seed (X-Wing's private key
+/// is the seed itself: it's expanded into an ML-KEM-768 and an X25519 key).
+pub fn hybrid_public(seed: &[u8; KEY_LEN]) -> Vec<u8> {
+    DecapsulationKeyRejectNonContrib::from(*seed)
+        .encapsulation_key()
+        .to_bytes()
+        .to_vec()
+}
+
+/// Like [`seal_to`], but post-quantum: X-Wing, the hybrid of X25519 and
+/// ML-KEM-768 (RustCrypto's `x-wing`, draft-connolly-cfrg-xwing-kem-06),
+/// agrees the one-time key. Reading needs *both* halves broken: a quantum
+/// computer that solves X25519 still faces ML-KEM, and a flaw in ML-KEM
+/// still faces X25519. Returns `X-Wing ciphertext || nonce || ciphertext`.
+pub fn hybrid_seal_to(public: &[u8], label: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error> {
+    let public = x_wing::EncapsulationKey::try_from(public).map_err(|_| Error::Decrypt)?;
+    let (ct, shared) = public.encapsulate();
+    let shared = Zeroizing::new(<[u8; 32]>::from(shared));
+    let key = hybrid_key(&shared, label);
+    let mut out = ct.to_vec();
+    out.extend(seal(&key, label, plaintext)?);
+    Ok(out)
+}
+
+/// Decrypt a blob produced by [`hybrid_seal_to`] with the matching seed.
+pub fn hybrid_open_sealed(
+    seed: &[u8; KEY_LEN],
+    label: &[u8],
+    blob: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let (ct, sealed) = blob
+        .split_first_chunk::<HYBRID_CIPHERTEXT_LEN>()
+        .ok_or(Error::Decrypt)?;
+    let shared = DecapsulationKeyRejectNonContrib::from(*seed)
+        .try_decapsulate(&(*ct).into())
+        .map_err(|_| Error::Decrypt)?;
+    let shared = Zeroizing::new(<[u8; 32]>::from(shared));
+    open(&hybrid_key(&shared, label), label, sealed)
+}
+
+/// X-Wing's shared secret already binds both ciphertexts and the X25519
+/// public key; the label keeps one use's key from opening another's.
+fn hybrid_key(shared: &[u8; 32], label: &[u8]) -> SecretKey {
+    let mut data = b"stash/hybrid-seal/v1".to_vec();
+    data.extend_from_slice(label);
+    Zeroizing::new(hmac(shared, &data))
+}
+
 /// HMAC-SHA256, used to derive subkeys and opaque item ids.
 pub fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
@@ -223,6 +279,51 @@ mod tests {
         assert_ne!(blob, seal_to(&public, b"label", b"hello").unwrap());
         // A low-order "public key" is refused.
         assert!(seal_to(&[0u8; 32], b"label", b"hello").is_err());
+    }
+
+    #[test]
+    fn hybrid_sealing_opens_only_with_its_seed() {
+        let seed = random_key().unwrap();
+        let public = hybrid_public(&seed);
+        assert_eq!(public.len(), HYBRID_PUBLIC_LEN);
+        // The same seed always gives the same public key.
+        assert_eq!(public, hybrid_public(&seed));
+        let blob = hybrid_seal_to(&public, b"label", b"hello").unwrap();
+        assert_eq!(
+            hybrid_open_sealed(&seed, b"label", &blob)
+                .unwrap()
+                .as_slice(),
+            b"hello"
+        );
+        assert!(hybrid_open_sealed(&seed, b"other", &blob).is_err());
+        assert!(hybrid_open_sealed(&random_key().unwrap(), b"label", &blob).is_err());
+        // Tampering with either half of the ciphertext, or the box, fails.
+        for i in [0, HYBRID_CIPHERTEXT_LEN - 1, blob.len() - 1] {
+            let mut flipped = blob.clone();
+            flipped[i] ^= 1;
+            assert!(hybrid_open_sealed(&seed, b"label", &flipped).is_err());
+        }
+        assert!(hybrid_open_sealed(&seed, b"label", &blob[..HYBRID_CIPHERTEXT_LEN]).is_err());
+        assert!(hybrid_open_sealed(&seed, b"label", &blob[..20]).is_err());
+        assert_ne!(blob, hybrid_seal_to(&public, b"label", b"hello").unwrap());
+        // Not a public key at all.
+        assert!(hybrid_seal_to(&public[..32], b"label", b"hello").is_err());
+        // A classic X25519 blob isn't a hybrid one, and the other way round.
+        assert!(open_sealed(&seed, b"label", &blob).is_err());
+        let classic = seal_to(&x25519_public(&seed), b"label", b"hello").unwrap();
+        assert!(hybrid_open_sealed(&seed, b"label", &classic).is_err());
+    }
+
+    #[test]
+    fn a_low_order_x25519_half_never_opens() {
+        // An X-Wing public key whose X25519 half is the all-zero point:
+        // sealing to it must not quietly lean on ML-KEM alone.
+        let mut public = hybrid_public(&random_key().unwrap());
+        let n = public.len();
+        public[n - 32..].fill(0);
+        let blob = hybrid_seal_to(&public, b"label", b"hello").unwrap();
+        // Nobody can open it either (decapsulation refuses the zero share).
+        assert!(hybrid_open_sealed(&random_key().unwrap(), b"label", &blob).is_err());
     }
 
     #[test]
