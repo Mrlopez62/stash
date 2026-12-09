@@ -2,6 +2,15 @@
 
 All notable changes to stash. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/) (pre-1.0: minor versions may change behavior).
 
+## [Unreleased]
+
+### Security
+- **Post-quantum protection where stash uses public-key encryption**, so copies taken today can't be read by a future quantum computer. Each uses a hybrid that keeps the classical algorithm, so breaking it needs both broken. See `docs/design/post-quantum.md`.
+  - **The audit log** is sealed with X-Wing (X25519 + ML-KEM-768). Older entries still open, and `stash audit` reseals them.
+  - **Touch ID** (macOS 26 or later) wraps the vault's keys under both a P-256 and an ML-KEM-768 Secure Enclave key. Existing Touch ID data moves over after your next Touch ID unlock, without an extra prompt. `stash touchid status` shows which kind you have.
+  - **Face ID on the iPhone** (iOS 26 or later) works the same way, and moves over after your next Face ID unlock.
+- The vault format doesn't change: it was already all symmetric (Argon2id, 256-bit XChaCha20-Poly1305), which stays secure. SSH keys stay Ed25519, which is what servers and forges accept today.
+
 ## [0.19.0] - 2026-11-03
 
 ### Added

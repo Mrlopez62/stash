@@ -227,6 +227,11 @@ final class PhoneModel: ObservableObject {
             unlockFromLockMark = false
             let keys = try await FaceIDKeys.unlock(reason: "Unlock your vault")
             await open { try VaultCore.open(path: Self.vaultURL, keys: keys) }
+            // They opened the vault: move them to post-quantum protection
+            // if they're older (best effort; the old file keeps working).
+            if core != nil, FaceIDKeys.needsUpgrade {
+                try? FaceIDKeys.enroll(keys)
+            }
         } catch is CancellationError {
         } catch {
             faceIDEnrolled = FaceIDKeys.enrolled

@@ -233,7 +233,9 @@ fn touch_id_status_and_disable() {
         .args(["touchid", "status"])
         .assert()
         .success()
-        .stdout("Touch ID available: yes\nTouch ID unlock on: yes\n");
+        .stdout(predicate::str::starts_with(
+            "Touch ID available: yes\nTouch ID unlock on: yes\nTouch ID keys: P-256 only",
+        ));
     stash_interactive(&dir, &helper)
         .args(["touchid", "disable"])
         .assert()
