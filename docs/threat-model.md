@@ -1,6 +1,6 @@
 # Threat model
 
-This document covers what stash protects against, how it does it, and what it doesn't protect against. It describes **v0.12**: an encrypted vault file (format 3), the CLI, Touch ID unlock, sessions scoped to your shell, `stash run` / `stash inject`, the MCP server for AI agents, the SSH agent, the Mac app, and browser autofill.
+This document covers what stash protects against, how it does it, and what it doesn't protect against. It describes **v0.20**: an encrypted vault file (format 3), the CLI, Touch ID unlock, sessions scoped to your shell, `stash run` / `stash inject`, the MCP server for AI agents, the SSH agent, the Mac app, and browser autofill.
 
 ## What we protect
 
@@ -41,6 +41,7 @@ The vault is a single SQLite file, `~/.stash/vault.db` by default.
 | Other user accounts on the same Mac | ✅ | File permissions keep them out. |
 | Secrets left lying around in memory | Partial | Keys, passwords, and values are wiped when they're no longer needed (`zeroize`), including card numbers during validation. But temporary copies made by the OS, the terminal, JSON parsing, or growing buffers can't all be guaranteed wiped. |
 | Weak master password | Partial | stash requires at least 8 characters and Argon2id slows guessing down. A short password can still be cracked offline. Use a long passphrase. |
+| A future quantum computer reading a copy taken today ("harvest now, decrypt later") | ✅ / Partial | See "Quantum computers" below. The vault itself is symmetric (256-bit keys, Argon2id), which stays secure. The audit log, Touch ID and Face ID data are hybrid post-quantum (since v0.20, on macOS/iOS 26 or later for Touch ID and Face ID). |
 
 ## Programs running as you (including AI agents)
 
@@ -75,15 +76,16 @@ What stays possible for a program running as you, and how to limit it:
 
 `stash touchid enable` asks for the master password once. Then the `stash-touchid` helper:
 
-1. creates a P-256 key **inside the Secure Enclave**, with the access control `privateKeyUsage + biometryCurrentSet`
-2. encrypts the vault's two keys (main and sensitive) to that key: an ephemeral ECDH key exchange, HKDF-SHA256, and ChaCha20-Poly1305
-3. saves the result as `<vault>.touchid` (mode `0600`). The file holds the encrypted keys and an encrypted handle to the Secure Enclave key, which is useless on any other Mac.
+1. creates a P-256 key **inside the Secure Enclave**, with the access control `privateKeyUsage + biometryCurrentSet`, and, on macOS 26 or later, an **ML-KEM-768** Secure Enclave key with the same access control
+2. encrypts the vault's two keys (main and sensitive) to them: an ephemeral ECDH key exchange plus an ML-KEM encapsulation, both secrets through HKDF-SHA256, then ChaCha20-Poly1305. Reading the keys needs *both* Secure Enclave keys, so breaking P-256 (with a quantum computer, say) isn't enough. Before macOS 26 it's P-256 alone (version 1 data), and version 1 data is rewrapped as version 2 after the next Touch ID unlock on a Mac that can. `stash touchid status` shows which you have.
+3. saves the result as `<vault>.touchid` (mode `0600`). The file holds the encrypted keys and encrypted handles to the Secure Enclave keys, which are useless on any other Mac.
 
 To unlock, the helper asks for a fingerprint and then has the Secure Enclave do the key exchange. The keys are passed back to `stash` over a pipe, never as a command-line argument. Before using them, `stash` checks each against the vault's check values, so a stale or swapped `.touchid` file is rejected. Every fingerprint recovers both keys, but only the main key ever goes to a session: whenever a card, bank account, or SSH key is used, it's from a fresh fingerprint. The helper refuses to attach debuggers.
 
 | Threat | Protected? | How |
 |---|---|---|
 | Someone copies `vault.db` and `vault.db.touchid` to another machine | ✅ | The Secure Enclave key can't leave this Mac's chip, so the `.touchid` file is useless elsewhere. They're left with the master-password protection described above. |
+| ...and keeps the copy until quantum computers can break P-256 | ✅ version 2, Partial version 1 | Version 2 data also needs the ML-KEM-768 key. Version 1 data doesn't store the Secure Enclave's public key, which an attacker would need, but stash doesn't rely on that. |
 | Someone with your unlocked Mac but not your finger | ✅ | The Secure Enclave won't use the key without a fingerprint match. |
 | Someone enrolls their own fingerprint on your Mac | ✅ | `biometryCurrentSet` makes the key unusable after any fingerprint change. Run `stash touchid enable` again (with the master password). |
 | Malware running as your user calling the helper directly | ✅ | The helper serves only the `stash` installed next to it (checked from the kernel's view of who started it). |
@@ -150,7 +152,7 @@ The iPhone holds a separate vault with your cards and bank accounts, written by 
 
 - **Same vault format and code.** It's a normal vault (Argon2id, sealed items, the separate sensitive key, tamper detection), opened by the same Rust code through `crates/stash-ffi`. Its password is chosen for the phone and needn't be your master password.
 - **Less to lose, by your choice.** A lost or seized phone holds no notes or SSH keys. An export copies only standard fields, never notes, custom fields, or a login's previous password. The phone holds logins only if you added them there or exported with `--logins`; those include their 2FA secrets, so anyone who gets past the vault's password or Face ID has both factors for those sites. Passwords stay hidden until revealed, and the app never reads a 2FA secret back: it asks the core for the current code.
-- **Face ID.** It's your choice: after a password unlock stash asks once, and saying no, or turning it off in Settings, sticks. If you say yes, the vault's two keys are encrypted to a Secure Enclave key that works only after a Face ID match on that iPhone (`biometryCurrentSet`), the same scheme as Touch ID on the Mac. Adding or removing a face makes the saved keys unusable and turns Face ID off; it stays off, like one you turned off yourself, until you turn it back on from the unlocked app. A password unlock never turns it back on. The encrypted keys and the vault live in the app's private storage with complete file protection (unreadable while the phone is locked), and are left out of iCloud and computer backups, where only the vault's password would protect them. A new phone gets a new export.
+- **Face ID.** It's your choice: after a password unlock stash asks once, and saying no, or turning it off in Settings, sticks. If you say yes, the vault's two keys are encrypted to Secure Enclave keys that work only after a Face ID match on that iPhone (`biometryCurrentSet`), the same scheme as Touch ID on the Mac: P-256 and ML-KEM-768 on iOS 26 or later, P-256 alone before (rewrapped after the next Face ID unlock once the phone can). Adding or removing a face makes the saved keys unusable and turns Face ID off; it stays off, like one you turned off yourself, until you turn it back on from the unlocked app. A password unlock never turns it back on. The encrypted keys and the vault live in the app's private storage with complete file protection (unreadable while the phone is locked), and are left out of iCloud and computer backups, where only the vault's password would protect them. A new phone gets a new export.
 - **Camera.** It's on only while the 2FA scanner is open. The app reads one code from the live picture, keeps no images, and has no network code, so the 2FA key stays in the vault. A scanned code goes through the core's checks like a typed one.
 - **Values on demand.** The list and card faces show only the brand and last four digits; each number, security code, or account number is decrypted when you tap to see or copy it, and hidden again after 30 seconds.
 - **Clipboard.** Copies are local-only (no Universal Clipboard) and expire after a minute. Any app in the foreground can read the clipboard while a value is on it; iOS shows a paste notice when one does.
@@ -172,7 +174,8 @@ The iPhone holds a separate vault with your cards and bank accounts, written by 
 
 `audit.log` (mode `0600`, next to the vault) records requests from AI agents (`stash mcp`), the browser (`stash native-host`), and SSH clients (`stash ssh-agent`): who asked, the tool, secret names, sites, commands, and outcomes, never values.
 
-- **Each entry is encrypted to the vault.** Entries are sealed to an X25519 public key (an ephemeral key per entry, then XChaCha20-Poly1305). The secret key is derived from the vault's main key (`stash/v3/audit-key`), so only an unlocked vault reads the log (`stash audit`). Processes that are locked can still write, because writing needs only the public key.
+- **Each entry is encrypted to the vault.** Entries are sealed to an **X-Wing** public key (X25519 + ML-KEM-768, a fresh encapsulation per entry, then XChaCha20-Poly1305), so a copy of the log stays unreadable even to a future quantum computer. The secret key is derived from the vault's main key (`stash/v3/audit-key`, and the X-Wing seed from that), so only an unlocked vault reads the log (`stash audit`). Processes that are locked can still write, because writing needs only the public key.
+- **Older entries** (before v0.20) were sealed to X25519 alone. They still open, and `stash audit` reseals them to the hybrid key. Copies of the log taken before that stay X25519-only. A stash older than v0.20 still writes X25519 entries; the next `stash audit` moves them.
 - **The public key is published in the vault file** by every unlock, which also puts it back if it was replaced. Long-lived processes (the MCP server, the browser host, the SSH agent) seal to the key they derived themselves at their last unlock, so swapping the published key doesn't affect them. A program running as you could swap it for other writers between unlocks so that their entries are sealed to its own key; those entries then show up in `stash audit` as unreadable, and the next unlock repairs the key.
 - **Before the first unlock** with v0.14, there's no public key yet, so an entry keeps only who asked, the tool, and the outcome.
 - **Older plain-text entries** are read, then encrypted, by `stash audit`. `stash passwd` and `stash rekey` re-encrypt the history to the new keys.
@@ -289,6 +292,20 @@ The browser extension fills pages; the vault and every rule stay in `stash nativ
 
 **Idle locks** in the Mac app, `stash mcp`, the SSH agent, and the browser bridge are checked when the next request arrives: the main key stays in that process's memory until then (never the sensitive key, which each of them forgets right after use).
 
+## Quantum computers
+
+None exists today that can break the public-key algorithms stash uses. But anything encrypted to a public key can be copied now and read once one does ("harvest now, decrypt later"), and NSA and NIST now urge moving to post-quantum algorithms quickly. stash's approach is in [design/post-quantum.md](design/post-quantum.md). In short:
+
+| Part | Algorithm | Against a future quantum computer |
+|---|---|---|
+| Vault, phone export | Argon2id, XChaCha20-Poly1305 (256-bit keys), HMAC-SHA256 | ✅ Symmetric. Grover's algorithm at most halves the key strength, leaving ~128 bits. |
+| Audit log | X-Wing (X25519 + ML-KEM-768) | ✅ Hybrid: needs both broken. Entries from before v0.20 are resealed by `stash audit`. |
+| Touch ID, Face ID | Secure Enclave P-256 + ML-KEM-768 | ✅ on macOS/iOS 26 or later. Partial before (P-256 only). |
+| SSH keys | Ed25519 | ❌ for future forgery: once quantum computers exist, a published public key could be used to forge signatures. Nothing can be decrypted from a past signature. stash stays on Ed25519 until forges and servers accept a post-quantum type (OpenSSH's `ssh-mldsa44-ed25519` is experimental). Session encryption is your `ssh` client's job; OpenSSH 10 uses hybrid ML-KEM by default. |
+| Local channels (sessions, the app, the browser bridge, MCP) | No cryptography; OS permissions and process checks | Not affected. |
+
+**ML-KEM is never used alone.** Research published in late 2026 lowered confidence in structured lattices in the long run (no practical attack), so every post-quantum use in stash keeps the classical algorithm alongside it.
+
 ## Planned features and their open questions
 
 - **Repeated approvals:** a prompt for every agent request is safe but can get tiring. A future option may let you approve one exact command for a few minutes.
@@ -296,3 +313,4 @@ The browser extension fills pages; the vault and every rule stay in `stash nativ
 - **Linux:** there's no Touch ID equivalent yet, so `stash mcp`, SSH agent, and browser autofill approvals only work on macOS for now.
 - **SSH approvals for a while:** a prompt per signature is the safe default. A future option may approve one key for one program for a few minutes, as 1Password does.
 - **More SSH key types:** RSA and ECDSA keys aren't supported yet; Ed25519 is what GitHub, GitLab, and `ssh-keygen` recommend.
+- **Post-quantum SSH keys:** once forges and servers accept a post-quantum or composite signature type (such as OpenSSH's experimental `ssh-mldsa44-ed25519@openssh.com`), stash can generate and sign with it next to Ed25519.

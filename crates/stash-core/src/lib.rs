@@ -19,6 +19,6 @@ pub use crypto::KdfParams;
 pub use error::Error;
 pub use item::{Field, FieldKind, Item, Kind};
 pub use name::validate_name;
-pub use vault::Vault;
+pub use vault::{AuditPublicKey, Vault, audit_hybrid_seed};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

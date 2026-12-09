@@ -3,10 +3,15 @@
 //! records who asked, for what, which secret *names*, and what happened. It
 //! never records values.
 //!
-//! Each line is sealed to the vault's audit public key (X25519, see
+//! Each line is sealed to the vault's audit public key (see
 //! `Vault::audit_public_key`), so processes can add to the log while the
 //! vault is locked, but reading it takes an unlocked vault: the names of
 //! your secrets and the sites you fill aren't left in plain text.
+//!
+//! Since v0.20 that key is X-Wing (X25519 + ML-KEM-768), so a copy of the
+//! log taken today can't be read later with a quantum computer. Lines
+//! sealed to the older X25519-only key still open, and are resealed to the
+//! hybrid key by the next `stash audit` (or new keys).
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
@@ -17,7 +22,7 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
-use stash_core::{Vault, crypto};
+use stash_core::{AuditPublicKey, Vault, audit_hybrid_seed, crypto};
 
 use crate::filelock;
 
@@ -62,7 +67,7 @@ pub struct Log {
     vault: PathBuf,
     /// The public key derived at this process's last unlock (see
     /// [`Log::pin`]).
-    pinned: Option<[u8; 32]>,
+    pinned: Option<AuditPublicKey>,
 }
 
 impl Log {
@@ -71,7 +76,7 @@ impl Log {
     /// swap. Long-lived processes call this after each unlock.
     pub fn pin(&mut self, vault: &Vault) {
         if let Ok(secret) = vault.audit_secret() {
-            self.pinned = Some(crypto::x25519_public(&secret));
+            self.pinned = Some(AuditPublicKey::from_secret(&secret));
         }
     }
 
@@ -95,6 +100,7 @@ pub fn path_for(vault: &Path) -> Log {
 pub fn record(log: &Log, event: &Event) -> Result<()> {
     let public = log
         .pinned
+        .clone()
         .or_else(|| Vault::audit_public_key(&log.vault).ok().flatten());
     let line = match public {
         Some(public) => seal(&public, event)?,
@@ -112,9 +118,14 @@ pub fn record(log: &Log, event: &Event) -> Result<()> {
     Ok(())
 }
 
-fn seal(public: &[u8; 32], event: &Event) -> Result<Vec<u8>> {
+/// Sealed to the hybrid key when there is one; to the X25519 key only for
+/// a vault an older stash last unlocked.
+fn seal(public: &AuditPublicKey, event: &Event) -> Result<Vec<u8>> {
     let plain = zeroize::Zeroizing::new(serde_json::to_vec(event)?);
-    let sealed = crypto::seal_to(public, SEAL_LABEL, &plain)?;
+    let sealed = match &public.hybrid {
+        Some(hybrid) => crypto::hybrid_seal_to(hybrid, SEAL_LABEL, &plain)?,
+        None => crypto::seal_to(&public.classic, SEAL_LABEL, &plain)?,
+    };
     Ok(serde_json::to_vec(&Line::Sealed {
         sealed: BASE64.encode(sealed),
     })?)
@@ -129,6 +140,9 @@ pub struct Contents {
     pub unreadable: usize,
     /// Lines still in plain text (from before the log was encrypted).
     pub plain: usize,
+    /// Lines sealed only to the X25519 key (before v0.20, or by an older
+    /// stash since), which [`rewrite`] moves to the hybrid key.
+    pub classic: usize,
 }
 
 /// Read the log with an unlocked vault. Unparseable lines are skipped.
@@ -137,6 +151,7 @@ pub fn read(log: &Log, secret: &[u8; 32], limit: usize) -> Result<Contents> {
         events: Vec::new(),
         unreadable: 0,
         plain: 0,
+        classic: 0,
     };
     for line in lines(&log.file)? {
         match line {
@@ -145,7 +160,12 @@ pub fn read(log: &Log, secret: &[u8; 32], limit: usize) -> Result<Contents> {
                 contents.events.push(event);
             }
             Line::Sealed { sealed } => match open(secret, &sealed) {
-                Some(event) => contents.events.push(event),
+                Some((event, how)) => {
+                    if how == Sealing::Classic {
+                        contents.classic += 1;
+                    }
+                    contents.events.push(event);
+                }
                 None => contents.unreadable += 1,
             },
         }
@@ -168,29 +188,55 @@ fn lines(path: &Path) -> Result<Vec<Line>> {
         .collect())
 }
 
-fn open(secret: &[u8; 32], sealed: &str) -> Option<Event> {
-    let blob = BASE64.decode(sealed).ok()?;
-    let plain = crypto::open_sealed(secret, SEAL_LABEL, &blob).ok()?;
-    serde_json::from_slice(&plain).ok()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sealing {
+    Hybrid,
+    Classic,
 }
 
-/// Seal every line to `public`: plain-text lines from before the log was
-/// encrypted, and (with `old`) lines sealed to a vault's previous key, so
-/// `stash passwd` and `stash rekey` don't lose the history. Lines that
-/// can't be opened are kept as they are.
-pub fn rewrite(log: &Log, old: Option<&[u8; 32]>, public: &[u8; 32]) -> Result<()> {
+/// Open a line sealed either way. Lines don't say which: an older stash
+/// rewriting the log keeps lines it can't open as they are, but would drop
+/// any marker it doesn't know, so both are tried (hybrid first).
+fn open(secret: &[u8; 32], sealed: &str) -> Option<(Event, Sealing)> {
+    let blob = BASE64.decode(sealed).ok()?;
+    let (plain, how) = if blob.len() > crypto::HYBRID_CIPHERTEXT_LEN
+        && let Ok(plain) = crypto::hybrid_open_sealed(&audit_hybrid_seed(secret), SEAL_LABEL, &blob)
+    {
+        (plain, Sealing::Hybrid)
+    } else {
+        (
+            crypto::open_sealed(secret, SEAL_LABEL, &blob).ok()?,
+            Sealing::Classic,
+        )
+    };
+    Some((serde_json::from_slice(&plain).ok()?, how))
+}
+
+/// Seal every line to the hybrid key of `secret` (the vault's audit
+/// secret): plain-text lines from before the log was encrypted, lines
+/// sealed only to its X25519 key, and (with `old`) lines sealed to a
+/// vault's previous key, so `stash passwd` and `stash rekey` don't lose the
+/// history. Lines that can't be opened are kept as they are.
+pub fn rewrite(log: &Log, old: Option<&[u8; 32]>, secret: &[u8; 32]) -> Result<()> {
+    let public = AuditPublicKey::from_secret(secret);
     let guard = filelock::open_locked(&log.file)?;
     let mut out = Vec::new();
     let mut changed = false;
     for line in lines(&log.file)? {
         let event = match &line {
             Line::Plain(event) => Some(event.clone()),
-            Line::Sealed { sealed } => old.and_then(|old| open(old, sealed)),
+            Line::Sealed { sealed } => match open(secret, sealed) {
+                Some((_, Sealing::Hybrid)) => None,
+                Some((event, Sealing::Classic)) => Some(event),
+                None => old
+                    .and_then(|old| open(old, sealed))
+                    .map(|(event, _)| event),
+            },
         };
         let bytes = match event {
             Some(event) => {
                 changed = true;
-                seal(public, &event)?
+                seal(&public, &event)?
             }
             None => serde_json::to_vec(&line)?,
         };
@@ -317,7 +363,7 @@ mod tests {
             read.events,
             vec![event(3, "github/token"), event(4, "github/token")]
         );
-        assert_eq!((read.unreadable, read.plain), (0, 0));
+        assert_eq!((read.unreadable, read.plain, read.classic), (0, 0, 0));
         let other = Vault::create(
             &dir.path().join("other.db"),
             b"password",
@@ -349,8 +395,7 @@ mod tests {
         let secret = vault.audit_secret().unwrap();
         let before = read(&log, &secret, 10).unwrap();
         assert_eq!((before.events.len(), before.plain), (2, 1));
-        let public = crypto::x25519_public(&secret);
-        rewrite(&log, None, &public).unwrap();
+        rewrite(&log, None, &secret).unwrap();
         // Long enough that random base64 can't contain it by chance.
         assert!(
             !std::fs::read_to_string(log.file())
@@ -363,8 +408,68 @@ mod tests {
         vault.rekey(b"password", None).unwrap();
         let new = vault.audit_secret().unwrap();
         assert_eq!(read(&log, &new, 10).unwrap().unreadable, 2);
-        rewrite(&log, Some(&secret), &crypto::x25519_public(&new)).unwrap();
+        rewrite(&log, Some(&secret), &new).unwrap();
         assert_eq!(read(&log, &new, 10).unwrap().events, before.events);
+    }
+
+    #[test]
+    fn lines_are_sealed_post_quantum_and_old_x25519_lines_are_moved_over() {
+        let dir = TempDir::new().unwrap();
+        let mut vault = vault(&dir);
+        let log = path_for(vault.path());
+        let secret = vault.audit_secret().unwrap();
+
+        // Lines from stash before v0.20: sealed to the X25519 key alone.
+        let classic = AuditPublicKey {
+            classic: crypto::x25519_public(&secret),
+            hybrid: None,
+        };
+        let mut old = Vec::new();
+        for i in 0..2 {
+            old.extend(seal(&classic, &event(i, "github/token")).unwrap());
+            old.push(b'\n');
+        }
+        std::fs::write(log.file(), old).unwrap();
+        // A new line is hybrid: an X-Wing ciphertext leads it.
+        record(&log, &event(2, "github/token")).unwrap();
+        let last = std::fs::read_to_string(log.file()).unwrap();
+        let last: serde_json::Value = serde_json::from_str(last.lines().last().unwrap()).unwrap();
+        let blob = BASE64.decode(last["sealed"].as_str().unwrap()).unwrap();
+        assert!(blob.len() > crypto::HYBRID_CIPHERTEXT_LEN);
+        assert!(crypto::open_sealed(&secret, SEAL_LABEL, &blob).is_err());
+
+        let before = read(&log, &secret, 10).unwrap();
+        assert_eq!(before.events.len(), 3);
+        assert_eq!((before.classic, before.unreadable), (2, 0));
+
+        // `stash audit` reseals the old lines, and nothing is lost.
+        rewrite(&log, None, &secret).unwrap();
+        let after = read(&log, &secret, 10).unwrap();
+        assert_eq!(after.events, before.events);
+        assert_eq!((after.classic, after.unreadable), (0, 0));
+
+        // So do new keys.
+        vault.rekey(b"password", None).unwrap();
+        let new = vault.audit_secret().unwrap();
+        rewrite(&log, Some(&secret), &new).unwrap();
+        let moved = read(&log, &new, 10).unwrap();
+        assert_eq!(moved.events, before.events);
+        assert_eq!((moved.classic, moved.unreadable), (0, 0));
+    }
+
+    #[test]
+    fn an_older_stash_can_still_write_lines_that_open() {
+        let dir = TempDir::new().unwrap();
+        let vault = vault(&dir);
+        // The vault as stash before v0.20 leaves it: X25519 key only.
+        rusqlite::Connection::open(vault.path())
+            .unwrap()
+            .execute("DELETE FROM meta WHERE key = 'audit_hybrid_key'", [])
+            .unwrap();
+        let log = path_for(vault.path());
+        record(&log, &event(1, "github/token")).unwrap();
+        let read = read(&log, &vault.audit_secret().unwrap(), 10).unwrap();
+        assert_eq!((read.events.len(), read.classic), (1, 1));
     }
 
     #[test]
