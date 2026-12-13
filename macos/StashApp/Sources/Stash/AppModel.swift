@@ -225,6 +225,12 @@ final class AppModel: ObservableObject {
         flash("Copied 2FA code")
     }
 
+    /// One of a login's recovery codes, already revealed.
+    func copyRecoveryCode(_ code: String) {
+        Clipboard.copySecret(code)
+        flash("Copied recovery code · clears in \(Int(Clipboard.clearAfter))s")
+    }
+
     func copyPlain(_ value: String, label: String) {
         Clipboard.copy(value)
         flash("Copied \(label)")
@@ -382,7 +388,10 @@ final class MockBackend: VaultBackend {
                 .init(label: "password", kind: .concealed, value: nil),
                 .init(label: "website", kind: .url, value: summary.url),
             ]
-            if summary.hasOtp { fields.append(.init(label: "one-time password", kind: .otp, value: nil)) }
+            if summary.hasOtp {
+                fields.append(.init(label: "one-time password", kind: .otp, value: nil))
+                fields.append(.init(label: ItemText.recoveryCodes, kind: .concealed, value: nil))
+            }
         case .secret:
             fields = [.init(label: "value", kind: .concealed, value: nil)]
         case .note:
@@ -420,7 +429,8 @@ final class MockBackend: VaultBackend {
                      created: summary.updated, updated: summary.updated)
     }
     func reveal(_ name: String, field: String) async throws -> String {
-        field == "cvv" ? (name.contains("amex") ? "4321" : "123") : "correct-horse-battery"
+        if ItemText.isRecoveryCodes(field) { return "4f9c2-81bd7\na03e6-5c1f8\n77d2b-e940a" }
+        return field == "cvv" ? (name.contains("amex") ? "4321" : "123") : "correct-horse-battery"
     }
     func otp(_ name: String) async throws -> OTPCode { .init(code: "482913", remaining: 18, period: 30) }
     func otpLink(_ name: String) async throws -> OTPLink {

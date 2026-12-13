@@ -25,6 +25,11 @@ struct LoginFormView: View {
     @State private var removeOTP = false
     @State private var scanning = false
     @State private var scannedKey = false
+    @State private var recoveryCodes = ""
+    /// It has recovery codes already: only their count shows until you edit
+    /// them, and they're kept unless changed.
+    @State private var hasRecovery = false
+    @State private var editingRecovery = false
     @State private var nickname = ""
     @State private var error: String?
 
@@ -104,6 +109,37 @@ struct LoginFormView: View {
                 .listRowBackground(Color.surface)
 
                 Section {
+                    if hasRecovery && !editingRecovery {
+                        LabeledContent("Saved", value: ItemText.codeCount(recoveryCodes))
+                        Button("Edit Codes") { editingRecovery = true }
+                            .foregroundStyle(Color.ink)
+                        Button("Remove Codes", role: .destructive) {
+                            recoveryCodes = ""
+                            editingRecovery = true
+                        }
+                    } else {
+                        TextField("One code per line", text: $recoveryCodes, axis: .vertical)
+                            .font(.mono(16))
+                            .lineLimit(2...10)
+                            .keyboardType(.asciiCapable)
+                            .accessibilityLabel("Recovery codes")
+                        // The system's button: no "Allow Paste" question.
+                        PasteButton(payloadType: String.self) { pasted in
+                            Task { @MainActor in addCodes(pasted) }
+                        }
+                        // Its label is always white, so dark in both modes.
+                        .tint(Color(hex: 0x3A4250))
+                    }
+                } header: {
+                    Text("Recovery Codes")
+                } footer: {
+                    if !hasRecovery || editingRecovery {
+                        Text("Optional. The backup codes a site gives you when you turn on 2FA, for getting in without it.")
+                    }
+                }
+                .listRowBackground(Color.surface)
+
+                Section {
                     TextField(suggestedName, text: $nickname)
                 } header: {
                     Text("Nickname")
@@ -166,6 +202,8 @@ struct LoginFormView: View {
         website = saved["website"] ?? ""
         username = saved["username"] ?? ""
         password = saved["password"] ?? ""
+        recoveryCodes = saved.first { ItemText.isRecoveryCodes($0.key) }?.value ?? ""
+        hasRecovery = !recoveryCodes.isEmpty
         hasOTP = model.detail(editing.name)?.hasOTP ?? false
     }
 
@@ -177,6 +215,12 @@ struct LoginFormView: View {
         let label = ItemText.otpLabel(code)
         if nickname.isEmpty, let issuer = label.issuer { nickname = ItemText.slug(issuer) }
         if username.isEmpty, let account = label.account { username = account }
+    }
+
+    /// Pasted codes go after any already there.
+    private func addCodes(_ pasted: [String]) {
+        let codes = ([recoveryCodes] + pasted).flatMap(ItemText.codes(in:))
+        recoveryCodes = codes.joined(separator: "\n")
     }
 
     private func generate() {
@@ -196,6 +240,8 @@ struct LoginFormView: View {
         } else if removeOTP {
             fields["otp"] = ""
         }
+        // Left out, saved ones are kept; empty removes them.
+        if !hasRecovery || editingRecovery { fields["recovery_codes"] = recoveryCodes }
         do {
             if let editing {
                 onSaved(try model.updateItem(editing, fields: fields, folder: "logins", nickname: nickname))
