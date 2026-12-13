@@ -293,6 +293,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         check(label.issuer == "Git Hub" && label.account == "samus@example.com", "a 2FA QR code names its site and account")
         check(ItemText.otpLabel("otpauth://totp/Stash:me?secret=X").issuer == "Stash", "the site can come from the label")
         check(ItemText.otpLabel("https://example.com").issuer == nil, "anything else names nothing")
+        check(ItemText.codes(in: " 1234 5678 \r\n\n abcd-efgh\n") == ["1234 5678", "abcd-efgh"], "recovery codes are one per line, spaces kept")
+        check(ItemText.codeCount("a") == "1 code" && ItemText.codeCount("a\nb") == "2 codes", "and counted")
+        check(ItemText.isRecoveryCodes("Recovery-Codes") && !ItemText.isRecoveryCodes("recovery email"), "their label matches as in the core")
         check(CardNumberDisplay.typed("424242424242424") == "4242 4242 4242 424", "numbers group in fours as typed")
         check(CardNumberDisplay.typed("378282246310005") == "3782 822463 10005", "and 4-6-5 for American Express")
 
@@ -328,6 +331,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 .init(label: "password", kind: .concealed, value: "hunter2!"),
                 .init(label: "website", kind: .url, value: "https://github.com"),
                 .init(label: "one-time password", kind: .otp, value: "JBSWY3DPEHPK3PXP"),
+                .init(label: ItemText.recoveryCodes, kind: .concealed, value: "aaaa-1111\nbbbb-2222\n"),
             ], notes: "recovery codes"))
             let items = try await b.list()
             say("list: \(items.map { "\($0.name)[\($0.kind.rawValue) otp=\($0.hasOtp)]" })")
@@ -339,8 +343,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try await b.save(SaveRequest(name: "selftest/github", originalName: "selftest/github", kind: .login, fields: [
                 .init(label: "username", kind: .text, value: "hubot"),
                 .init(label: "password", kind: .concealed, value: nil),
+                .init(label: ItemText.recoveryCodes, kind: .concealed, value: nil),
             ], notes: nil))
             say("after edit, password kept: \(try await b.reveal("selftest/github", field: "password"))")
+            let codes = try await b.reveal("selftest/github", field: ItemText.recoveryCodes)
+            say("\(ItemText.codes(in: codes) == ["aaaa-1111", "bbbb-2222"] ? "" : "FAIL: ")after edit, recovery codes kept")
             say("generate: \(try await b.generate(length: 20, symbols: false).count) chars")
             try await b.delete("selftest/github")
             s = try await b.status()

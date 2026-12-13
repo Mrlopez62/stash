@@ -1021,6 +1021,49 @@ mod tests {
     }
 
     #[test]
+    fn recovery_codes_are_hidden_kept_replaced_and_removed() {
+        let mut f = Fixture::new();
+        let save = |f: &mut Fixture, from: Option<&str>, name: &str, codes: Option<Value>| {
+            let mut fields =
+                vec![json!({ "label": "password", "kind": "concealed", "value": "pw" })];
+            fields.extend(codes);
+            let mut params = json!({ "name": name, "kind": "login", "fields": fields });
+            if let Some(from) = from {
+                params["original_name"] = json!(from);
+            }
+            f.ok("save", params);
+        };
+        let reveal = |name: &str| json!({ "name": name, "field": "recovery codes" });
+
+        // Sent as plain text, they're still concealed, and tidied.
+        let typed = json!({ "label": "recovery codes", "kind": "text", "value": " aaaa 1111 \n\nbbbb-2222\n" });
+        save(&mut f, None, "github", Some(typed));
+        let item = f.ok("item", json!({ "name": "github" }));
+        assert_eq!(item["fields"][1]["kind"], "concealed");
+        assert!(item["fields"][1].get("value").is_none(), "{item}");
+        assert_eq!(
+            f.ok("reveal", reveal("github"))["value"],
+            "aaaa 1111\nbbbb-2222"
+        );
+
+        // Sent without a value, they're kept, through a rename too.
+        let kept = json!({ "label": "recovery codes", "kind": "concealed" });
+        save(&mut f, Some("github"), "work/github", Some(kept));
+        assert_eq!(
+            f.ok("reveal", reveal("work/github"))["value"],
+            "aaaa 1111\nbbbb-2222"
+        );
+
+        // A new list replaces them; leaving the field out removes them.
+        let fewer = json!({ "label": "recovery codes", "kind": "concealed", "value": "bbbb-2222" });
+        save(&mut f, Some("work/github"), "work/github", Some(fewer));
+        assert_eq!(f.ok("reveal", reveal("work/github"))["value"], "bbbb-2222");
+        save(&mut f, Some("work/github"), "work/github", None);
+        let (_, message) = f.err("reveal", reveal("work/github"));
+        assert!(message.contains("no field"), "{message}");
+    }
+
+    #[test]
     fn renames_and_refuses_clobbering() {
         let mut f = Fixture::new();
         f.github();

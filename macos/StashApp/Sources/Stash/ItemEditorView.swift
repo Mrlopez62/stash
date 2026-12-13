@@ -33,6 +33,11 @@ struct ItemEditorView: View {
     @ViewState private var otp = ""
     @ViewState private var hadOTP = false
     @ViewState private var removeOTP = false
+    @ViewState private var recoveryCodes = ""
+    /// The saved recovery codes' label; nil if there are none (or they were
+    /// removed here). They're kept unless changed, and loaded only to edit.
+    @ViewState private var storedRecovery: String?
+    @ViewState private var recoveryLoaded = false
     @ViewState private var notes = ""
     @ViewState private var notesLoaded = false
     @ViewState private var hadNotes = false
@@ -124,6 +129,7 @@ struct ItemEditorView: View {
                                     }
                                 }
                                 otpInput
+                                recoveryInput
                             }
                         }
                     }
@@ -496,6 +502,41 @@ struct ItemEditorView: View {
         }
     }
 
+    private var recoveryInput: some View {
+        LabeledInput(
+            storedRecovery == nil ? "Recovery codes (optional)" : "Recovery codes",
+            hint: storedRecovery != nil && !recoveryLoaded
+                ? nil : "The backup codes a site gives you with 2FA, one per line"
+        ) {
+            if let stored = storedRecovery, !recoveryLoaded {
+                HStack(spacing: 8) {
+                    Button {
+                        Task {
+                            // Left as they are if they can't be read.
+                            guard let codes = await model.reveal(stored) else { return }
+                            recoveryCodes = codes
+                            recoveryLoaded = true
+                        }
+                    } label: {
+                        Label("Edit recovery codes", systemImage: "eye")
+                    }
+                    .buttonStyle(SecondaryButtonStyle())
+                    IconButton("trash", help: "Remove recovery codes") { storedRecovery = nil }
+                }
+            } else {
+                TextEditor(text: $recoveryCodes)
+                    .font(.mono(13.5))
+                    .autocorrectionDisabled()
+                    .scrollContentBackground(.hidden)
+                    .padding(8)
+                    .frame(height: 84)
+                    .background(Color.surfaceRaised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.line))
+                    .accessibilityLabel("Recovery codes")
+            }
+        }
+    }
+
     /// Run a QR source and apply what it finds: the secret, plus a name and
     /// username for new items that don't have them yet.
     private func scan(_ source: () async throws -> OTPSetup?) async {
@@ -616,6 +657,8 @@ struct ItemEditorView: View {
                 case (.login, "website"): website = f.value ?? ""
                 case (.login, _) where f.kind == .otp && !hadOTP: hadOTP = true
                 case (.login, "password"): break
+                case (.login, _) where ItemText.isRecoveryCodes(f.label) && f.kind != .otp && storedRecovery == nil:
+                    storedRecovery = f.label
                 case (.secret, _) where i == 0: secretLabel = f.label
                 case (.card, "cardholder"): cardholder = f.value ?? ""
                 case (.card, "expiry"): expiry = f.value ?? ""
@@ -662,6 +705,11 @@ struct ItemEditorView: View {
             } else if hadOTP && !removeOTP {
                 fields.append(.init(label: "one-time password", kind: .otp, value: nil))
             }
+            if let stored = storedRecovery, !recoveryLoaded {
+                fields.append(.init(label: stored, kind: .concealed, value: nil))
+            } else if !ItemText.codes(in: recoveryCodes).isEmpty {
+                fields.append(.init(label: ItemText.recoveryCodes, kind: .concealed, value: recoveryCodes))
+            }
         case .secret:
             fields.append(.init(label: secretLabel, kind: .concealed, value: isNew ? secret : keepOrNew(secret)))
         case .card:
@@ -700,6 +748,7 @@ struct ItemEditorView: View {
         if await model.save(request) {
             secret = ""
             otp = ""
+            recoveryCodes = ""
             cardNumber = ""
             cvv = ""
             pin = ""

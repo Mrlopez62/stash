@@ -46,6 +46,7 @@ open ~/Applications/stash.app
 - **Menu bar icon.** Quick Access, lock and unlock, open stash.
 - **Set up 2FA from the QR code.** In a login's Two-factor field, choose **Scan QR**: stash reads the code straight off your screen, even from a window behind stash. You can also paste or drop a screenshot. It fills in the item's name and username from the code.
 - **Add a login's 2FA to your phone.** The QR button on the one-time password shows a code that Google Authenticator, Authy, or the iOS Passwords app can scan. It never shows the secret as text, and it closes itself after a minute.
+- **Recovery codes.** Paste a site's 2FA backup codes into a login, one per line. They stay hidden until you reveal them, and each has its own copy button.
 - **Touch ID unlock** and a built-in **password generator**. The app locks itself after 10 idle minutes.
 - **Safer copies.** They're marked concealed, so clipboard-history apps skip them. They stay on this Mac (no Universal Clipboard) and are cleared after 30 seconds.
 - **The same vault as the CLI.** Everything you add in the app works with `stash run`, `stash inject`, and the MCP server, and the other way round.
@@ -68,13 +69,13 @@ stash export --phone ~/Desktop/phone.stashvault   # asks for Touch ID, then a pa
 
 Then AirDrop `phone.stashvault` to your iPhone and open it in stash (or, in Finder, drop it on your iPhone under Files → stash), unlock it with the password you chose, and delete the file from your Desktop. stash then asks whether to use Face ID from now on, and you can change that in Settings.
 
-To bring your logins and their 2FA too, add `--logins` to the export. Exports copy only standard fields: never notes or custom fields.
+To bring your logins and their 2FA too, add `--logins` to the export. Exports never include notes, recovery codes, or custom fields.
 
 **No Mac vault to copy?** Tap **Skip** on the first screen, choose a password, and add your logins, cards, and bank accounts on the phone. That vault exists only on that iPhone: it isn't in iCloud or any backup, and nothing syncs it to your Mac.
 
 - **What it does:** shows your cards (with the same card face as the Mac app) and bank accounts, reveals a number or security code when you tap the eye, and copies values to the clipboard, where they stay on the phone (no Universal Clipboard) and clear after a minute. It locks as soon as you leave the app and hides itself in the app switcher. Settings (the gear) holds Face ID and replacing or removing the vault.
 - **A vault from your Mac is read-only:** to change something, change it on your Mac and export again; opening the new file replaces the old one. Syncing is planned.
-- **Logins** show their username and website, with the password hidden until you ask, and live 2FA codes. Set up 2FA by scanning a site's QR code or pasting its key. Copy them into the site or app: stash doesn't fill passwords on the iPhone yet.
+- **Logins** show their username and website, with the password hidden until you ask, and live 2FA codes. Set up 2FA by scanning a site's QR code or pasting its key, and keep its recovery codes in the same login. Copy them into the site or app: stash doesn't fill passwords on the iPhone yet.
 - **Card colors:** choose a color for any card. It's saved in the vault on the phone, and doesn't show on the Mac.
 - **A vault made on the phone** can have logins, cards, and bank accounts added, edited, and deleted there (swipe right on one to delete it). Opening a file from your Mac replaces it, after asking.
 - **Installing:** needs Xcode (free) and an Apple ID: sign in under Xcode → Settings → Accounts, plug in your iPhone, and turn on Developer Mode (Settings → Privacy & Security). With a free Apple ID, Apple lets the app open for 7 days at a time: run `./scripts/ios-install.sh` again to renew it; your cards stay on the phone. A paid developer account ($99/yr) makes it last a year.
@@ -323,7 +324,7 @@ claude mcp add stash -- stash mcp --allow 'github/*' --allow 'openai/*'
 
 | Option | What it does |
 |---|---|
-| `--allow <pattern>` | Only let agents touch matching items (`*` matches anything, repeatable). Anything else is refused before any prompt. An allowed login's fields are all reachable (`#username`, `#notes`, `#otp`), so keep anything an agent shouldn't see in a separate item |
+| `--allow <pattern>` | Only let agents touch matching items (`*` matches anything, repeatable). Anything else is refused before any prompt. An allowed login's fields are all reachable (`#username`, `#notes`, `#otp`, `#recovery-codes`), so keep anything an agent shouldn't see in a separate item |
 | `--allow-reveal` | Offer `request_secret`. Off by default; prefer `run_with_secrets` |
 | `--allow-payments` | Let agents use payment cards and bank accounts. Off by default; most agents never need them |
 | `--no-approval` | Skip the Touch ID approvals. Only for headless setups that use `STASH_PASSWORD` |

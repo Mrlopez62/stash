@@ -491,6 +491,9 @@ fn check_settable(item: &Item, label: &str) -> Result<()> {
         "token" | "secret" | "apikey" | "apisecret" | "privatekey" | "secretkey" | "accesskey"
         | "clientsecret" => Some("a separate secret item (`stash add <name>`)"),
         "otp" | "totp" | "2fa" | "code" | "onetimepassword" => Some("--otp"),
+        "recoverycodes" | "recoverycode" | "backupcodes" | "backupcode" => {
+            Some("the Mac app (Recovery codes, when editing a login)")
+        }
         "notes" | "note" => Some("--notes"),
         _ => None,
     };
@@ -552,7 +555,11 @@ pub fn show(vault: &Vault, name: &str, reveal: bool) -> Result<()> {
             }
             _ => field.value.clone(),
         });
-        writeln!(out, "  {:<width$}  {}", field.label, shown.as_str())?;
+        // Recovery codes are one per line: keep them in the value column.
+        for (i, line) in shown.split('\n').enumerate() {
+            let label = if i == 0 { field.label.as_str() } else { "" };
+            writeln!(out, "  {label:<width$}  {line}")?;
+        }
     }
     if !item.notes.is_empty() {
         if reveal {

@@ -250,6 +250,19 @@ struct FieldRow: View {
             } else {
                 Text("••• •••").font(.mono(19)).foregroundStyle(Color.inkTertiary)
             }
+        case .concealed where revealed != nil && ItemText.isRecoveryCodes(field.label):
+            // Each is used once, so each gets its own copy button.
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(ItemText.codes(in: revealed ?? "").enumerated()), id: \.offset) { _, code in
+                    HStack(spacing: 4) {
+                        Text(code)
+                            .font(.mono(13.5, weight: .medium))
+                            .foregroundStyle(Color.ink)
+                            .textSelection(.enabled)
+                        IconButton("doc.on.doc", help: "Copy this code") { model.copyRecoveryCode(code) }
+                    }
+                }
+            }
         case .concealed:
             Text(revealed ?? maskedPreview ?? concealedMask)
                 .font(.mono(13.5, weight: revealed == nil ? .regular : .medium))

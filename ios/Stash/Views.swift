@@ -120,7 +120,8 @@ struct WelcomeView: View {
             if let pw = SimHooks.createPassword {
                 await model.createVault(password: pw)
                 try? model.addItem(fields: ["kind": "login", "username": "samus@example.com", "password": "Sample-Only-Password1",
-                                            "website": "https://github.com", "otp": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"],
+                                            "website": "https://github.com", "otp": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+                                            "recovery_codes": "4f9c2-81bd7\na03e6-5c1f8\n77d2b-e940a"],
                                    folder: "logins", nickname: "", suggested: "github")
                 try? model.addItem(fields: ["kind": "card", "cardholder": "Samus Aran", "number": "4242424242424242",
                                                "expiry": "08/27", "cvv": "123", "billing_zip": "12345"],
