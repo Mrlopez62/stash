@@ -397,10 +397,46 @@ fn changing_a_secrets_value_or_making_it_a_login_keeps_its_notes() {
 }
 
 #[test]
+fn recovery_codes_show_one_per_line_and_can_be_referenced() {
+    let dir = init();
+    github(&dir);
+    // The apps add these, so put them in the vault directly.
+    let path = dir.path().join("vault.db");
+    let mut vault = stash_core::Vault::open(&path, PASSWORD.as_bytes()).unwrap();
+    let mut item = vault.item("github").unwrap();
+    item.set(
+        stash_core::item::RECOVERY_CODES,
+        stash_core::FieldKind::Concealed,
+        "aaaa-1111\nbbbb-2222",
+    );
+    vault.put("github", &item, true).unwrap();
+    drop(vault);
+
+    let hidden = out(&dir, &["show", "github"]);
+    assert!(hidden.contains("recovery codes"), "{hidden}");
+    assert!(!hidden.contains("aaaa-1111") && !hidden.contains("bbbb-2222"));
+
+    // Revealed, every code lines up in the value column.
+    let shown = out(&dir, &["show", "github", "--reveal"]);
+    let column = |code: &str| shown.lines().find_map(|l| l.find(code));
+    assert!(column("aaaa-1111").is_some(), "{shown}");
+    assert_eq!(column("aaaa-1111"), column("bbbb-2222"), "{shown}");
+
+    for name in ["recovery-codes", "recovery-code", "backup-codes"] {
+        assert_eq!(
+            out(&dir, &["get", &format!("stash://github#{name}")]),
+            "aaaa-1111\nbbbb-2222"
+        );
+    }
+    // The login itself still stands for its password.
+    assert_eq!(out(&dir, &["get", "github"]), "hunter2!");
+}
+
+#[test]
 fn set_refuses_labels_that_look_like_secrets() {
     let dir = init();
     github(&dir);
-    for label in ["token", "API key", "client_secret", "pin"] {
+    for label in ["token", "API key", "client_secret", "pin", "recovery codes"] {
         stash(&dir)
             .args(["edit", "github", "--set", &format!("{label}=leaked")])
             .assert()

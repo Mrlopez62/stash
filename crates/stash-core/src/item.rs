@@ -2,7 +2,8 @@
 //!
 //! - **secret**: one value (an API token, a key). The original kind, stored
 //!   in the original encoding so any bytes work.
-//! - **login**: username, password, website, optional 2FA, notes.
+//! - **login**: username, password, website, optional 2FA and recovery
+//!   codes, notes.
 //! - **note**: free text.
 //! - **card**: a payment card (number, expiry, security code, PIN).
 //! - **bank**: a bank account (routing and account numbers, IBAN, SWIFT).
@@ -161,6 +162,9 @@ pub const USERNAME: &str = "username";
 pub const PASSWORD: &str = "password";
 pub const WEBSITE: &str = "website";
 pub const ONE_TIME_PASSWORD: &str = "one-time password";
+/// A login's recovery (or backup) codes, for getting in without its 2FA: one
+/// per line, always concealed.
+pub const RECOVERY_CODES: &str = "recovery codes";
 pub const CARDHOLDER: &str = "cardholder";
 pub const CARD_NUMBER: &str = "number";
 pub const EXPIRY: &str = "expiry";
@@ -349,6 +353,9 @@ impl Item {
                 field.kind = FieldKind::Concealed;
             }
         }
+        if self.kind == Kind::Login {
+            self.normalize_recovery_codes();
+        }
         if self.kind == Kind::Ssh {
             self.derive_ssh_fields();
             return;
@@ -382,6 +389,32 @@ impl Item {
                 Some(mut v) => v.zeroize(),
                 None => {}
             }
+        }
+    }
+
+    /// Recovery codes are concealed however they were added, one per line with
+    /// no stray spaces or blank lines. Spaces inside a code are kept.
+    fn normalize_recovery_codes(&mut self) {
+        let wanted = normalize(RECOVERY_CODES);
+        for field in &mut self.fields {
+            if normalize(&field.label) != wanted || field.kind == FieldKind::Otp {
+                continue;
+            }
+            field.kind = FieldKind::Concealed;
+            // Never longer than the original, so it's not reallocated (which
+            // would leave an unwiped copy behind).
+            let mut clean = String::with_capacity(field.value.len());
+            for line in field.value.lines().map(str::trim) {
+                if line.is_empty() {
+                    continue;
+                }
+                if !clean.is_empty() {
+                    clean.push('\n');
+                }
+                clean.push_str(line);
+            }
+            field.value.zeroize();
+            field.value = clean;
         }
     }
 
@@ -542,6 +575,7 @@ impl Item {
             "account" | "accountno" => Some(ACCOUNT_NUMBER),
             "routing" | "aba" | "routingno" => Some(ROUTING_NUMBER),
             "bic" | "swiftcode" => Some(SWIFT),
+            "recoverycode" | "backupcode" | "backupcodes" => Some(RECOVERY_CODES),
             _ => None,
         };
         if let Some(f) = alias.and_then(|label| self.labeled(label)) {
@@ -721,6 +755,28 @@ mod tests {
         item.set("Password", FieldKind::Concealed, "new");
         assert_eq!(item.primary(), Some("new"));
         assert_eq!(item.fields.len(), 2);
+    }
+
+    #[test]
+    fn recovery_codes_are_concealed_and_tidied() {
+        let mut item = github();
+        // However a client labels or types them.
+        item.set(
+            "Recovery-Codes",
+            FieldKind::Text,
+            "  1234 5678 \r\n\n abcd-efgh\n",
+        );
+        item.normalize();
+        let field = item.labeled(RECOVERY_CODES).unwrap();
+        assert_eq!(field.kind, FieldKind::Concealed);
+        assert_eq!(field.value, "1234 5678\nabcd-efgh");
+        assert!(!format!("{item:?}").contains("abcd-efgh"));
+        assert!(matches!(
+            item.field("backup codes"),
+            Some(FieldValue::Plain("1234 5678\nabcd-efgh"))
+        ));
+        // The password is still what the item stands for.
+        assert_eq!(item.primary(), Some("hunter2!"));
     }
 
     #[test]

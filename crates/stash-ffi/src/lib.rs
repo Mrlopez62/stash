@@ -22,6 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use stash_core::item::{
     BankDetails, CARD_COLOR, CARD_COLORS, CardDetails, FieldValue, ONE_TIME_PASSWORD,
+    RECOVERY_CODES,
 };
 use stash_core::otp::Totp;
 use stash_core::{FieldKind, Item, KdfParams, Kind, Vault, generate, payment};
@@ -146,6 +147,9 @@ fn phone_item(json: &str) -> Result<Item, String> {
                 Totp::parse_new(otp).map_err(|e| e.to_string())?;
                 item.set(ONE_TIME_PASSWORD, FieldKind::Otp, otp);
             }
+            if let Some(codes) = text("recovery_codes") {
+                item.set(RECOVERY_CODES, FieldKind::Concealed, codes);
+            }
             Ok(item)
         }
         Some("card") => {
@@ -215,8 +219,8 @@ pub unsafe extern "C" fn stash_add_item(
 
 /// Replace an item's details, keeping when it was created and its notes. It
 /// must already exist and stay the same kind. A login sent without an "otp"
-/// key keeps its 2FA (the apps never read that secret back), and a card
-/// without a color keeps its color. A non-null `new_name` also renames it,
+/// key keeps its 2FA (the apps never read that secret back), one without
+/// "recovery_codes" keeps those, and a card without a color keeps its color. A non-null `new_name` also renames it,
 /// keeping all of that; the new copy is saved before the old one goes, so a
 /// failure can't lose it. False sets `*error`.
 ///
@@ -254,6 +258,13 @@ pub unsafe extern "C" fn stash_update_item(
         {
             item.set(ONE_TIME_PASSWORD, otp.kind, otp.value.clone());
         }
+        if sent.get("recovery_codes").is_none()
+            && let Some(codes) = old.labeled(RECOVERY_CODES)
+        {
+            item.set(RECOVERY_CODES, codes.kind, codes.value.clone());
+        }
+        // A kept 2FA was added after any codes sent: put it back before them.
+        item.fields.sort_by_key(|f| f.label == RECOVERY_CODES);
         if item.labeled(CARD_COLOR).is_none()
             && let Some(color) = old.labeled(CARD_COLOR)
         {
@@ -972,6 +983,61 @@ mod tests {
         let v = unsafe { stash_open_keys(c_path.as_ptr(), keys.as_ptr(), ptr::null_mut()) };
         assert!(!v.is_null());
         assert!(unsafe { stash_add_item(v, name.as_ptr(), card.as_ptr(), &mut error) });
+        unsafe { stash_close(v) };
+    }
+
+    #[test]
+    fn recovery_codes_are_hidden_kept_replaced_and_removed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("phone.stashvault");
+        let path = CString::new(path.to_str().unwrap()).unwrap();
+        let mut error: *mut c_char = ptr::null_mut();
+        let pw = b"phone-password";
+        let v = unsafe { stash_create(path.as_ptr(), pw.as_ptr(), pw.len(), ptr::null_mut()) };
+        assert!(!v.is_null());
+
+        let name = CString::new("logins/github").unwrap();
+        let renamed = CString::new("logins/gh").unwrap();
+        let field = CString::new("recovery codes").unwrap();
+        let json = |v: Value| CString::new(v.to_string()).unwrap();
+        let codes = |name: &CString| unsafe {
+            stash_reveal(v, name.as_ptr(), field.as_ptr(), ptr::null_mut())
+        };
+
+        let login = json!({"kind": "login", "password": "x", "otp": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", "recovery_codes": "aaaa-1111\n\nbbbb-2222\n"});
+        assert!(unsafe { stash_add_item(v, name.as_ptr(), json(login).as_ptr(), &mut error) });
+        let shown = take(unsafe { stash_item(v, name.as_ptr(), ptr::null_mut()) });
+        assert!(shown.contains("recovery codes") && !shown.contains("aaaa-1111"));
+        assert_eq!(take(codes(&name)), "aaaa-1111\nbbbb-2222");
+
+        // Left out, they're kept, through a rename too.
+        let edit = json(json!({"kind": "login", "password": "new"}));
+        assert!(unsafe {
+            stash_update_item(
+                v,
+                name.as_ptr(),
+                renamed.as_ptr(),
+                edit.as_ptr(),
+                &mut error,
+            )
+        });
+        assert_eq!(take(codes(&renamed)), "aaaa-1111\nbbbb-2222");
+
+        // Sent, they're replaced; empty, they're removed.
+        let update = |sent: &str| {
+            let edit = json(json!({"kind": "login", "password": "new", "recovery_codes": sent}));
+            let mut error: *mut c_char = ptr::null_mut();
+            assert!(unsafe {
+                stash_update_item(v, renamed.as_ptr(), ptr::null(), edit.as_ptr(), &mut error)
+            });
+        };
+        update("bbbb-2222");
+        // Still listed after the 2FA code, which was kept.
+        let shown = take(unsafe { stash_item(v, renamed.as_ptr(), ptr::null_mut()) });
+        assert!(shown.find("one-time password").unwrap() < shown.find("recovery codes").unwrap());
+        assert_eq!(take(codes(&renamed)), "bbbb-2222");
+        update("");
+        assert!(codes(&renamed).is_null());
         unsafe { stash_close(v) };
     }
 

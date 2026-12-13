@@ -31,7 +31,8 @@ pub struct Options {
 }
 
 /// Only the standard fields go to the phone. Notes and custom fields can hold
-/// anything (recovery codes, security answers), and a login's saved previous
+/// anything (security answers), recovery codes get someone past a login's 2FA,
+/// and a login's saved previous
 /// password is of no use there. Labels match the way `Item::labeled` matches
 /// them ("Password", "one_time password"), and a login keeps its 2FA whatever
 /// it's called, so nothing standard is lost to how it was written.
@@ -164,7 +165,7 @@ pub fn export_phone(
     );
     if left_out > 0 {
         eprintln!(
-            "Notes and custom fields stay on your Mac: {left_out} item{} had some.",
+            "Notes, recovery codes, and custom fields stay on your Mac: {left_out} item{} had some.",
             if left_out == 1 { "" } else { "s" }
         );
     }
@@ -200,6 +201,8 @@ fn phone_password() -> Result<Zeroizing<String>> {
 
 #[cfg(test)]
 mod tests {
+    use stash_core::item::RECOVERY_CODES;
+
     use super::*;
 
     #[test]
@@ -207,6 +210,7 @@ mod tests {
         let mut login = Item::login(Some("samus"), "secret", Some("https://example.com"));
         login.notes = "recovery codes".to_owned();
         login.set("previous password", FieldKind::Concealed, "old");
+        login.set(RECOVERY_CODES, FieldKind::Concealed, "aaaa-1111");
         login.set("security answer", FieldKind::Concealed, "ridley");
         login.set(ONE_TIME_PASSWORD, FieldKind::Otp, "JBSWY3DPEHPK3PXP");
         let phone = for_phone(&login);

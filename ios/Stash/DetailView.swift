@@ -94,6 +94,7 @@ struct DetailView: View {
             detail = model.detail(item.name)
             finish = detail?.cardColor.flatMap(CardFinish.init(rawValue:))
             #if DEBUG
+            if let label = SimHooks.reveal { toggle(label) }
             if let color = SimHooks.color { finish = CardFinish(rawValue: color) }
             #endif
         }
@@ -125,7 +126,9 @@ struct DetailView: View {
                 let shownValue = Text(value ?? "••••••••••••")
                     .font(.mono(16))
                     .foregroundStyle(Color.ink)
-                if field.value != nil {
+                if field.value == nil, let value, ItemText.isRecoveryCodes(field.label) {
+                    recoveryCodes(value)
+                } else if field.value != nil {
                     shownValue.textSelection(.enabled)
                 } else {
                     shownValue
@@ -159,6 +162,27 @@ struct DetailView: View {
             .accessibilityLabel("Copy \(field.label)")
         }
         .listRowBackground(Color.surface)
+    }
+
+    /// Each is used once, so each gets its own copy button.
+    private func recoveryCodes(_ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(ItemText.codes(in: value).enumerated()), id: \.offset) { _, code in
+                HStack(spacing: 12) {
+                    Text(code)
+                        .font(.mono(16))
+                        .foregroundStyle(Color.ink)
+                    Button {
+                        model.copy(code, label: "recovery code")
+                    } label: {
+                        Image(systemName: "doc.on.doc").font(.system(size: 14))
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Copy recovery code \(code)")
+                }
+            }
+        }
+        .padding(.top, 2)
     }
 
     private func displayLabel(_ label: String) -> String {
