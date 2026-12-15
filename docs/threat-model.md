@@ -209,6 +209,7 @@ AI agents talk to `stash mcp` over stdio. The design assumes the agent may be co
   - The system dialog shows the client's name, the exact command (sanitized and shortened), and the secret names.
   - The first request's unlock prompt counts as its approval, so there's one prompt per request, not two.
   - A declined request never starts its command.
+- **Declining pauses requests.** For 10 seconds after a declined prompt, every request that would prompt is refused without one (logged as `blocked`). An agent can retry on its own, so without this a confused or manipulated agent could keep asking until a prompt is approved out of habit.
 - **No values in the conversation:** `run_with_secrets` returns output with injected values masked, and `request_secret` is off unless the server is started with `--allow-reveal`.
 - **Allowlists:** with `--allow`, secrets outside the patterns are refused before any prompt, and the refusal is logged as `blocked`.
 - **No shell sessions:** the server never creates or reuses agent sessions. It keeps the key in its own memory, which isn't reachable from the agent's shell commands, and forgets it after the idle timeout.

@@ -16,7 +16,7 @@
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use serde::Deserialize;
@@ -28,6 +28,7 @@ use stash_core::otp::Totp;
 use stash_core::{Edit, Error, Field, FieldKind, Item, KdfParams, Kind, Vault};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::unlock::{Guard, Needs, Open, Password, Policy, Prompt, Refusal, TouchId};
 use crate::{text, touchid};
 
 /// JSON-RPC error codes, so the app can react (e.g. show the lock screen).
@@ -123,11 +124,7 @@ pub fn serve(vault_path: PathBuf, idle_timeout: Duration) -> Result<()> {
             crate::procinfo::requester_chain(2)
         );
     }
-    let mut server = Server {
-        vault_path,
-        idle_timeout,
-        unlocked: None,
-    };
+    let mut server = Server::new(vault_path, idle_timeout, TouchId);
     let stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     for line in stdin.lines() {
@@ -145,18 +142,37 @@ pub fn serve(vault_path: PathBuf, idle_timeout: Duration) -> Result<()> {
     Ok(())
 }
 
-struct Unlocked {
-    vault: Vault,
-    last_used: Instant,
-}
+/// What a card, bank account, or SSH key needs: the sensitive key, which
+/// takes a fresh Touch ID or the master password. (Vaults from before the
+/// sensitive key have none, so nothing is asked.)
+const SENSITIVE: Needs = Needs {
+    approval: false,
+    sensitive: true,
+};
 
-struct Server {
+struct Server<P: Prompt> {
     vault_path: PathBuf,
     idle_timeout: Duration,
-    unlocked: Option<Unlocked>,
+    guard: Guard<P>,
 }
 
-impl Server {
+impl<P: Prompt> Server<P> {
+    /// The app unlocks with a password it sends or Touch ID, never one in
+    /// the environment, and the app is the only one that can prompt, so a
+    /// decline doesn't pause anything.
+    fn new(vault_path: PathBuf, idle_timeout: Duration, prompt: P) -> Self {
+        let policy = Policy {
+            idle: idle_timeout,
+            pause_after_decline: false,
+            password: Password::None,
+        };
+        Self {
+            guard: Guard::new(vault_path.clone(), policy, prompt),
+            vault_path,
+            idle_timeout,
+        }
+    }
+
     fn handle_line(&mut self, line: &str) -> Option<Value> {
         let message: Value = match serde_json::from_str(line) {
             Ok(v) => v,
@@ -176,7 +192,7 @@ impl Server {
             "create_vault" => self.create_vault(&params),
             "unlock" => self.unlock(&params),
             "lock" => {
-                self.unlocked = None;
+                self.guard.lock();
                 Ok(json!({}))
             }
             "list" => self.list(),
@@ -204,27 +220,38 @@ impl Server {
         })
     }
 
-    fn is_unlocked(&self) -> bool {
-        self.unlocked
-            .as_ref()
-            .is_some_and(|u| u.last_used.elapsed() < self.idle_timeout)
+    /// The unlocked vault, refreshing the idle timer, or `LOCKED`.
+    fn vault(&mut self) -> std::result::Result<Open<'_, P>, Failure> {
+        self.guard
+            .current()
+            .ok_or_else(|| Failure::new(code::LOCKED, "stash is locked"))
     }
 
-    /// The unlocked vault, refreshing the idle timer, or `LOCKED`.
-    fn vault(&mut self) -> std::result::Result<&mut Vault, Failure> {
-        if !self.is_unlocked() {
-            self.unlocked = None;
+    /// The unlocked vault with its sensitive key, for one request: with the
+    /// request's `password` if it has one, or else a fresh Touch ID naming
+    /// `reason`. Never unlocks a locked vault.
+    fn sensitive_vault(
+        &mut self,
+        params: &Value,
+        reason: &str,
+    ) -> std::result::Result<Open<'_, P>, Failure> {
+        if !self.guard.is_unlocked() {
             return Err(Failure::new(code::LOCKED, "stash is locked"));
         }
-        let unlocked = self.unlocked.as_mut().expect("checked above");
-        unlocked.last_used = Instant::now();
-        Ok(&mut unlocked.vault)
+        let opened = match params.get("password").and_then(Value::as_str) {
+            Some(password) => {
+                let password = Zeroizing::new(password.to_owned());
+                self.guard
+                    .open_with_password(password.as_bytes(), SENSITIVE)
+            }
+            None => self.guard.open(reason, SENSITIVE),
+        };
+        opened.map_err(sensitive_failure)
     }
 
     fn status(&mut self) -> Value {
-        if !self.is_unlocked() {
-            self.unlocked = None;
-        }
+        let locked = !self.guard.is_unlocked();
+        let needs_upgrade = self.guard.peek().is_some_and(|v| !v.is_current());
         let helper = touchid::helper();
         let touch_id_available = helper
             .as_deref()
@@ -233,10 +260,10 @@ impl Server {
             "version": env!("CARGO_PKG_VERSION"),
             "vault_path": self.vault_path.display().to_string(),
             "vault_exists": self.vault_path.exists(),
-            "locked": self.unlocked.is_none(),
+            "locked": locked,
             "touch_id_available": touch_id_available,
             "touch_id_enabled": touchid::is_enrolled(&self.vault_path),
-            "needs_upgrade": self.unlocked.as_ref().is_some_and(|u| !u.vault.is_current()),
+            "needs_upgrade": needs_upgrade,
             "idle_timeout_seconds": self.idle_timeout.as_secs(),
         })
     }
@@ -249,13 +276,9 @@ impl Server {
                 crate::MIN_PASSWORD_LEN
             )));
         }
-        let mut vault = Vault::create(&self.vault_path, password.as_bytes(), KdfParams::default())?;
+        let vault = Vault::create(&self.vault_path, password.as_bytes(), KdfParams::default())?;
         // Like every unlock here: only the main key stays.
-        vault.lock_sensitive();
-        self.unlocked = Some(Unlocked {
-            vault,
-            last_used: Instant::now(),
-        });
+        self.guard.adopt(vault);
         Ok(json!({}))
     }
 
@@ -264,35 +287,24 @@ impl Server {
             .get("method")
             .and_then(Value::as_str)
             .unwrap_or("password");
-        let vault = match method {
+        // An unlock replaces any vault already open.
+        self.guard.lock();
+        match method {
             "password" => {
                 let password = password_param(params)?;
-                let mut vault = Vault::open(&self.vault_path, password.as_bytes())?;
-                crate::after_password_unlock(&self.vault_path, &vault);
                 // The app keeps only the main key; each use of a card, bank
                 // account, or SSH key asks again.
-                vault.lock_sensitive();
-                vault
+                self.guard
+                    .open_with_password(password.as_bytes(), Needs::default())
+                    .map_err(unlock_failure)?;
             }
             "touch_id" => {
-                let helper = touchid::helper()
-                    .ok_or_else(|| Failure::new(code::FAILED, "the Touch ID helper is missing"))?;
-                if !touchid::is_enrolled(&self.vault_path) {
-                    return Err(Failure::new(
-                        code::FAILED,
-                        "Touch ID unlock isn't turned on",
-                    ));
-                }
-                let keys = touchid::unlock(&helper, &self.vault_path, &unlock_reason())
-                    .map_err(touch_id_failure)?;
-                Vault::open_with_key(&self.vault_path, &keys.main)?
+                self.guard
+                    .open(&unlock_reason(), Needs::default())
+                    .map_err(unlock_failure)?;
             }
             other => return Err(Failure::params(format!("unknown unlock method `{other}`"))),
-        };
-        self.unlocked = Some(Unlocked {
-            vault,
-            last_used: Instant::now(),
-        });
+        }
         Ok(json!({}))
     }
 
@@ -310,54 +322,6 @@ impl Server {
             vault.sensitive_key(),
         )?;
         Ok(json!({}))
-    }
-
-    /// Unlock the sensitive key for one request: with `password` if the
-    /// request has one, or else a fresh Touch ID naming `reason`.
-    fn unlock_sensitive_for(
-        &mut self,
-        params: &Value,
-        reason: &str,
-    ) -> std::result::Result<(), Failure> {
-        let path = self.vault_path.clone();
-        let vault = self.vault()?;
-        if vault.has_sensitive() || !vault.is_current() {
-            return Ok(());
-        }
-        if let Some(password) = params.get("password").and_then(Value::as_str) {
-            let password = Zeroizing::new(password.to_owned());
-            vault.unlock_sensitive(password.as_bytes())?;
-            return Ok(());
-        }
-        let needs_password = |why: &str| Failure::new(code::NEEDS_PASSWORD, why);
-        let helper = touchid::helper()
-            .filter(|_| touchid::is_enrolled(&path))
-            .ok_or_else(|| {
-                needs_password(
-                    "Cards, bank accounts, and SSH keys need Touch ID or your master password.",
-                )
-            })?;
-        let keys = touchid::unlock(&helper, &path, reason).map_err(touch_id_failure)?;
-        let sensitive = keys.sensitive.ok_or_else(|| {
-            needs_password("Touch ID needs updating for this vault: turn it off and on again, or use your master password.")
-        })?;
-        self.vault()?.unlock_sensitive_with_key(&sensitive)?;
-        Ok(())
-    }
-
-    /// Run `op` with the sensitive key, then forget it again.
-    fn with_sensitive(
-        &mut self,
-        params: &Value,
-        reason: &str,
-        op: impl FnOnce(&mut Self) -> Reply,
-    ) -> Reply {
-        self.unlock_sensitive_for(params, reason)?;
-        let result = op(self);
-        if let Some(unlocked) = self.unlocked.as_mut() {
-            unlocked.vault.lock_sensitive();
-        }
-        result
     }
 
     /// Is `name` a card, bank account, or SSH key (sealed separately)?
@@ -433,26 +397,11 @@ impl Server {
         if self.is_sensitive(&name)? {
             let shown = crate::text::clean(&field, 40);
             let reason = format!("show the {shown} of “{name}” in the stash app");
-            return self.with_sensitive(params, &reason, |me| me.reveal_now(&name, &field));
+            let vault = self.sensitive_vault(params, &reason)?;
+            return reveal_value(&vault, &name, &field);
         }
-        self.reveal_now(&name, &field)
-    }
-
-    fn reveal_now(&mut self, name: &str, field: &str) -> Reply {
-        let (name, field) = (name.to_owned(), field.to_owned());
-        let item = self.vault()?.item(&name)?;
-        let value = if field == "notes" {
-            Zeroizing::new(item.notes.clone())
-        } else {
-            let found = item
-                .labeled(&field)
-                .ok_or_else(|| Error::NoSuchField(name.clone(), field.clone()))?;
-            if found.kind == FieldKind::Otp {
-                return Err(Failure::params("use `otp` for 2FA codes"));
-            }
-            Zeroizing::new(found.value.clone())
-        };
-        Ok(json!({ "value": value.as_str() }))
+        let vault = self.vault()?;
+        reveal_value(&vault, &name, &field)
     }
 
     fn otp(&mut self, params: &Value) -> Reply {
@@ -510,35 +459,11 @@ impl Server {
             .map_err(|e| Failure::params(format!("invalid item: {e}")))?;
         if request.kind.is_sensitive() {
             let reason = format!("save “{}” in the stash app", request.name);
-            return self.with_sensitive(params, &reason, |me| me.save_now(request));
+            let mut vault = self.sensitive_vault(params, &reason)?;
+            return save_item(&mut vault, &request);
         }
-        self.save_now(request)
-    }
-
-    fn save_now(&mut self, request: SaveRequest) -> Reply {
-        let mut fields = Vec::with_capacity(request.fields.len());
-        for f in &request.fields {
-            if f.kind == FieldKind::Otp {
-                Totp::parse_new(&f.value)
-                    .map_err(|e| Failure::params(format!("{}: {e}", f.label)))?;
-            }
-            fields.push(Field::new(&f.label, f.kind, &f.value));
-        }
-        if request.kind == Kind::Secret && fields.first().is_none_or(|f| f.value.is_empty()) {
-            return Err(Failure::params("a secret needs a value"));
-        }
-        let mut item = Item {
-            kind: request.kind,
-            fields,
-            notes: request.notes.clone(),
-            created: 0,
-            updated: 0,
-            summary: None,
-        };
-        let result = self.vault()?.put(&request.name, &item, false);
-        item.notes.zeroize();
-        result?;
-        Ok(json!({}))
+        let mut vault = self.vault()?;
+        save_item(&mut vault, &request)
     }
 
     /// Change an existing item: `{"name": …, "edit": {"rename", "notes",
@@ -549,15 +474,13 @@ impl Server {
         let name = name_param(params, "name")?;
         let edit: Edit = serde_json::from_value(params.get("edit").cloned().unwrap_or(json!({})))
             .map_err(|e| Failure::params(format!("invalid edit: {e}")))?;
-        let edit_now = |me: &mut Self| -> Reply {
-            me.vault()?.edit(&name, &edit)?;
-            Ok(json!({}))
-        };
         if self.is_sensitive(&name)? {
             let reason = format!("save changes to “{name}” in the stash app");
-            return self.with_sensitive(params, &reason, edit_now);
+            self.sensitive_vault(params, &reason)?.edit(&name, &edit)?;
+        } else {
+            self.vault()?.edit(&name, &edit)?;
         }
-        edit_now(self)
+        Ok(json!({}))
     }
 
     /// A new Ed25519 key. Returns only the public half.
@@ -595,11 +518,7 @@ impl Server {
         pair: &stash_core::ssh::KeyPair,
     ) -> Reply {
         let reason = format!("add the SSH key “{name}” in the stash app");
-        self.with_sensitive(params, &reason, |me| me.save_ssh_key_now(name, pair))
-    }
-
-    fn save_ssh_key_now(&mut self, name: &str, pair: &stash_core::ssh::KeyPair) -> Reply {
-        let vault = self.vault()?;
+        let mut vault = self.sensitive_vault(params, &reason)?;
         if vault.contains(name)? {
             return Err(Error::AlreadyExists(name.to_owned()).into());
         }
@@ -647,8 +566,8 @@ impl Server {
                 "the file changed since you reviewed it; open it again to review it",
             ));
         }
-        let add = |me: &mut Self| -> Reply {
-            let outcome = crate::import_cmd::add_all(me.vault()?, chosen.iter().copied())?;
+        let add = |vault: &mut Vault| -> Reply {
+            let outcome = crate::import_cmd::add_all(vault, chosen.iter().copied())?;
             Ok(json!({
                 "added": outcome.added.iter().map(|e| e.item.kind).collect::<Vec<_>>(),
                 "same": outcome.same,
@@ -661,9 +580,11 @@ impl Server {
                 "import {} in the stash app",
                 import::summarize(chosen.iter().map(|e| &e.item))
             );
-            return self.with_sensitive(params, &reason, add);
+            let mut vault = self.sensitive_vault(params, &reason)?;
+            return add(&mut vault);
         }
-        add(self)
+        let mut vault = self.vault()?;
+        add(&mut vault)
     }
 }
 
@@ -786,13 +707,77 @@ fn unlock_reason() -> String {
     }
 }
 
-fn touch_id_failure(e: touchid::UnlockError) -> Failure {
-    match e {
-        touchid::UnlockError::Cancelled => Failure::new(code::CANCELLED, "Touch ID was cancelled"),
-        touchid::UnlockError::Unavailable(why) | touchid::UnlockError::Failed(why) => {
-            Failure::new(code::FAILED, why)
-        }
+/// Why an unlock failed, for the app.
+fn unlock_failure(refusal: Refusal) -> Failure {
+    match refusal {
+        Refusal::Declined => Failure::new(code::CANCELLED, "Touch ID was cancelled"),
+        Refusal::WrongPassword => Error::WrongPassword.into(),
+        Refusal::NotSetUp => Failure::new(code::FAILED, "Touch ID unlock isn't turned on"),
+        Refusal::OutOfDate => Failure::new(
+            code::FAILED,
+            "Touch ID needs updating for this vault: turn it off and on again",
+        ),
+        Refusal::Unavailable(why) | Refusal::Failed(why) => Failure::new(code::FAILED, why),
+        Refusal::Paused => Failure::new(code::FAILED, "try again in a few seconds"),
     }
+}
+
+/// Why the sensitive key wasn't unlocked. Where Touch ID can't do it, the
+/// app asks for the master password instead.
+fn sensitive_failure(refusal: Refusal) -> Failure {
+    let needs_password = |why: &str| Failure::new(code::NEEDS_PASSWORD, why);
+    match refusal {
+        Refusal::NotSetUp | Refusal::Unavailable(_) => needs_password(
+            "Cards, bank accounts, and SSH keys need Touch ID or your master password.",
+        ),
+        Refusal::OutOfDate => needs_password(
+            "Touch ID needs updating for this vault: turn it off and on again, or use your master password.",
+        ),
+        other => unlock_failure(other),
+    }
+}
+/// One value of an item: a field by label, or `notes`.
+fn reveal_value(vault: &Vault, name: &str, field: &str) -> Reply {
+    let (name, field) = (name.to_owned(), field.to_owned());
+    let item = vault.item(&name)?;
+    let value = if field == "notes" {
+        Zeroizing::new(item.notes.clone())
+    } else {
+        let found = item
+            .labeled(&field)
+            .ok_or_else(|| Error::NoSuchField(name.clone(), field.clone()))?;
+        if found.kind == FieldKind::Otp {
+            return Err(Failure::params("use `otp` for 2FA codes"));
+        }
+        Zeroizing::new(found.value.clone())
+    };
+    Ok(json!({ "value": value.as_str() }))
+}
+
+/// Create an item from what the app sent.
+fn save_item(vault: &mut Vault, request: &SaveRequest) -> Reply {
+    let mut fields = Vec::with_capacity(request.fields.len());
+    for f in &request.fields {
+        if f.kind == FieldKind::Otp {
+            Totp::parse_new(&f.value).map_err(|e| Failure::params(format!("{}: {e}", f.label)))?;
+        }
+        fields.push(Field::new(&f.label, f.kind, &f.value));
+    }
+    if request.kind == Kind::Secret && fields.first().is_none_or(|f| f.value.is_empty()) {
+        return Err(Failure::params("a secret needs a value"));
+    }
+    let mut item = Item {
+        kind: request.kind,
+        fields,
+        notes: request.notes.clone(),
+        created: 0,
+        updated: 0,
+        summary: None,
+    };
+    let result = vault.put(&request.name, &item, false);
+    item.notes.zeroize();
+    result?;
+    Ok(json!({}))
 }
 
 /// The brand and last four digits, for drawing a card face: from the
@@ -830,24 +815,31 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::unlock::testing::TestPrompt;
 
     struct Fixture {
         _dir: TempDir,
-        server: Server,
+        server: Server<TestPrompt>,
+        /// Touch ID, which isn't set up unless a test says so.
+        prompt: TestPrompt,
         next_id: u64,
     }
 
     impl Fixture {
         fn new() -> Self {
+            Self::with_idle(Duration::from_secs(60))
+        }
+
+        fn with_idle(idle: Duration) -> Self {
             let dir = TempDir::new().unwrap();
-            let server = Server {
-                vault_path: dir.path().join("vault.db"),
-                idle_timeout: Duration::from_secs(60),
-                unlocked: None,
-            };
+            let prompt = TestPrompt::default();
+            prompt.not_set_up(true);
+            prompt.password("correct horse");
+            let server = Server::new(dir.path().join("vault.db"), idle, prompt.clone());
             let mut f = Self {
                 _dir: dir,
                 server,
+                prompt,
                 next_id: 0,
             };
             f.ok("create_vault", json!({ "password": "correct horse" }));
@@ -1069,9 +1061,41 @@ mod tests {
         f.ok("unlock", json!({ "password": "correct horse" }));
         f.ok("list", json!({}));
 
-        f.server.idle_timeout = Duration::ZERO;
+        let mut f = Fixture::with_idle(Duration::ZERO);
         assert_eq!(f.err("list", json!({})).0, code::LOCKED);
-        assert!(f.server.unlocked.is_none(), "the key is dropped when idle");
+        assert_eq!(f.ok("status", json!({}))["locked"], true);
+    }
+
+    #[test]
+    fn touch_id_unlocks_and_approves_each_sensitive_value() {
+        let mut f = Fixture::new();
+        f.prompt.not_set_up(false);
+        f.ok(
+            "save",
+            json!({ "name": "visa", "kind": "card", "fields": [
+                { "label": "number", "kind": "concealed", "value": "4242 4242 4242 4242" },
+                { "label": "cvv", "kind": "concealed", "value": "123" } ]}),
+        );
+        f.ok("lock", json!({}));
+        f.ok("unlock", json!({ "method": "touch_id" }));
+        assert_eq!(
+            f.ok("reveal", json!({ "name": "visa", "field": "cvv" }))["value"],
+            "123"
+        );
+        f.prompt.decline(true);
+        let (c, _) = f.err("reveal", json!({ "name": "visa", "field": "cvv" }));
+        assert_eq!(c, code::CANCELLED);
+        f.prompt.decline(false);
+        // Never paused: only the app can make it prompt.
+        f.ok("reveal", json!({ "name": "visa", "field": "cvv" }));
+        let reasons = f.prompt.reasons();
+        assert_eq!(reasons.len(), 5, "{reasons:?}");
+        assert_eq!(reasons[0], "save “visa” in the stash app");
+        assert!(
+            reasons[1].starts_with("unlock your vault for "),
+            "{reasons:?}"
+        );
+        assert_eq!(reasons[2], "show the cvv of “visa” in the stash app");
     }
 
     #[test]

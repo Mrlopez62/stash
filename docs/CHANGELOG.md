@@ -9,6 +9,8 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 
 ### Changed
 - **A declined prompt in the browser pauses all of its prompts.** For 10 seconds after you decline any browser autofill prompt, stash shows no other, including unlocks for login fills. Before, only payment fills paused. Login fills that need no prompt still work.
+- **`stash mcp` pauses after a declined prompt.** For 10 seconds after you decline an AI agent's request, its next requests are refused without a prompt, as the SSH agent and browser already do, so an agent can't keep asking until you approve out of habit.
+- **The Mac app falls back to your master password when Touch ID can't be used** (for example after too many failed attempts) to show or change a card, bank account, or SSH key. Before, it showed an error.
 
 ### Security
 - **Post-quantum protection where stash uses public-key encryption**, so copies taken today can't be read by a future quantum computer. Each uses a hybrid that keeps the classical algorithm, so breaking it needs both broken. See `docs/design/post-quantum.md`.

@@ -259,6 +259,7 @@ fn words(refusal: Refusal) -> String {
         Refusal::OutOfDate => {
             "Touch ID needs updating for this vault: run `stash touchid enable`".into()
         }
+        Refusal::WrongPassword => stash_core::Error::WrongPassword.to_string(),
         Refusal::Failed(why) => why,
     }
 }
@@ -289,13 +290,13 @@ impl<P: Prompt> Host<P> {
 
     /// The vault if it's unlocked; requests that don't prompt say so when
     /// it isn't.
-    fn vault(&mut self) -> Option<Open<'_>> {
+    fn vault(&mut self) -> Option<Open<'_, P>> {
         self.guard.current()
     }
 
     /// The vault, ready for a request needing `needs`, prompting with
     /// `reason` if it must.
-    fn open(&mut self, reason: &str, needs: Needs) -> Result<Open<'_>, String> {
+    fn open(&mut self, reason: &str, needs: Needs) -> Result<Open<'_, P>, String> {
         self.guard.open(reason, needs).map_err(words)
     }
 
