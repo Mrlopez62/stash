@@ -5,6 +5,7 @@
 pub mod crypto;
 mod edit;
 mod error;
+pub mod field;
 pub mod generate;
 pub mod import;
 pub mod item;

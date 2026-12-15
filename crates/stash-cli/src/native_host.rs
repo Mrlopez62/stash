@@ -37,7 +37,7 @@ use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
 use stash_core::item::{
     ACCOUNT_HOLDER, ACCOUNT_NUMBER, ACCOUNT_TYPE, BANK_NAME, BILLING_ZIP, CARD_NUMBER, CARDHOLDER,
-    CVV, EXPIRY, IBAN, PASSWORD, ROUTING_NUMBER, SWIFT, Summary,
+    CVV, EXPIRY, IBAN, PASSWORD, PREVIOUS_PASSWORD, ROUTING_NUMBER, SWIFT, Summary,
 };
 use stash_core::otp::Totp;
 use stash_core::{Change, Edit, FieldKind, Item, Kind, Vault, payment, site};
@@ -810,9 +810,6 @@ fn same_card(card: &Summary, saved: &Summary) -> bool {
         _ => false,
     }
 }
-
-/// Where a replaced password is kept.
-const PREVIOUS_PASSWORD: &str = "previous password";
 
 fn current_password(item: &Item) -> Option<Zeroizing<String>> {
     item.labeled(PASSWORD)
