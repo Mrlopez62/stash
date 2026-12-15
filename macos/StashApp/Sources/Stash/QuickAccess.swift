@@ -11,7 +11,15 @@ struct QuickAccessView: View {
     @ViewState private var query = ""
     @ViewState private var highlighted = 0
     @ViewState private var copied: String?
+    @ViewState private var password = ""
     @FocusState private var focused: Bool
+    @FocusState private var passwordFocused: Bool
+
+    /// Touch ID is on and this Mac can use it: the panel offers it first,
+    /// with the master password under it.
+    private var touchID: Bool {
+        (model.status?.touchIdEnabled ?? false) && (model.status?.touchIdAvailable ?? false)
+    }
 
     private var results: [ItemSummary] {
         let q = query.lowercased()
@@ -93,12 +101,35 @@ struct QuickAccessView: View {
                     errorLine(error)
                 }
                 Rectangle().fill(Color.line).frame(height: 1)
-                Button {
-                    Task { await model.unlockWithTouchID(from: .quickAccess) }
-                } label: {
-                    Label("Unlock stash", systemImage: "touchid").frame(maxWidth: .infinity)
+                VStack(spacing: 10) {
+                    if touchID {
+                        Button {
+                            Task { await model.unlockWithTouchID(from: .quickAccess) }
+                        } label: {
+                            Label("Unlock stash", systemImage: "touchid").frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(PrimaryButtonStyle(wide: true))
+                    }
+                    HStack(spacing: 8) {
+                        FieldBox(icon: "lock", mono: false) {
+                            SecureField("", text: $password,
+                                        prompt: Text("Master password").font(.plex(13.5)).foregroundStyle(Color.inkTertiary))
+                                .focused($passwordFocused)
+                                .onSubmit(unlockWithPassword)
+                                .onKeyPress(.escape) { close(); return .handled }
+                        }
+                        if touchID {
+                            Button("Unlock", action: unlockWithPassword)
+                                .buttonStyle(SecondaryButtonStyle())
+                                .disabled(password.isEmpty)
+                        } else {
+                            Button("Unlock stash", action: unlockWithPassword)
+                                .buttonStyle(PrimaryButtonStyle())
+                                .disabled(password.isEmpty)
+                        }
+                    }
                 }
-                .buttonStyle(PrimaryButtonStyle(wide: true))
+                .disabled(model.busy)
                 .padding(14)
             }
         }
@@ -109,9 +140,11 @@ struct QuickAccessView: View {
         .onAppear {
             query = ""
             copied = nil
+            password = ""
             model.failures[.quickAccess] = nil
-            focused = true
+            focusInput()
         }
+        .onChange(of: model.screen) { focusInput() }
     }
 
     private func errorLine(_ text: String) -> some View {
@@ -121,6 +154,18 @@ struct QuickAccessView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
+    }
+
+    /// Search when the vault is open, the master password when it's locked.
+    private func focusInput() {
+        if case .unlocked = model.screen { focused = true } else { passwordFocused = true }
+    }
+
+    private func unlockWithPassword() {
+        guard !password.isEmpty else { return }
+        let pw = password
+        password = ""
+        Task { await model.unlock(password: pw, from: .quickAccess) }
     }
 
     private func copyHighlighted() async {

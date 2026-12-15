@@ -3,7 +3,7 @@ import SwiftUI
 
 @MainActor
 final class AppModel: ObservableObject {
-    enum Screen { case starting, createVault, locked, unlocked, failed(String) }
+    enum Screen: Equatable { case starting, createVault, locked, unlocked, failed(String) }
 
     @Published var screen: Screen = .starting
     @Published var status: VaultStatus?
@@ -232,8 +232,8 @@ final class AppModel: ObservableObject {
         await didUnlock()
     }
 
-    func unlock(password: String) async {
-        guard await call(do: { b, _ in try await b.unlock(password: password) }) != nil else { return }
+    func unlock(password: String, from place: Place = .window) async {
+        guard await call(place, "Unlock", do: { b, _ in try await b.unlock(password: password) }) != nil else { return }
         await didUnlock()
     }
 
