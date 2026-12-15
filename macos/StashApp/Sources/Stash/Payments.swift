@@ -122,8 +122,9 @@ enum PaymentHints {
 
     /// What to say about an expiry date as it's typed: nil while unfinished.
     /// An expired card can still be kept, so only `blocks` stops a save. The
-    /// vault makes the same checks (payment.rs, validate_expiry).
-    static func expiryStatus(_ text: String, now: Date = .now) -> (ok: Bool, text: String, blocks: Bool)? {
+    /// vault makes the same checks (payment.rs, validate_expiry). `complete`
+    /// says the typing is done, so "08/20" is August 2020.
+    static func expiryStatus(_ text: String, now: Date = .now, complete: Bool = false) -> (ok: Bool, text: String, blocks: Bool)? {
         let parts = text.split(separator: "/", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
         let typed = digits(text)
         let monthText = parts.count == 2 ? parts[0] : String(typed.prefix(2))
@@ -133,7 +134,7 @@ enum PaymentHints {
         guard yearText.count == 2 || yearText.count == 4, let typedYear = Int(yearText) else { return nil }
         // "20" is most likely the start of a four-digit year (08/2029), not
         // 2020: no verdict until the rest is typed.
-        if yearText == "20" { return nil }
+        if yearText == "20" && !complete { return nil }
         let year = yearText.count == 2 ? 2000 + typedYear : typedYear
         let today = Calendar.current.dateComponents([.year, .month], from: now)
         let thisYear = today.year ?? 0

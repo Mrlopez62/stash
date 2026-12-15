@@ -117,43 +117,40 @@ struct AddPaymentView: View {
 
     @State private var nickname = ""
     @State private var error: String?
-    // Card
-    @State private var number = ""
-    @State private var cardColor: CardFinish?
-    @State private var cardholder = ""
-    @State private var expiry = ""
-    @State private var cvv = ""
-    @State private var billingZip = ""
+    @State private var draft: ItemDraft
+    /// Set once Save is pressed with something to fix: each problem shows
+    /// under its field from then on.
+    @State private var showErrors = false
+    /// Each press of Save with something to fix scrolls to the first one.
+    @State private var tries = 0
     /// The card turns over to its back while the security code is typed.
     @FocusState private var cvvFocused: Bool
     /// Follows `cvvFocused` inside an animation: a focus change alone
     /// doesn't animate the turn on iOS.
     @State private var showBack = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    // Bank
-    @State private var bank = ""
-    @State private var holder = ""
-    @State private var accountType = "checking"
-    @State private var routing = ""
-    @State private var accountNumber = ""
-    @State private var iban = ""
-    @State private var swift = ""
-    // Both
-    @State private var pin = ""
+
+    init(kind: PaymentKind, editing: PhoneItem? = nil, onSaved: @escaping (String) -> Void = { _ in }) {
+        self.kind = kind
+        self.editing = editing
+        self.onSaved = onSaved
+        _draft = State(initialValue: ItemDraft(new: kind == .card ? .card : .bank))
+    }
 
     var body: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
             Form {
                 if kind == .card {
                     Section {
                         PremiumCard(
                             content: CardContent(
-                                brand: PaymentHints.brand(number),
-                                number: CardNumberDisplay.preview(number, reveal: false),
-                                cardholder: cardholder.isEmpty ? nil : cardholder,
-                                expiry: expiry.isEmpty ? nil : expiry,
-                                cvv: cvv.isEmpty ? nil : String(repeating: "•", count: min(cvv.count, 4)),
-                                finish: cardColor),
+                                brand: draft.brand,
+                                number: CardNumberDisplay.preview(draft.number.text, reveal: false),
+                                cardholder: draft.cardholder.isEmpty ? nil : draft.cardholder,
+                                expiry: draft.expiry.isEmpty ? nil : draft.expiry,
+                                cvv: draft.cvv.text.isEmpty ? nil : String(repeating: "•", count: min(draft.cvv.text.count, 4)),
+                                finish: draft.cardColor),
                             flipped: showBack,
                             interactive: false, sheenOnAppear: false)
                             .frame(maxWidth: .infinity)
@@ -171,7 +168,7 @@ struct AddPaymentView: View {
                 // the color is set from the card's own screen.
                 if kind == .card, editing == nil {
                     Section("Card Color") {
-                        CardColorPicker(selection: $cardColor)
+                        CardColorPicker(selection: $draft.cardColor)
                             .listRowBackground(Color.surface)
                     }
                 }
@@ -181,6 +178,10 @@ struct AddPaymentView: View {
                     Text("Nickname")
                 }
                 .listRowBackground(Color.surface)
+            }
+            .onChange(of: tries) {
+                if let first = issues.first { withAnimation { proxy.scrollTo(first.field, anchor: .center) } }
+            }
             }
             .font(.plex(16))
             .tint(.keyholeAmber) // the cursor
@@ -194,9 +195,9 @@ struct AddPaymentView: View {
             #if DEBUG
             // Simulator checks only (never in release builds).
             .onAppear {
-                if let typed = SimHooks.cardNumber { number = typed }
-                if let typed = SimHooks.expiry { expiry = typed }
-                if let color = SimHooks.color { cardColor = CardFinish(rawValue: color) }
+                if let typed = SimHooks.cardNumber { draft.number.text = typed }
+                if let typed = SimHooks.expiry { draft.expiry = typed }
+                if let color = SimHooks.color { draft.cardColor = CardFinish(rawValue: color) }
                 if SimHooks.focus == "cvv" {
                     Task { @MainActor in
                         try? await Task.sleep(for: .seconds(1))
@@ -219,10 +220,11 @@ struct AddPaymentView: View {
                     Button("Cancel") { dismiss() }.tint(.inkSecondary)
                 }
                 ToolbarItem(placement: .confirmationAction) {
+                    // Not disabled when something's missing: pressing it
+                    // shows what to fix.
                     Button("Save", action: save)
                         .fontWeight(.semibold)
                         .tint(.keyholeAmber)
-                        .disabled(!canSave)
                 }
             }
         }
@@ -231,49 +233,52 @@ struct AddPaymentView: View {
     private var cardFields: some View {
         Group {
             Section {
-                TextField("Card number", text: $number)
+                TextField("Card number", text: $draft.number.text)
                     .keyboardType(.numberPad)
                     .font(.mono(16))
-                    .onChange(of: number) { _, new in
+                    .onChange(of: draft.number.text) { _, new in
                         let grouped = CardNumberDisplay.typed(new)
-                        if grouped != new { number = grouped }
+                        if grouped != new { draft.number.text = grouped }
                     }
-                TextField("Name on card", text: $cardholder)
+                    .id(DraftField.cardNumber)
+                TextField("Name on card", text: $draft.cardholder)
                     .textInputAutocapitalization(.words)
                 // One row, as on the card itself and in the Mac app: it keeps
                 // the card in sight while it turns over for the security code.
                 HStack(spacing: 12) {
-                    TextField("Expiry (MM/YY)", text: $expiry)
+                    TextField("Expiry (MM/YY)", text: $draft.expiry)
                         .keyboardType(.numberPad)
                         .font(.mono(16))
                     Divider()
-                    SecureField("Security code", text: $cvv)
+                    SecureField("Security code", text: $draft.cvv.text)
                         .keyboardType(.numberPad)
                         .focused($cvvFocused)
                 }
-                .onChange(of: expiry, initial: true) { _, new in
-                    let formatted = PaymentHints.formatExpiry(new)
-                    if formatted != new { expiry = formatted }
-                }
+                .id(DraftField.expiry)
             } footer: {
                 VStack(alignment: .leading, spacing: 6) {
-                    if let status = PaymentHints.cardStatus(number) {
+                    if let message = error(.cardNumber) {
+                        Text(message).foregroundStyle(Color.danger)
+                    } else if let status = PaymentHints.cardStatus(draft.number.text) {
                         CardStatusLine(ok: status.ok, brand: status.brand, text: status.text, note: status.note)
                             .foregroundStyle(Color.inkSecondary)
                     }
-                    if let status = PaymentHints.expiryStatus(expiry) {
+                    if let message = error(.expiry) {
+                        Text(message).foregroundStyle(Color.danger)
+                    } else if let status = PaymentHints.expiryStatus(draft.expiry) {
                         HStack(spacing: 6) {
                             Text("Expiry").foregroundStyle(Color.inkSecondary)
                             CheckLine(ok: status.ok, text: status.text)
                         }
                     }
+                    if let message = error(.cvv) { Text(message).foregroundStyle(Color.danger) }
                 }
             }
             .listRowBackground(Color.surface)
             Section {
-                SecureField("PIN", text: $pin)
+                SecureField("PIN", text: $draft.pin.text)
                     .keyboardType(.numberPad)
-                TextField("Billing ZIP", text: $billingZip)
+                TextField("Billing ZIP", text: $draft.billingZip)
                     .keyboardType(.numbersAndPunctuation)
             }
             .listRowBackground(Color.surface)
@@ -283,40 +288,48 @@ struct AddPaymentView: View {
     private var bankFields: some View {
         Group {
             Section {
-                TextField("Bank", text: $bank)
+                TextField("Bank", text: $draft.bank)
                     .textInputAutocapitalization(.words)
-                TextField("Account holder", text: $holder)
+                TextField("Account holder", text: $draft.holder)
                     .textInputAutocapitalization(.words)
-                Picker("Account type", selection: $accountType) {
-                    Text("Checking").tag("checking")
-                    Text("Savings").tag("savings")
+                Picker("Account type", selection: $draft.accountType) {
+                    ForEach(ItemDraft.accountTypes, id: \.self) { Text($0.capitalized).tag($0) }
                 }
                 .tint(.inkSecondary)
             }
             .listRowBackground(Color.surface)
             Section {
-                TextField("Routing number", text: $routing)
+                TextField("Routing number", text: $draft.routing)
                     .keyboardType(.numberPad)
                     .font(.mono(16))
-                SecureField("Account number", text: $accountNumber)
+                    .id(DraftField.routing)
+                SecureField("Account number", text: $draft.accountNumber.text)
                     .keyboardType(.numberPad)
+                    .id(DraftField.accountNumber)
             } footer: {
-                if !routing.isEmpty, PaymentHints.digits(routing).count >= 9, !PaymentHints.routingOK(routing) {
+                if let message = error(.routing) ?? error(.accountNumber) {
+                    Text(message).foregroundStyle(Color.danger)
+                } else if PaymentHints.digits(draft.routing).count >= 9, !PaymentHints.routingOK(draft.routing) {
                     Text("Check the routing number for a typo.").foregroundStyle(Color.danger)
                 }
             }
             .listRowBackground(Color.surface)
-            Section("International") {
-                TextField("IBAN", text: $iban)
+            Section {
+                TextField("IBAN", text: $draft.iban.text)
                     .textInputAutocapitalization(.characters)
                     .font(.mono(16))
-                TextField("SWIFT", text: $swift)
+                    .id(DraftField.iban)
+                TextField("SWIFT", text: $draft.swift)
                     .textInputAutocapitalization(.characters)
                     .font(.mono(16))
+            } header: {
+                Text("International")
+            } footer: {
+                if let message = error(.iban) { Text(message).foregroundStyle(Color.danger) }
             }
             .listRowBackground(Color.surface)
             Section {
-                SecureField("PIN", text: $pin)
+                SecureField("PIN", text: $draft.pin.text)
                     .keyboardType(.numberPad)
             }
             .listRowBackground(Color.surface)
@@ -336,68 +349,44 @@ struct AddPaymentView: View {
     private func fill() {
         guard let editing, !loaded else { return }
         loaded = true
-        let saved = model.editableValues(editing.name)
         nickname = editing.title
-        pin = saved["pin"] ?? ""
-        switch kind {
-        case .card:
-            number = saved["number"] ?? ""
-            cardholder = saved["cardholder"] ?? ""
-            expiry = saved["expiry"] ?? ""
-            cvv = saved["cvv"] ?? ""
-            billingZip = saved["billing zip"] ?? ""
-            // Only to draw the preview in the card's color; saving leaves it alone.
-            cardColor = model.detail(editing.name)?.cardColor.flatMap(CardFinish.init(rawValue:))
-        case .bank:
-            bank = saved["bank"] ?? ""
-            holder = saved["account holder"] ?? ""
-            accountType = saved["account type"] ?? accountType
-            routing = saved["routing number"] ?? ""
-            accountNumber = saved["account number"] ?? ""
-            iban = saved["iban"] ?? ""
-            swift = saved["swift"] ?? ""
-        }
-    }
-
-    private var canSave: Bool {
-        switch kind {
-        // A half-typed date or an impossible one can't be saved.
-        case .card: !number.isEmpty && (expiry.isEmpty || PaymentHints.expiryStatus(expiry)?.blocks == false)
-        case .bank: !(routing.isEmpty && accountNumber.isEmpty && iban.isEmpty)
-        }
+        if let saved = model.draft(editing: editing) { draft = saved }
     }
 
     /// "visa-4242", "chase-6789": what it's called without a nickname.
     private var suggestedName: String {
         switch kind {
         case .card:
-            let last4 = String(PaymentHints.digits(number).suffix(4))
-            return ItemText.slug("\(PaymentHints.brand(number) ?? "card") \(last4)")
+            let last4 = String(PaymentHints.digits(draft.number.text).suffix(4))
+            return ItemText.slug("\(draft.brand ?? "card") \(last4)")
         case .bank:
-            let last4 = String((accountNumber.isEmpty ? iban : accountNumber).suffix(4))
-            return ItemText.slug("\(bank.isEmpty ? "bank" : bank) \(last4)")
+            let last4 = String((draft.accountNumber.text.isEmpty ? draft.iban.text : draft.accountNumber.text).suffix(4))
+            return ItemText.slug("\(draft.bank.isEmpty ? "bank" : draft.bank) \(last4)")
         }
     }
 
+    /// The draft under the name it will be saved as.
+    private var named: ItemDraft {
+        var named = draft
+        named.name = model.itemName(folder: kind == .card ? "cards" : "banks", nickname: nickname,
+                                    suggested: suggestedName, editing: editing)
+        return named
+    }
+
+    private var issues: [DraftIssue] { named.issues }
+
+    private func error(_ field: DraftField) -> String? {
+        showErrors ? issues.first { $0.field == field }?.message : nil
+    }
+
     private func save() {
-        let fields: [String: String] = switch kind {
-        case .card:
-            ["kind": "card", "number": number, "cardholder": cardholder, "expiry": expiry,
-             "cvv": cvv, "pin": pin, "billing_zip": billingZip, "card_color": cardColor?.rawValue ?? ""]
-        case .bank:
-            ["kind": "bank", "bank": bank, "holder": holder, "account_type": accountType, "routing": routing,
-             "account_number": accountNumber, "iban": iban, "swift": swift, "pin": pin]
+        guard issues.isEmpty else {
+            showErrors = true
+            tries += 1
+            return
         }
-        let folder = kind == .card ? "cards" : "banks"
         do {
-            if let editing {
-                var changes = fields
-                // Set from the card's own screen when editing.
-                changes["card_color"] = nil
-                onSaved(try model.updateItem(editing, fields: changes, folder: folder, nickname: nickname))
-            } else {
-                try model.addItem(fields: fields, folder: folder, nickname: nickname, suggested: suggestedName)
-            }
+            onSaved(try model.save(named))
             dismiss()
         } catch {
             self.error = error.localizedDescription

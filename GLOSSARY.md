@@ -24,6 +24,10 @@ _Avoid_: Extra field, user field
 A set of changes to one existing item, which may include its name. Anything the edit doesn't mention is kept, and removing a field is always explicit.
 _Avoid_: Save, update
 
+**Draft**:
+An item being written in a form: a new one, or an edit in progress. It knows what stops it being saved. Each hidden field in a draft of an existing item is untouched, replaced, or removed, and only replaced and removed ones change.
+_Avoid_: Form state, editor model
+
 **Hidden field**:
 A field whose value stays masked until someone asks to reveal it, such as a password or a 2FA secret. It can be in any kind of item.
 _Avoid_: Sensitive field, concealed field
