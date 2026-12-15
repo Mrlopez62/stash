@@ -20,9 +20,9 @@ use std::ptr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+use stash_core::field::{self, Shown};
 use stash_core::item::{
-    BankDetails, CARD_COLOR, CARD_COLORS, CardDetails, FieldValue, ONE_TIME_PASSWORD,
-    RECOVERY_CODES,
+    BankDetails, CARD_COLOR, CardDetails, FieldValue, ONE_TIME_PASSWORD, RECOVERY_CODES,
 };
 use stash_core::otp::Totp;
 use stash_core::{Edit, FieldKind, Item, KdfParams, Kind, Vault, generate, payment};
@@ -163,7 +163,7 @@ fn phone_item(json: &str) -> Result<Item, String> {
             })
             .map_err(|e| e.to_string())?;
             if let Some(color) = text("card_color") {
-                if !CARD_COLORS.contains(&color) {
+                if !field::standard(Kind::Card, CARD_COLOR).is_some_and(|s| s.allows(color)) {
                     return Err("unknown card color".to_owned());
                 }
                 item.set(CARD_COLOR, FieldKind::Text, color);
@@ -533,7 +533,10 @@ pub unsafe extern "C" fn stash_item(
     let fields: Vec<Value> = item
         .fields
         .iter()
-        .filter(|f| f.label != CARD_COLOR)
+        // A card's color is how it's drawn, sent as `card_color`.
+        .filter(|f| {
+            field::standard(item.kind, &f.label).is_none_or(|s| s.shown != Shown::Appearance)
+        })
         .map(|f| {
             let mut field = json!({ "label": f.label, "kind": f.kind });
             if !f.kind.is_sensitive() && f.kind != FieldKind::Otp {

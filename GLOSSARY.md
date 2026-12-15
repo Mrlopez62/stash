@@ -12,6 +12,14 @@ _Avoid_: Entry, record
 One labelled value in an item. Labels that differ only in case, spaces, dashes, or underscores name the same field, and an item has at most one of each.
 _Avoid_: Attribute, property
 
+**Standard field**:
+A field stash knows by its label within a kind of item, such as a card's number or a login's website. Whether it's secret, how it's stored, and whether it goes to the phone are known from that label.
+_Avoid_: Built-in field, known field
+
+**Custom field**:
+Any field that isn't a standard field for its item's kind, including a card label on a bank account. It's treated as secret and never goes to the phone.
+_Avoid_: Extra field, user field
+
 **Edit**:
 A set of changes to one existing item, which may include its name. Anything the edit doesn't mention is kept, and removing a field is always explicit.
 _Avoid_: Save, update
