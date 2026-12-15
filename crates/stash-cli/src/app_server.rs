@@ -25,8 +25,8 @@ use stash_core::generate::{self, Rules};
 use stash_core::import;
 use stash_core::item::FieldValue;
 use stash_core::otp::Totp;
-use stash_core::{Error, Field, FieldKind, Item, KdfParams, Kind, Vault};
-use zeroize::Zeroizing;
+use stash_core::{Edit, Error, Field, FieldKind, Item, KdfParams, Kind, Vault};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{text, touchid};
 
@@ -70,6 +70,7 @@ impl From<Error> for Failure {
     fn from(e: Error) -> Self {
         let code = match &e {
             Error::NotFound(_) | Error::NoSuchField(..) => code::NOT_FOUND,
+            Error::InvalidEdit(_) | Error::InvalidOtp(_) => code::INVALID_PARAMS,
             Error::WrongPassword => code::WRONG_PASSWORD,
             Error::NeedsUpgrade | Error::UpgradeBlocked => code::NEEDS_UPGRADE,
             Error::AlreadyExists(_) => code::ALREADY_EXISTS,
@@ -184,6 +185,7 @@ impl Server {
             "otp" => self.otp(&params),
             "otp_uri" => self.otp_uri(&params),
             "save" => self.save(&params),
+            "edit" => self.edit(&params),
             "delete" => self.delete(&params),
             "ssh_generate" => self.ssh_generate(&params),
             "ssh_import" => self.ssh_import(&params),
@@ -497,104 +499,65 @@ impl Server {
         Ok(json!({ "uri": uri.as_str(), "issuer": issuer, "account": account }))
     }
 
-    /// Create or update an item. Fields sent without a `value` keep their
-    /// stored value, so the app can edit an item without ever loading its
-    /// secrets. `notes: null` keeps the stored notes.
+    /// Create an item. Changing one that exists is `edit`.
     fn save(&mut self, params: &Value) -> Reply {
+        if params.get("original_name").is_some() {
+            return Err(Failure::params(
+                "`save` only creates items: send changes with `edit`",
+            ));
+        }
         let request: SaveRequest = serde_json::from_value(params.clone())
             .map_err(|e| Failure::params(format!("invalid item: {e}")))?;
-        let touches_sensitive = request.kind.is_sensitive()
-            || match &request.original_name {
-                Some(original) => self.is_sensitive(original)?,
-                None => false,
-            };
-        if touches_sensitive {
-            let reason = format!("save changes to “{}” in the stash app", request.name);
+        if request.kind.is_sensitive() {
+            let reason = format!("save “{}” in the stash app", request.name);
             return self.with_sensitive(params, &reason, |me| me.save_now(request));
         }
         self.save_now(request)
     }
 
     fn save_now(&mut self, request: SaveRequest) -> Reply {
-        let vault = self.vault()?;
-        let existing = match &request.original_name {
-            Some(original) => Some(vault.item(original)?),
-            None => None,
-        };
-        // A card, bank account, or SSH key keeps its kind: turning one into
-        // another kind would let kept values land outside the sensitive seal.
-        if let Some(old) = &existing
-            && old.kind.is_sensitive()
-            && old.kind != request.kind
-        {
-            return Err(Failure::params(format!(
-                "a {} can't be changed into a {}",
-                old.kind, request.kind
-            )));
-        }
-        let renamed = request
-            .original_name
-            .as_deref()
-            .is_some_and(|o| o != request.name);
-        if (existing.is_none() || renamed) && vault.contains(&request.name)? {
-            return Err(Error::AlreadyExists(request.name.clone()).into());
-        }
-
         let mut fields = Vec::with_capacity(request.fields.len());
         for f in &request.fields {
-            // A kept value keeps its stored kind too: a client can't turn a
-            // concealed value (a private key, say) into a visible one.
-            let mut kind = f.kind;
-            let value = match &f.value {
-                Some(v) => {
-                    if f.kind == FieldKind::Otp {
-                        Totp::parse_new(v)
-                            .map_err(|e| Failure::params(format!("{}: {e}", f.label)))?;
-                    }
-                    Zeroizing::new(v.clone())
-                }
-                None => {
-                    let kept = existing
-                        .as_ref()
-                        .and_then(|item| item.fields.iter().find(|old| old.label == f.label));
-                    match kept {
-                        Some(old) => {
-                            kind = old.kind;
-                            Zeroizing::new(old.value.clone())
-                        }
-                        None => {
-                            return Err(Failure::params(format!(
-                                "`{}` has no stored value to keep",
-                                f.label
-                            )));
-                        }
-                    }
-                }
-            };
-            fields.push(Field::new(&f.label, kind, value.as_str()));
+            if f.kind == FieldKind::Otp {
+                Totp::parse_new(&f.value)
+                    .map_err(|e| Failure::params(format!("{}: {e}", f.label)))?;
+            }
+            fields.push(Field::new(&f.label, f.kind, &f.value));
         }
         if request.kind == Kind::Secret && fields.first().is_none_or(|f| f.value.is_empty()) {
             return Err(Failure::params("a secret needs a value"));
         }
-        let notes = match (&request.notes, &existing) {
-            (Some(n), _) => n.clone(),
-            (None, Some(item)) => item.notes.clone(),
-            (None, None) => String::new(),
-        };
         let mut item = Item {
             kind: request.kind,
             fields,
-            notes,
-            created: existing.as_ref().map_or(0, |i| i.created),
+            notes: request.notes.clone(),
+            created: 0,
             updated: 0,
             summary: None,
         };
-        vault.put(&request.name, &item, true)?;
-        if renamed {
-            vault.remove(request.original_name.as_deref().expect("renamed"))?;
-        }
-        item.notes.clear();
+        let result = self.vault()?.put(&request.name, &item, false);
+        item.notes.zeroize();
+        result?;
         Ok(json!({}))
+    }
+
+    /// Change an existing item: `{"name": …, "edit": {"rename", "notes",
+    /// "changes"}}`, as [`Edit`] decodes it. Only what's listed changes, so a
+    /// field another client changed meanwhile is kept, and values the app
+    /// never loaded stay as they are.
+    fn edit(&mut self, params: &Value) -> Reply {
+        let name = name_param(params, "name")?;
+        let edit: Edit = serde_json::from_value(params.get("edit").cloned().unwrap_or(json!({})))
+            .map_err(|e| Failure::params(format!("invalid edit: {e}")))?;
+        let edit_now = |me: &mut Self| -> Reply {
+            me.vault()?.edit(&name, &edit)?;
+            Ok(json!({}))
+        };
+        if self.is_sensitive(&name)? {
+            let reason = format!("save changes to “{name}” in the stash app");
+            return self.with_sensitive(params, &reason, edit_now);
+        }
+        edit_now(self)
     }
 
     /// A new Ed25519 key. Returns only the public half.
@@ -758,35 +721,28 @@ fn import_preview(params: &Value) -> Reply {
 struct SaveField {
     label: String,
     kind: FieldKind,
-    #[serde(default)]
-    value: Option<String>,
+    value: String,
 }
 
 impl Drop for SaveField {
     fn drop(&mut self) {
-        if let Some(v) = &mut self.value {
-            zeroize::Zeroize::zeroize(v);
-        }
+        self.value.zeroize();
     }
 }
 
 #[derive(Deserialize)]
 struct SaveRequest {
     name: String,
-    #[serde(default)]
-    original_name: Option<String>,
     kind: Kind,
     #[serde(default)]
     fields: Vec<SaveField>,
     #[serde(default)]
-    notes: Option<String>,
+    notes: String,
 }
 
 impl Drop for SaveRequest {
     fn drop(&mut self) {
-        if let Some(n) = &mut self.notes {
-            zeroize::Zeroize::zeroize(n);
-        }
+        self.notes.zeroize();
     }
 }
 
@@ -987,117 +943,115 @@ mod tests {
     }
 
     #[test]
-    fn edits_keep_values_the_app_never_loaded() {
+    fn edits_change_only_what_they_list() {
         let mut f = Fixture::new();
         f.github();
+        // Another client adds a field after the app loaded the item.
         f.ok(
-            "save",
-            json!({
-                "name": "github",
-                "original_name": "github",
-                "kind": "login",
-                "fields": [
-                    { "label": "username", "kind": "text", "value": "hubot" },
-                    { "label": "password", "kind": "concealed" },
-                    { "label": "one-time password", "kind": "otp" },
-                ],
-            }),
+            "edit",
+            json!({ "name": "github", "edit": { "changes": [
+                { "op": "set", "label": "team", "value": "core" } ] } }),
         );
-        assert_eq!(
-            f.ok("reveal", json!({ "name": "github", "field": "password" }))["value"],
-            "hunter2!"
-        );
-        assert_eq!(
-            f.ok("reveal", json!({ "name": "github", "field": "notes" }))["value"],
-            "recovery codes in the safe"
-        );
-        let item = f.ok("item", json!({ "name": "github" }));
-        assert_eq!(
-            item["fields"].as_array().unwrap().len(),
-            3,
-            "website was removed"
-        );
-        assert_eq!(item["fields"][0]["value"], "hubot");
-    }
-
-    #[test]
-    fn recovery_codes_are_hidden_kept_replaced_and_removed() {
-        let mut f = Fixture::new();
-        let save = |f: &mut Fixture, from: Option<&str>, name: &str, codes: Option<Value>| {
-            let mut fields =
-                vec![json!({ "label": "password", "kind": "concealed", "value": "pw" })];
-            fields.extend(codes);
-            let mut params = json!({ "name": name, "kind": "login", "fields": fields });
-            if let Some(from) = from {
-                params["original_name"] = json!(from);
-            }
-            f.ok("save", params);
-        };
-        let reveal = |name: &str| json!({ "name": name, "field": "recovery codes" });
-
-        // Sent as plain text, they're still concealed, and tidied.
-        let typed = json!({ "label": "recovery codes", "kind": "text", "value": " aaaa 1111 \n\nbbbb-2222\n" });
-        save(&mut f, None, "github", Some(typed));
-        let item = f.ok("item", json!({ "name": "github" }));
-        assert_eq!(item["fields"][1]["kind"], "concealed");
-        assert!(item["fields"][1].get("value").is_none(), "{item}");
-        assert_eq!(
-            f.ok("reveal", reveal("github"))["value"],
-            "aaaa 1111\nbbbb-2222"
-        );
-
-        // Sent without a value, they're kept, through a rename too.
-        let kept = json!({ "label": "recovery codes", "kind": "concealed" });
-        save(&mut f, Some("github"), "work/github", Some(kept));
-        assert_eq!(
-            f.ok("reveal", reveal("work/github"))["value"],
-            "aaaa 1111\nbbbb-2222"
-        );
-
-        // A new list replaces them; leaving the field out removes them.
-        let fewer = json!({ "label": "recovery codes", "kind": "concealed", "value": "bbbb-2222" });
-        save(&mut f, Some("work/github"), "work/github", Some(fewer));
-        assert_eq!(f.ok("reveal", reveal("work/github"))["value"], "bbbb-2222");
-        save(&mut f, Some("work/github"), "work/github", None);
-        let (_, message) = f.err("reveal", reveal("work/github"));
-        assert!(message.contains("no field"), "{message}");
-    }
-
-    #[test]
-    fn renames_and_refuses_clobbering() {
-        let mut f = Fixture::new();
-        f.github();
-        f.ok("save", json!({ "name": "other", "kind": "secret", "fields": [{ "label": "value", "kind": "concealed", "value": "x" }] }));
-        let (c, _) = f.err(
-            "save",
-            json!({ "name": "other", "original_name": "github", "kind": "login", "fields": [] }),
-        );
-        assert_eq!(c, code::ALREADY_EXISTS);
         f.ok(
-            "save",
-            json!({ "name": "work/github", "original_name": "github", "kind": "login",
-                    "fields": [{ "label": "password", "kind": "concealed" }] }),
+            "edit",
+            json!({ "name": "github", "edit": {
+                "rename": "work/github",
+                "changes": [
+                    { "op": "set", "label": "username", "kind": "text", "value": "hubot" },
+                    { "op": "remove", "label": "website" },
+                ] } }),
         );
-        let names: Vec<String> = f.ok("list", json!({}))["items"]
+        let item = f.ok("item", json!({ "name": "work/github" }));
+        let labels: Vec<&str> = item["fields"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|i| i["name"].as_str().unwrap().to_owned())
+            .map(|x| x["label"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["other", "work/github"]);
         assert_eq!(
-            f.ok(
-                "reveal",
-                json!({ "name": "work/github", "field": "password" })
-            )["value"],
-            "hunter2!"
+            labels,
+            ["username", "password", "one-time password", "team"]
         );
+        assert_eq!(item["fields"][0]["value"], "hubot");
+        let reveal = |field: &str| json!({ "name": "work/github", "field": field });
+        assert_eq!(f.ok("reveal", reveal("password"))["value"], "hunter2!");
+        assert_eq!(
+            f.ok("reveal", reveal("notes"))["value"],
+            "recovery codes in the safe"
+        );
+        assert_eq!(
+            f.err("item", json!({ "name": "github" })).0,
+            code::NOT_FOUND
+        );
+
+        // A login without a password can still be edited.
+        let edit =
+            |changes: Value| json!({ "name": "work/github", "edit": { "changes": changes } });
+        f.ok(
+            "edit",
+            edit(json!([{ "op": "remove", "label": "password" }])),
+        );
+        f.ok(
+            "edit",
+            edit(json!([{ "op": "set", "label": "team", "value": "infra" }])),
+        );
+
+        // The rules hold, and renaming onto another item is refused.
+        let (c, m) = f.err(
+            "edit",
+            edit(json!([{ "op": "set", "label": "Team", "kind": "otp", "value": "short" }])),
+        );
+        assert_eq!(c, code::INVALID_PARAMS, "{m}");
+        let (c, _) = f.err("edit", edit(json!([{ "op": "rewrite" }])));
+        assert_eq!(c, code::INVALID_PARAMS);
+        f.ok("save", json!({ "name": "other", "kind": "secret", "fields": [{ "label": "value", "kind": "concealed", "value": "x" }] }));
+        let (c, _) = f.err(
+            "edit",
+            json!({ "name": "work/github", "edit": { "rename": "other" } }),
+        );
+        assert_eq!(c, code::ALREADY_EXISTS);
+    }
+
+    #[test]
+    fn save_only_creates() {
+        let mut f = Fixture::new();
+        f.github();
+        let (c, _) = f.err(
+            "save",
+            json!({ "name": "github", "kind": "login", "fields": [] }),
+        );
+        assert_eq!(c, code::ALREADY_EXISTS);
+        let (c, m) = f.err(
+            "save",
+            json!({ "name": "work/github", "original_name": "github", "kind": "login", "fields": [] }),
+        );
+        assert_eq!(c, code::INVALID_PARAMS);
+        assert!(m.contains("edit"), "{m}");
         let (c, _) = f.err(
             "save",
             json!({ "name": "new", "kind": "login",
-            "fields": [{ "label": "password", "kind": "concealed" }] }),
+                    "fields": [{ "label": "password", "kind": "concealed" }] }),
         );
-        assert_eq!(c, code::INVALID_PARAMS, "nothing to keep on a new item");
+        assert_eq!(c, code::INVALID_PARAMS, "a new field needs a value");
+
+        // Recovery codes sent as plain text are still hidden, and tidied.
+        f.ok(
+            "save",
+            json!({ "name": "gitlab", "kind": "login", "fields": [
+                { "label": "password", "kind": "concealed", "value": "pw" },
+                { "label": "recovery codes", "kind": "text", "value": " aaaa 1111 \n\nbbbb-2222\n" },
+            ] }),
+        );
+        let item = f.ok("item", json!({ "name": "gitlab" }));
+        assert_eq!(item["fields"][1]["kind"], "concealed");
+        assert!(item["fields"][1].get("value").is_none(), "{item}");
+        assert_eq!(
+            f.ok(
+                "reveal",
+                json!({ "name": "gitlab", "field": "recovery codes" })
+            )["value"],
+            "aaaa 1111\nbbbb-2222"
+        );
     }
 
     #[test]
@@ -1189,6 +1143,17 @@ mod tests {
             code::NEEDS_PASSWORD,
             "the sensitive key was forgotten after the reveal"
         );
+
+        // Changing a card needs the key too, and its rules hold.
+        let color = |color: &str| {
+            json!({ "name": "visa", "password": "correct horse", "edit": { "changes": [
+                { "op": "set", "label": "card color", "value": color } ] } })
+        };
+        let mut no_password = color("midnight");
+        no_password.as_object_mut().unwrap().remove("password");
+        assert_eq!(f.err("edit", no_password).0, code::NEEDS_PASSWORD);
+        f.ok("edit", color("midnight"));
+        assert_eq!(f.err("edit", color("plaid")).0, code::INVALID_PARAMS);
 
         // The backend validates whatever the app sends.
         let (c, m) = f.err(

@@ -4,7 +4,6 @@ name: CI
 #   even docs-only PRs need them.
 # - Pushes to main (merges, already checked in their PR) run Linux only, and
 #   skip docs-only changes.
-# - Pushes to dev run nothing on their own: the open PR's run covers them.
 # - A newer push cancels the older run for the same branch.
 on:
   push:
@@ -52,6 +51,9 @@ jobs:
       - name: Build the Mac app
         if: runner.os == 'macOS'
         run: swift build -c release --package-path macos/StashApp
+      - name: Test the Mac app
+        if: runner.os == 'macOS'
+        run: swift test --package-path macos/StashApp
       - name: Build the iPhone app (simulator)
         if: runner.os == 'macOS'
         run: |

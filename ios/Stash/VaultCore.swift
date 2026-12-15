@@ -131,27 +131,14 @@ final class VaultCore: @unchecked Sendable {
         if !ok { throw Self.take(error) }
     }
 
-    /// Replace an existing item's details, and rename it if `newName` is set.
-    /// See `stash_update_item` for what's kept when `fields` leaves it out.
-    func updateItem(name: String, newName: String? = nil, fields: [String: String]) throws {
-        let data = try JSONSerialization.data(withJSONObject: fields)
+    /// Change an existing item: only what `request` lists changes. The same
+    /// edit JSON the Mac app sends.
+    func edit(_ request: EditRequest) throws {
+        let data = try JSONSerialization.data(withJSONObject: request.edit)
         var error: UnsafeMutablePointer<CChar>?
-        let ok = name.withCString { n in
-            String(decoding: data, as: UTF8.self).withCString { json in
-                if let newName {
-                    newName.withCString { stash_update_item(handle, n, $0, json, &error) }
-                } else {
-                    stash_update_item(handle, n, nil, json, &error)
-                }
-            }
+        let ok = request.name.withCString { n in
+            String(decoding: data, as: UTF8.self).withCString { stash_edit_item(handle, n, $0, &error) }
         }
-        if !ok { throw Self.take(error) }
-    }
-
-    /// "" goes back to the card network's color.
-    func setCardColor(_ name: String, color: String) throws {
-        var error: UnsafeMutablePointer<CChar>?
-        let ok = name.withCString { n in color.withCString { stash_set_card_color(handle, n, $0, &error) } }
         if !ok { throw Self.take(error) }
     }
 

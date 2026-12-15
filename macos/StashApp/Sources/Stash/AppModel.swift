@@ -250,8 +250,20 @@ final class AppModel: ObservableObject {
             try await backend?.save(request)
             ok = true
             await reload()
-            if request.originalName == nil { showCreated(request.name) }
+            showCreated(request.name)
             await select(request.name)
+        }
+        return ok
+    }
+
+    func edit(_ request: EditRequest) async -> Bool {
+        if request.isEmpty { return true }
+        var ok = false
+        await run {
+            try await backend?.edit(request)
+            ok = true
+            await reload()
+            await select(request.newName)
         }
         return ok
     }
@@ -441,8 +453,24 @@ final class MockBackend: VaultBackend {
         let value = { (label: String) in request.fields.first { $0.label == label }?.value ?? nil }
         let summary = ItemSummary(name: request.name, kind: request.kind, username: value("username"),
                                   url: value("website"), hasOtp: false, updated: Int(Date().timeIntervalSince1970))
-        items.removeAll { $0.name == (request.originalName ?? request.name) }
+        items.removeAll { $0.name == request.name }
         items.append(summary)
+    }
+    func edit(_ request: EditRequest) async throws {
+        guard let i = items.firstIndex(where: { $0.name == request.name }) else {
+            throw BackendError(code: -32002, message: "\(request.name) isn't in the vault")
+        }
+        for change in request.changes {
+            switch change {
+            case let .set("username", _, value): items[i].username = value
+            case let .set("website", _, value): items[i].url = value
+            case .remove("username"): items[i].username = nil
+            case .remove("website"): items[i].url = nil
+            default: break
+            }
+        }
+        items[i].name = request.newName
+        items[i].updated = Int(Date().timeIntervalSince1970)
     }
     func delete(_ name: String) async throws {}
     func generate(length: Int, symbols: Bool) async throws -> String { "q7#Vd!xP2m@Kz9&Lw4$Rt8" }

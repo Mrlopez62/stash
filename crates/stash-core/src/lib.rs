@@ -3,6 +3,7 @@
 //! See `docs/threat-model.md` in the repository for the security design.
 
 pub mod crypto;
+mod edit;
 mod error;
 pub mod generate;
 pub mod import;
@@ -16,6 +17,7 @@ pub mod ssh;
 mod vault;
 
 pub use crypto::KdfParams;
+pub use edit::{Change, Edit};
 pub use error::Error;
 pub use item::{Field, FieldKind, Item, Kind};
 pub use name::validate_name;

@@ -8,7 +8,6 @@
 
 ## Checklist
 
-- [ ] The pull request targets `dev`, not `main` (unless this is a release PR from `dev`)
 - [ ] `cargo fmt`, `cargo clippy -- -D warnings`, and `cargo test` pass
 - [ ] No secret values are logged, printed, or `Debug`-formatted
 - [ ] Vault format changes bump `FORMAT_VERSION` and include a migration
