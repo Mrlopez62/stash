@@ -14,12 +14,14 @@
 //! produce codes). This mirrors how 1Password models items, so the Mac app
 //! can show and edit any of them the same way.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::field::{self, Shown, Value, label_key};
+pub use crate::summary::{Masked, Summary};
 use crate::{Error, payment, ssh};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,10 +144,15 @@ pub struct Item {
     #[serde(default)]
     pub updated: u64,
     /// Set only on the redacted copy of a sensitive item (see
-    /// [`Item::redacted`]): its summary, since the values it's computed
-    /// from aren't there.
+    /// [`Item::redacted`]): what its summary needs that its public fields
+    /// don't show. Copies saved before this have only `summary_text`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
+    pub masked: Option<Masked>,
+    /// Set only on the redacted copy: its summary's text, for older stash
+    /// versions, which read only this. Never parsed, except in a copy that
+    /// has no `masked`.
+    #[serde(default, rename = "summary", skip_serializing_if = "Option::is_none")]
+    pub summary_text: Option<String>,
 }
 
 impl Drop for Item {
@@ -439,48 +446,25 @@ impl Item {
         }
     }
 
-    /// A one-line description with nothing sensitive in it, for lists:
-    /// "Visa •••• 4242 · 08/27", "Chase · Checking •••• 6789".
+    /// What can be shown about a card, bank account, or SSH key without its
+    /// sensitive key, from the item or its redacted copy alike. `None` for
+    /// other kinds.
+    pub fn summary(&self) -> Option<Summary> {
+        let masked = match (&self.masked, &self.summary_text) {
+            (Some(masked), _) => Cow::Borrowed(masked),
+            (None, Some(text)) => Cow::Owned(Masked::from_legacy(self, text)),
+            (None, None) => Cow::Owned(Masked::of(self)),
+        };
+        Summary::from_parts(self, &masked)
+    }
+
+    /// The summary's one line, for lists: "Visa •••• 4242 · 08/27",
+    /// "Chase · Checking •••• 6789". For people only: never parse it.
     pub fn subtitle(&self) -> Option<String> {
-        if let Some(summary) = &self.summary {
-            return Some(summary.clone());
-        }
-        let value = |label: &str| self.labeled(label).map(|f| f.value.as_str());
-        match self.kind {
-            Kind::Card => {
-                let number = value(CARD_NUMBER)?;
-                let mut s = format!(
-                    "{} •••• {}",
-                    payment::brand(number).name(),
-                    payment::last4(number)
-                );
-                if let Some(expiry) = value(EXPIRY) {
-                    s.push_str(&format!(" · {expiry}"));
-                }
-                Some(s)
-            }
-            Kind::Bank => {
-                let tail = value(ACCOUNT_NUMBER).or(value(IBAN)).map(payment::last4);
-                let parts: Vec<String> = [
-                    value(BANK_NAME).map(str::to_owned),
-                    match (value(ACCOUNT_TYPE), tail) {
-                        (Some(t), Some(l)) => Some(format!("{} •••• {l}", capitalize(t))),
-                        (None, Some(l)) => Some(format!("•••• {l}")),
-                        (Some(t), None) => Some(capitalize(t)),
-                        (None, None) => None,
-                    },
-                ]
-                .into_iter()
-                .flatten()
-                .collect();
-                (!parts.is_empty()).then(|| parts.join(" · "))
-            }
-            Kind::Ssh => {
-                let fp = value(FINGERPRINT)?;
-                Some(format!("Ed25519 · {}…", &fp[..fp.len().min(19)]))
-            }
-            _ => None,
-        }
+        self.summary()
+            .map(|s| s.text())
+            .filter(|t| !t.is_empty())
+            .or_else(|| self.summary_text.clone())
     }
 
     pub fn note(text: impl Into<String>) -> Self {
@@ -496,7 +480,8 @@ impl Item {
             notes: String::new(),
             created: 0,
             updated: 0,
-            summary: None,
+            masked: None,
+            summary_text: None,
         }
     }
 
@@ -592,7 +577,8 @@ impl Item {
     /// notes. The full item is sealed separately.
     pub fn redacted(&self) -> Item {
         let mut copy = self.clone();
-        copy.summary = self.subtitle();
+        copy.masked = Some(Masked::of(self));
+        copy.summary_text = self.subtitle();
         // An allowlist of standard fields, not the field's kind: a kind can
         // be changed by whoever edits the item, but a value is only shown
         // here if it's a known non-secret detail (cardholder, expiry, SSH
@@ -618,18 +604,12 @@ impl Item {
 
     /// Whether this is a redacted copy (see [`Item::redacted`]).
     pub fn is_redacted(&self) -> bool {
-        self.summary.is_some()
+        self.masked.is_some() || self.summary_text.is_some()
     }
 
     pub fn has_otp(&self) -> bool {
         self.fields.iter().any(|f| f.kind == FieldKind::Otp)
     }
-}
-
-fn capitalize(s: &str) -> String {
-    let mut c = s.chars();
-    c.next()
-        .map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
 }
 
 fn value_of(f: &Field) -> FieldValue<'_> {
