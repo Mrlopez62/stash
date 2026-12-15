@@ -5,47 +5,6 @@ import AppKit
 import Carbon.HIToolbox
 import SwiftUI
 
-extension AppModel {
-    /// Copy an item's main value without opening it.
-    func copyPrimary(_ item: ItemSummary) async -> Bool {
-        guard let backend else { return false }
-        do {
-            let detail = try await backend.item(item.name)
-            // An SSH key's useful half is public: copy that, never the private key.
-            if detail.kind == .ssh {
-                guard let key = detail.fields.first(where: { $0.label == "public key" })?.value else { return false }
-                Clipboard.copy(key)
-                return true
-            }
-            guard let field = detail.fields.first(where: { $0.kind == .concealed }) else {
-                if detail.hasNotes {
-                    Clipboard.copySecret(try await backend.reveal(item.name, field: "notes"))
-                    return true
-                }
-                return false
-            }
-            Clipboard.copySecret(try await backend.reveal(item.name, field: field.label))
-            return true
-        } catch let e as BackendError where e.isLocked {
-            screen = .locked
-        } catch {
-            self.error = error.localizedDescription
-        }
-        return false
-    }
-
-    func copyOTP(for item: ItemSummary) async -> Bool {
-        guard let backend else { return false }
-        do {
-            Clipboard.copySecret(try await backend.otp(item.name).code)
-            return true
-        } catch {
-            self.error = error.localizedDescription
-            return false
-        }
-    }
-}
-
 struct QuickAccessView: View {
     @EnvironmentObject var model: AppModel
     let close: () -> Void
@@ -85,7 +44,12 @@ struct QuickAccessView: View {
             }
             .padding(14)
 
-            if case .unlocked = model.screen {
+            if let prompt = model.passwordPrompt, prompt.place == .quickAccess {
+                Rectangle().fill(Color.line).frame(height: 1)
+                PasswordPromptForm(prompt: prompt)
+                    .id(prompt.id)
+                    .padding(14)
+            } else if case .unlocked = model.screen {
                 if results.isEmpty {
                     Rectangle().fill(Color.line).frame(height: 1)
                     Text(query.isEmpty ? "Your vault is empty." : "No matches for “\(query)”")
@@ -103,6 +67,9 @@ struct QuickAccessView: View {
                     .padding(6)
                 }
                 Rectangle().fill(Color.line).frame(height: 1)
+                if let error = model.failures[.quickAccess] {
+                    errorLine(error)
+                }
                 HStack(spacing: 14) {
                     if let copied {
                         Label("Copied \(copied) · clears in \(Int(Clipboard.clearAfter))s", systemImage: "checkmark.circle.fill")
@@ -122,9 +89,12 @@ struct QuickAccessView: View {
                 .padding(.vertical, 9)
                 .background(Color.surfaceRaised)
             } else {
+                if let error = model.failures[.quickAccess] {
+                    errorLine(error)
+                }
                 Rectangle().fill(Color.line).frame(height: 1)
                 Button {
-                    Task { await model.unlockWithTouchID() }
+                    Task { await model.unlockWithTouchID(from: .quickAccess) }
                 } label: {
                     Label("Unlock stash", systemImage: "touchid").frame(maxWidth: .infinity)
                 }
@@ -139,8 +109,18 @@ struct QuickAccessView: View {
         .onAppear {
             query = ""
             copied = nil
+            model.failures[.quickAccess] = nil
             focused = true
         }
+    }
+
+    private func errorLine(_ text: String) -> some View {
+        Label(text, systemImage: "exclamationmark.circle")
+            .font(.plex(12.5))
+            .foregroundStyle(Color.danger)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
     }
 
     private func copyHighlighted() async {
@@ -219,6 +199,8 @@ final class QuickAccessController {
     }
 
     func hide() {
+        // A prompt nobody can see answers nothing.
+        if model.passwordPrompt?.place == .quickAccess { model.cancelPasswordPrompt() }
         panel?.orderOut(nil)
     }
 

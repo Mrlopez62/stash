@@ -10,7 +10,11 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 ### Changed
 - **A declined prompt in the browser pauses all of its prompts.** For 10 seconds after you decline any browser autofill prompt, stash shows no other, including unlocks for login fills. Before, only payment fills paused. Login fills that need no prompt still work.
 - **`stash mcp` pauses after a declined prompt.** For 10 seconds after you decline an AI agent's request, its next requests are refused without a prompt, as the SSH agent and browser already do, so an agent can't keep asking until you approve out of habit.
-- **The Mac app falls back to your master password when Touch ID can't be used** (for example after too many failed attempts) to show or change a card, bank account, or SSH key. Before, it showed an error.
+- **The Mac app asks for your master password when Touch ID can't be used** to show, copy, add, change, or import a card, bank account, or SSH key: when Touch ID isn't set up, or after too many failed attempts. The prompt names what it's for, opens in the main window or in Quick Access, and asks again each time. Before, it showed an error and there was no way in.
+- **Locking clears every part of the Mac app.** When the vault locks, Quick Access forgets its item list too, and an open editor or import sheet closes.
+
+### Fixed
+- **Mac app errors no longer vanish.** A failed reveal, copy, or 2FA code in the main window now shows a dismissable message, and Quick Access shows its own. Before, nothing appeared.
 
 ### Fixed
 - **A bank account's IBAN row in the Mac app showed the account number's last four digits** when the account has both. Each hidden number now shows its own last four, or only dots when an account saved by an older version doesn't say. Card faces, lists, and the browser's "already saved" check for cards now use the summary's facts (brand, last four, expiry) instead of reading them back out of its text.

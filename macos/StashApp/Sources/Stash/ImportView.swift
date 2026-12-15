@@ -343,14 +343,14 @@ struct ImportView: View {
     }
 
     private func load() async {
-        do {
-            guard let backend = model.backend else { return }
-            let preview = try await backend.importPreview(path: file.url.path)
-            selected = Set(preview.entries.map(\.index))
-            stage = .review(preview)
-        } catch {
-            stage = .failed(error.localizedDescription)
+        guard let preview = await model.importPreview(path: file.url.path) else {
+            // Shown here, not in the window behind.
+            stage = .failed(model.error ?? "Couldn't read this file.")
+            model.error = nil
+            return
         }
+        selected = Set(preview.entries.map(\.index))
+        stage = .review(preview)
     }
 
     private func runImport(_ preview: ImportPreview) async {
@@ -362,6 +362,7 @@ struct ImportView: View {
             // A cancelled Touch ID prompt leaves no error: just try again.
             stage = .review(preview)
             importError = model.error
+            model.error = nil
             return
         }
         stage = .done(result)

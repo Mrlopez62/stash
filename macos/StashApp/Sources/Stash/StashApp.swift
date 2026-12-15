@@ -101,7 +101,6 @@ struct SettingsView: View {
     @EnvironmentObject var model: AppModel
     @AppStorage("clipboardSeconds") private var clipboardSeconds = 30.0
     @ViewState private var password = ""
-    @ViewState private var message: String?
 
     var body: some View {
         Form {
@@ -119,19 +118,10 @@ struct SettingsView: View {
                 } else if model.status?.touchIdAvailable == true {
                     SecureField("Master password", text: $password)
                     Button("Turn On Touch ID") {
-                        Task {
-                            do {
-                                try await model.backend?.enableTouchID(password: password)
-                                password = ""
-                                model.status = try? await model.backend?.status()
-                                message = nil
-                            } catch {
-                                message = error.localizedDescription
-                            }
-                        }
+                        Task { if await model.enableTouchID(password: password) { password = "" } }
                     }
                     .disabled(password.isEmpty)
-                    if let message { Text(message).foregroundStyle(.red).font(.caption) }
+                    if let message = model.failures[.settings] { Text(message).foregroundStyle(.red).font(.caption) }
                 } else {
                     Text("Touch ID isn't available on this Mac.").foregroundStyle(.secondary)
                 }
@@ -165,7 +155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     override init() {
         BrandFonts.register()
         if options.mock {
-            model = AppModel(backend: MockBackend(locked: options.locked))
+            model = AppModel(backend: MockBackend(locked: options.locked, noTouchID: options.noTouchID))
         } else {
             model = AppModel(backend: try? RPCBackend())
         }
@@ -255,7 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         check(m.selection == "work/github" && !m.items.contains { $0.name == "github" }, "a rename selects the new name")
 
         m = await fresh(.kind(.login))
-        _ = await m.addSSHKey(name: "ssh/new") { try await $0.sshGenerate(name: "ssh/new", comment: nil) }
+        _ = await m.generateSSHKey(name: "ssh/new", comment: nil)
         check(m.filter == .kind(.ssh), "an SSH key made in Logins goes to SSH Keys")
 
         // With the inspector open at the default window size, the table is
@@ -336,12 +326,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 .init(label: "website", kind: .url, value: "https://github.com"),
                 .init(label: "one-time password", kind: .otp, value: "JBSWY3DPEHPK3PXP"),
                 .init(label: ItemText.recoveryCodes, kind: .concealed, value: "aaaa-1111\nbbbb-2222\n"),
-            ], notes: "recovery codes"))
+            ], notes: "recovery codes"), password: nil)
             let items = try await b.list()
             say("list: \(items.map { "\($0.name)[\($0.kind.rawValue) otp=\($0.hasOtp)]" })")
             let d = try await b.item("selftest/github")
             say("item fields: \(d.fields.map { "\($0.label)=\($0.value ?? "<hidden>")" }) notes=\(d.hasNotes)")
-            say("reveal password: \(try await b.reveal("selftest/github", field: "password"))")
+            say("reveal password: \(try await b.reveal("selftest/github", field: "password", password: nil))")
             let code = try await b.otp("selftest/github")
             say("otp: \(code.code.count) digits, \(code.remaining)s left")
             try await b.edit(EditRequest(original: d, name: "selftest/github", fields: [
@@ -349,14 +339,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 .init(label: "password", kind: .concealed, value: nil),
                 .init(label: "one-time password", kind: .otp, value: nil),
                 .init(label: ItemText.recoveryCodes, kind: .concealed, value: nil),
-            ], loadedNotes: nil, notes: ""))
+            ], loadedNotes: nil, notes: ""), password: nil)
             let edited = try await b.item("selftest/github")
             say("after edit: \(edited.fields.map { "\($0.label)=\($0.value ?? "<hidden>")" }) notes=\(edited.hasNotes)")
-            say("after edit, password kept: \(try await b.reveal("selftest/github", field: "password"))")
-            let codes = try await b.reveal("selftest/github", field: ItemText.recoveryCodes)
+            say("after edit, password kept: \(try await b.reveal("selftest/github", field: "password", password: nil))")
+            let codes = try await b.reveal("selftest/github", field: ItemText.recoveryCodes, password: nil)
             say("\(ItemText.codes(in: codes) == ["aaaa-1111", "bbbb-2222"] ? "" : "FAIL: ")after edit, recovery codes kept")
             say("generate: \(try await b.generate(length: 20, symbols: false).count) chars")
             try await b.delete("selftest/github")
+            // A card needs Touch ID or the master password. Without Touch ID
+            // set up (a throwaway vault), the backend asks for the password.
+            if !s.touchIdEnabled {
+                let card = SaveRequest(name: "selftest/card", kind: .card, fields: [
+                    .init(label: "number", kind: .concealed, value: "4242 4242 4242 4242"),
+                ], notes: "")
+                do {
+                    try await b.save(card, password: nil)
+                    say("FAIL: a card saved without Touch ID or the password")
+                } catch let e as BackendError where e.needsPassword {
+                    say("card without a password asks for one: ok")
+                }
+                try await b.save(card, password: "selftest-password")
+                let number = try await b.reveal("selftest/card", field: "number", password: "selftest-password")
+                say("\(number == "4242424242424242" ? "" : "FAIL: ")card saved and shown with the password")
+                try await b.delete("selftest/card")
+            }
             s = try await b.status()
             say("selftest: ok (locked=\(s.locked))")
             exit(0)
@@ -374,6 +381,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         try? await Task.sleep(for: .seconds(1.5))
         if let name = options.select { await model.select(name) }
         if options.quickAccessSnapshot { quickAccess?.show() }
+        if let field = options.reveal {
+            // Left waiting if it asks for the password: the snapshot shows the prompt.
+            if options.quickAccessSnapshot, let item = model.items.first(where: { $0.name == options.select }) {
+                Task { _ = await model.copyPrimary(item) }
+            } else {
+                Task { _ = await model.reveal(field) }
+            }
+        }
         if options.importPreview {
             model.importFile = ImportFile(url: URL(fileURLWithPath: "/Users/you/Downloads/Chrome Passwords.csv"))
         }
@@ -396,7 +411,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let main = NSApp.windows.first { $0.title == "stash" && $0.isVisible }
         let window = options.quickAccessSnapshot
             ? NSApp.windows.first { $0 is QuickAccessPanel }
-            : (options.editor != nil || options.importPreview ? main?.attachedSheet : main)
+            : (options.editor != nil || options.importPreview || model.passwordPrompt != nil ? main?.attachedSheet : main)
         if let view = window?.contentView?.superview ?? window?.contentView,
            let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
             view.cacheDisplay(in: view.bounds, to: rep)
@@ -422,6 +437,12 @@ struct LaunchOptions {
     var editor: String?
     /// `--size 900x600`, for checking narrow layouts.
     var size: NSSize?
+    /// Snapshots: Touch ID isn't set up, so sensitive items ask for the
+    /// master password.
+    var noTouchID = false
+    /// Snapshots: reveal this field of the selected item (or, with
+    /// --quick-access, copy the selected item from Quick Access).
+    var reveal: String?
 
     static func parse() -> LaunchOptions {
         var o = LaunchOptions()
@@ -438,6 +459,8 @@ struct LaunchOptions {
             case "--import-preview": o.importPreview = true
             case "--appearance": o.appearance = args.next()
             case "--editor": o.editor = args.next()
+            case "--no-touch-id": o.noTouchID = true
+            case "--reveal": o.reveal = args.next()
             case "--card-back": PremiumCard.startFlipped = true
             case "--size":
                 let parts = (args.next() ?? "").split(separator: "x").compactMap { Double($0) }

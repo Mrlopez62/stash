@@ -13,6 +13,9 @@ struct BackendError: LocalizedError {
     var isCancelled: Bool { code == -32004 }
     var isWrongPassword: Bool { code == -32003 }
     var needsPassphrase: Bool { code == -32007 }
+    /// A card, bank account, or SSH key needs the master password: Touch ID
+    /// isn't set up or can't be used. Resend the request with `password`.
+    var needsPassword: Bool { code == -32008 }
 }
 
 /// A new or imported SSH key's public half.
@@ -23,6 +26,11 @@ struct SSHKeyInfo: Decodable {
 
 /// What the UI needs from a vault. `RPCBackend` is the real one; `MockBackend`
 /// serves sample data for snapshots and previews.
+///
+/// Views never call this: they go through `AppModel`, whose one call path
+/// handles a locked vault, a cancelled Touch ID, and the master password.
+/// `password`, where taken, is an Approval for a sensitive item, sent only
+/// after the backend answered `needsPassword`.
 protocol VaultBackend: AnyObject {
     func status() async throws -> VaultStatus
     func createVault(password: String) async throws
@@ -31,22 +39,22 @@ protocol VaultBackend: AnyObject {
     func lock() async throws
     func list() async throws -> [ItemSummary]
     func item(_ name: String) async throws -> ItemDetail
-    func reveal(_ name: String, field: String) async throws -> String
+    func reveal(_ name: String, field: String, password: String?) async throws -> String
     func otp(_ name: String) async throws -> OTPCode
     func otpLink(_ name: String) async throws -> OTPLink
     /// Create an item.
-    func save(_ request: SaveRequest) async throws
+    func save(_ request: SaveRequest, password: String?) async throws
     /// Change an existing one.
-    func edit(_ request: EditRequest) async throws
+    func edit(_ request: EditRequest, password: String?) async throws
     func delete(_ name: String) async throws
     func generate(length: Int, symbols: Bool) async throws -> String
     func enableTouchID(password: String) async throws
-    func sshGenerate(name: String, comment: String?) async throws -> SSHKeyInfo
-    func sshImport(name: String, key: String, passphrase: String?) async throws -> SSHKeyInfo
+    func sshGenerate(name: String, comment: String?, password: String?) async throws -> SSHKeyInfo
+    func sshImport(name: String, key: String, passphrase: String?, password: String?) async throws -> SSHKeyInfo
     func importPreview(path: String) async throws -> ImportPreview
     /// `names` are the names the preview showed for `indices`, so the
     /// backend can refuse if the file changed since.
-    func importItems(path: String, indices: [Int], names: [String]) async throws -> ImportResult
+    func importItems(path: String, indices: [Int], names: [String], password: String?) async throws -> ImportResult
 }
 
 final class RPCBackend: VaultBackend, @unchecked Sendable {
@@ -185,19 +193,23 @@ final class RPCBackend: VaultBackend, @unchecked Sendable {
         return try await call("list", as: Wrapper.self).items
     }
     func item(_ name: String) async throws -> ItemDetail { try await call("item", ["name": name], as: ItemDetail.self) }
-    func reveal(_ name: String, field: String) async throws -> String {
+    func reveal(_ name: String, field: String, password: String?) async throws -> String {
         struct Wrapper: Decodable { let value: String }
-        return try await call("reveal", ["name": name, "field": field], as: Wrapper.self).value
+        return try await call("reveal", approved(["name": name, "field": field], password), as: Wrapper.self).value
     }
     func otp(_ name: String) async throws -> OTPCode { try await call("otp", ["name": name], as: OTPCode.self) }
     func otpLink(_ name: String) async throws -> OTPLink { try await call("otp_uri", ["name": name], as: OTPLink.self) }
-    func save(_ request: SaveRequest) async throws { _ = try await call("save", request.params) }
-    func edit(_ request: EditRequest) async throws { _ = try await call("edit", request.params) }
+    func save(_ request: SaveRequest, password: String?) async throws {
+        _ = try await call("save", approved(request.params, password))
+    }
+    func edit(_ request: EditRequest, password: String?) async throws {
+        _ = try await call("edit", approved(request.params, password))
+    }
     func importPreview(path: String) async throws -> ImportPreview {
         try await call("import_preview", ["path": path], as: ImportPreview.self)
     }
-    func importItems(path: String, indices: [Int], names: [String]) async throws -> ImportResult {
-        try await call("import", ["path": path, "indices": indices, "names": names], as: ImportResult.self)
+    func importItems(path: String, indices: [Int], names: [String], password: String?) async throws -> ImportResult {
+        try await call("import", approved(["path": path, "indices": indices, "names": names], password), as: ImportResult.self)
     }
     func delete(_ name: String) async throws { _ = try await call("delete", ["name": name]) }
     func generate(length: Int, symbols: Bool) async throws -> String {
@@ -205,15 +217,23 @@ final class RPCBackend: VaultBackend, @unchecked Sendable {
         return try await call("generate", ["length": length, "symbols": symbols], as: Wrapper.self).password
     }
     func enableTouchID(password: String) async throws { _ = try await call("enable_touch_id", ["password": password]) }
-    func sshGenerate(name: String, comment: String?) async throws -> SSHKeyInfo {
+    func sshGenerate(name: String, comment: String?, password: String?) async throws -> SSHKeyInfo {
         var params: [String: Any] = ["name": name]
         if let comment { params["comment"] = comment }
-        return try await call("ssh_generate", params, as: SSHKeyInfo.self)
+        return try await call("ssh_generate", approved(params, password), as: SSHKeyInfo.self)
     }
-    func sshImport(name: String, key: String, passphrase: String?) async throws -> SSHKeyInfo {
+    func sshImport(name: String, key: String, passphrase: String?, password: String?) async throws -> SSHKeyInfo {
         var params: [String: Any] = ["name": name, "key": key]
         if let passphrase { params["passphrase"] = passphrase }
-        return try await call("ssh_import", params, as: SSHKeyInfo.self)
+        return try await call("ssh_import", approved(params, password), as: SSHKeyInfo.self)
+    }
+
+    /// `params` with the master password, if one was typed for this request.
+    private func approved(_ params: [String: Any], _ password: String?) -> [String: Any] {
+        guard let password else { return params }
+        var params = params
+        params["password"] = password
+        return params
     }
 }
 
