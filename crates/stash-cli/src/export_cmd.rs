@@ -12,8 +12,9 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use stash_core::item::{
-    ACCOUNT_HOLDER, ACCOUNT_NUMBER, ACCOUNT_TYPE, BANK_NAME, BILLING_ZIP, CARD_NUMBER, CARDHOLDER,
-    CVV, EXPIRY, IBAN, ONE_TIME_PASSWORD, PASSWORD, PIN, ROUTING_NUMBER, SWIFT, USERNAME, WEBSITE,
+    ACCOUNT_HOLDER, ACCOUNT_NUMBER, ACCOUNT_TYPE, BANK_NAME, BILLING_ZIP, CARD_COLOR, CARD_NUMBER,
+    CARDHOLDER, CVV, EXPIRY, IBAN, ONE_TIME_PASSWORD, PASSWORD, PIN, ROUTING_NUMBER, SWIFT,
+    USERNAME, WEBSITE,
 };
 use stash_core::{FieldKind, Item, KdfParams, Kind, Vault};
 use zeroize::Zeroizing;
@@ -39,7 +40,15 @@ pub struct Options {
 fn for_phone(item: &Item) -> Item {
     let keep: &[&str] = match item.kind {
         Kind::Login => &[USERNAME, PASSWORD, WEBSITE, ONE_TIME_PASSWORD],
-        Kind::Card => &[CARDHOLDER, CARD_NUMBER, EXPIRY, CVV, PIN, BILLING_ZIP],
+        Kind::Card => &[
+            CARDHOLDER,
+            CARD_NUMBER,
+            EXPIRY,
+            CVV,
+            PIN,
+            BILLING_ZIP,
+            CARD_COLOR,
+        ],
         Kind::Bank => &[
             BANK_NAME,
             ACCOUNT_HOLDER,
@@ -217,6 +226,22 @@ mod tests {
         assert!(phone.notes.is_empty());
         let labels: Vec<&str> = phone.fields.iter().map(|f| f.label.as_str()).collect();
         assert_eq!(labels, [USERNAME, PASSWORD, WEBSITE, ONE_TIME_PASSWORD]);
+    }
+
+    #[test]
+    fn a_cards_color_goes_to_the_phone() {
+        let mut card = Item::card(&stash_core::item::CardDetails {
+            number: "4242 4242 4242 4242",
+            ..Default::default()
+        })
+        .unwrap();
+        card.set(stash_core::item::CARD_COLOR, FieldKind::Text, "plum");
+        let phone = for_phone(&card);
+        assert_eq!(phone.fields.len(), card.fields.len());
+        assert_eq!(
+            phone.labeled(stash_core::item::CARD_COLOR).unwrap().value,
+            "plum"
+        );
     }
 
     #[test]
