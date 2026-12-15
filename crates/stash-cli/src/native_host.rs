@@ -41,7 +41,7 @@ use stash_core::item::{
     CVV, EXPIRY, IBAN, PASSWORD, ROUTING_NUMBER, SWIFT,
 };
 use stash_core::otp::Totp;
-use stash_core::{FieldKind, Item, Kind, Vault, payment, site};
+use stash_core::{Change, Edit, FieldKind, Item, Kind, Vault, payment, site};
 use zeroize::Zeroizing;
 
 use crate::{audit, procinfo, text, touchid};
@@ -624,13 +624,16 @@ impl<G: Gate> Host<G> {
             {
                 (name, "unchanged")
             }
-            Some((name, mut item)) => {
+            Some((name, item)) => {
+                let mut edit = Edit::default();
                 // Keep the old password, so a mistaken update loses nothing.
                 if let Some(old) = current_password(&item) {
-                    item.set(PREVIOUS_PASSWORD, FieldKind::Concealed, old.as_str());
+                    edit.changes
+                        .push(Change::set(PREVIOUS_PASSWORD, FieldKind::Concealed, &old));
                 }
-                item.set(PASSWORD, FieldKind::Concealed, password.as_str());
-                vault.put(&name, &item, true).map_err(|e| e.to_string())?;
+                edit.changes
+                    .push(Change::set(PASSWORD, FieldKind::Concealed, &password));
+                vault.edit(&name, &edit).map_err(|e| e.to_string())?;
                 (name, "updated")
             }
             None => {
