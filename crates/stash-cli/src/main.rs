@@ -1116,20 +1116,12 @@ fn confirm_fresh(vault: &mut Vault, reason: &str) -> Result<()> {
     if std::env::var_os(PASSWORD_ENV).is_some() {
         return Ok(());
     }
-    let path = vault.path().to_owned();
     let chain = procinfo::requester_chain(2);
-    if touchid::is_enrolled(&path)
-        && let Some(helper) = touchid::helper()
-    {
-        match touchid::unlock(&helper, &path, &format!("{reason}, requested by {chain}")) {
-            Ok(keys) if stash_core::crypto::ct_eq(keys.main.as_ref(), vault.key()) => {
-                return Ok(());
-            }
-            Ok(_) => eprintln!("stash: Touch ID data is out of date; run `stash touchid enable`"),
-            Err(touchid::UnlockError::Cancelled) => bail!("Touch ID was cancelled"),
-            Err(touchid::UnlockError::Unavailable(why)) => eprintln!("stash: {why}"),
-            Err(touchid::UnlockError::Failed(why)) => eprintln!("stash: Touch ID failed: {why}"),
-        }
+    let prompt = format!("{reason}, requested by {chain}");
+    match unlock::approve(&mut unlock::TouchId, vault, &prompt, false) {
+        Ok(()) => return Ok(()),
+        Err(unlock::Refusal::Declined) => bail!("Touch ID was cancelled"),
+        Err(why) => explain_touch_id(&why),
     }
     eprintln!("stash: {reason}, requested by {chain}");
     let password = Zeroizing::new(rpassword::prompt_password("Master password: ")?);
@@ -1145,41 +1137,43 @@ fn confirm_fresh(vault: &mut Vault, reason: &str) -> Result<()> {
 
 /// `Ok(None)` means "fall back to the master password".
 fn unlock_with_touch_id(path: &Path, purpose: &str) -> Result<Option<Vault>> {
-    if !touchid::is_enrolled(path) {
-        return Ok(None);
-    }
-    let Some(helper) = touchid::helper() else {
-        eprintln!("stash: Touch ID helper not found; using the master password");
-        return Ok(None);
-    };
     let reason = format!(
         "unlock your vault for “{purpose}”, requested by {}",
         procinfo::requester_chain(2)
     );
-    let why = match touchid::unlock(&helper, path, &reason) {
-        Ok(keys) => match Vault::open_with_key(path, &keys.main) {
-            Ok(mut vault) => {
-                // A fresh fingerprint: this command may read cards, bank
-                // accounts, and SSH keys too. (Only the main key goes to the
-                // session agent.)
-                if let Some(sensitive) = &keys.sensitive
-                    && vault.is_current()
-                {
-                    let _ = vault.unlock_sensitive_with_key(sensitive);
-                }
-                return Ok(Some(vault));
-            }
-            Err(stash_core::Error::WrongKey) => {
-                "Touch ID data doesn't match this vault; run `stash touchid enable` again".into()
-            }
-            Err(e) => return Err(e.into()),
-        },
-        Err(touchid::UnlockError::Cancelled) => "Touch ID was cancelled".into(),
-        Err(touchid::UnlockError::Unavailable(why)) => why,
-        Err(touchid::UnlockError::Failed(why)) => format!("Touch ID failed: {why}"),
-    };
-    eprintln!("stash: {why}; using the master password");
-    Ok(None)
+    // A fresh fingerprint: this command may read cards, bank accounts, and
+    // SSH keys too. (Only the main key goes to the session agent.)
+    match unlock::touch_id_unlock(&mut unlock::TouchId, path, &reason) {
+        Ok(vault) => Ok(Some(vault)),
+        Err(unlock::Refusal::NotSetUp) => Ok(None),
+        Err(why) => {
+            eprintln!("stash: {}; using the master password", touch_id_words(&why));
+            Ok(None)
+        }
+    }
+}
+
+/// What the CLI says when Touch ID didn't approve, before it asks for the
+/// master password instead.
+fn touch_id_words(why: &unlock::Refusal) -> String {
+    match why {
+        unlock::Refusal::Declined => "Touch ID was cancelled".into(),
+        unlock::Refusal::Paused => "Touch ID is paused after a declined prompt".into(),
+        unlock::Refusal::NotSetUp => "Touch ID isn't set up for this vault".into(),
+        unlock::Refusal::Unavailable(why) => why.clone(),
+        unlock::Refusal::OutOfDate => {
+            "Touch ID data doesn't match this vault; run `stash touchid enable` again".into()
+        }
+        unlock::Refusal::WrongPassword => stash_core::Error::WrongPassword.to_string(),
+        unlock::Refusal::Failed(why) => why.clone(),
+    }
+}
+
+/// Say why Touch ID didn't approve, unless it simply isn't set up.
+fn explain_touch_id(why: &unlock::Refusal) {
+    if *why != unlock::Refusal::NotSetUp {
+        eprintln!("stash: {}", touch_id_words(why));
+    }
 }
 
 fn unlock_with_password(path: &Path, purpose: &str) -> Result<Vault> {
@@ -1284,30 +1278,14 @@ pub(crate) fn ensure_sensitive(vault: &mut Vault, purpose: &str) -> Result<()> {
         let password = Zeroizing::new(password);
         return Ok(vault.unlock_sensitive(password.as_bytes())?);
     }
-    let path = vault.path().to_owned();
-    if touchid::is_enrolled(&path)
-        && let Some(helper) = touchid::helper()
-    {
-        let reason = format!(
-            "use a card, bank account, or SSH key for “{purpose}”, requested by {}",
-            procinfo::requester_chain(2)
-        );
-        match touchid::unlock(&helper, &path, &reason) {
-            Ok(keys) => match keys.sensitive {
-                Some(sensitive) => {
-                    if vault.unlock_sensitive_with_key(&sensitive).is_ok() {
-                        return Ok(());
-                    }
-                    eprintln!("stash: Touch ID data is out of date; run `stash touchid enable`");
-                }
-                None => eprintln!(
-                    "stash: Touch ID was set up before this vault format; run `stash touchid enable` to use it here"
-                ),
-            },
-            Err(touchid::UnlockError::Cancelled) => bail!("Touch ID was cancelled"),
-            Err(touchid::UnlockError::Unavailable(why)) => eprintln!("stash: {why}"),
-            Err(touchid::UnlockError::Failed(why)) => eprintln!("stash: Touch ID failed: {why}"),
-        }
+    let reason = format!(
+        "use a card, bank account, or SSH key for “{purpose}”, requested by {}",
+        procinfo::requester_chain(2)
+    );
+    match unlock::approve(&mut unlock::TouchId, vault, &reason, true) {
+        Ok(()) => return Ok(()),
+        Err(unlock::Refusal::Declined) => bail!("Touch ID was cancelled"),
+        Err(why) => explain_touch_id(&why),
     }
     eprintln!(
         "stash: “{purpose}” uses a card, bank account, or SSH key, requested by {}",
