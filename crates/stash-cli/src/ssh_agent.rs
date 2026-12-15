@@ -59,6 +59,7 @@ fn describe(refusal: &Refusal) -> String {
         Refusal::OutOfDate => {
             "Touch ID needs updating for this vault: run `stash touchid enable`".into()
         }
+        Refusal::WrongPassword => stash_core::Error::WrongPassword.to_string(),
         Refusal::Failed(why) => why.clone(),
     }
 }

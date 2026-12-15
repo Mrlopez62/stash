@@ -1,14 +1,15 @@
 //! The open vault of a long-running process (the SSH agent, the browser
-//! host), and the rules that guard it. Callers ask for the vault once per
-//! request, saying what the request needs; this module decides whether that
-//! takes a prompt, and enforces the rules every caller shares:
+//! host, the app backend, `stash mcp`), and the rules that guard it.
+//! Callers open the vault once per request, saying what the request needs;
+//! this module decides whether that takes a prompt, and enforces the rules
+//! every caller shares:
 //!
 //! - **An approval names its request.** A fresh unlock approves only the
 //!   request its prompt was for; an earlier unlock never counts.
 //! - **The sensitive key lasts one request.** It's dropped when the
 //!   request's [`Open`] goes away, on every path.
 //! - **Idle vaults lock.** A vault unused for the policy's idle time locks;
-//!   a request that has just been approved is never cut off by that.
+//!   a request that is under way is never cut off by that.
 //! - **Declining can pause prompts.** If the policy says so, no prompt is
 //!   shown for [`DECLINE_PAUSE`] after a declined one, so a program can't
 //!   keep asking until a prompt is approved out of habit.
@@ -17,8 +18,12 @@
 //! - **Every unlock pins the audit log's key**, and a password unlock that
 //!   upgraded the vault refreshes the other unlock methods.
 //!
+//! One-off commands (the CLI) hold no vault between requests; they use
+//! [`touch_id_unlock`] and [`approve`], which apply the same Touch ID rules.
+//!
 //! Where approvals come from is the [`Prompt`] seam: Touch ID in real use,
-//! [`testing::TestPrompt`] in tests.
+//! [`testing::TestPrompt`] in tests. Nothing else calls the Touch ID helper
+//! to prompt.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -49,37 +54,56 @@ pub enum Refusal {
     /// The Touch ID data doesn't match the vault (or predates its
     /// sensitive key): `stash touchid enable` fixes it.
     OutOfDate,
-    /// Anything else: a wrong password, a damaged vault.
+    /// A typed master password was wrong.
+    WrongPassword,
+    /// Anything else: a damaged vault, an I/O error.
     Failed(String),
 }
 
-impl Refusal {
-    fn failed(e: impl std::fmt::Display) -> Self {
-        Self::Failed(e.to_string())
+impl From<stash_core::Error> for Refusal {
+    fn from(e: stash_core::Error) -> Self {
+        match e {
+            stash_core::Error::WrongPassword => Self::WrongPassword,
+            e => Self::Failed(e.to_string()),
+        }
     }
 }
 
-/// Where approvals come from: a prompt that, when approved, recovers the
-/// vault's keys. Touch ID in real use.
+fn from_touch_id(e: touchid::UnlockError) -> Refusal {
+    match e {
+        touchid::UnlockError::Cancelled => Refusal::Declined,
+        touchid::UnlockError::Unavailable(why) => Refusal::Unavailable(why),
+        touchid::UnlockError::Failed(why) => Refusal::Failed(format!("Touch ID failed: {why}")),
+    }
+}
+
+/// Where approvals come from. Touch ID in real use.
 pub trait Prompt: Send {
-    /// Show a prompt finishing the sentence "stash-touchid is trying to …".
+    /// A prompt that, approved, recovers the vault's keys. `reason`
+    /// finishes the sentence "stash-touchid is trying to …".
     fn ask(&mut self, vault: &Path, reason: &str) -> Result<touchid::Keys, Refusal>;
+    /// A prompt that only confirms the user is there and approves; it
+    /// recovers nothing, so it works without Touch ID unlock set up.
+    fn confirm(&mut self, reason: &str) -> Result<(), Refusal>;
 }
 
 pub struct TouchId;
 
+fn helper() -> Result<PathBuf, Refusal> {
+    touchid::helper()
+        .ok_or_else(|| Refusal::Unavailable("the stash-touchid helper was not found".into()))
+}
+
 impl Prompt for TouchId {
     fn ask(&mut self, vault: &Path, reason: &str) -> Result<touchid::Keys, Refusal> {
-        let helper = touchid::helper()
-            .ok_or_else(|| Refusal::Unavailable("the stash-touchid helper was not found".into()))?;
         if !touchid::is_enrolled(vault) {
             return Err(Refusal::NotSetUp);
         }
-        touchid::unlock(&helper, vault, reason).map_err(|e| match e {
-            touchid::UnlockError::Cancelled => Refusal::Declined,
-            touchid::UnlockError::Unavailable(why) => Refusal::Unavailable(why),
-            touchid::UnlockError::Failed(why) => Refusal::Failed(format!("Touch ID failed: {why}")),
-        })
+        touchid::unlock(&helper()?, vault, reason).map_err(from_touch_id)
+    }
+
+    fn confirm(&mut self, reason: &str) -> Result<(), Refusal> {
+        touchid::confirm(&helper()?, reason).map_err(from_touch_id)
     }
 }
 
@@ -173,25 +197,78 @@ impl<P: Prompt> Guard<P> {
     /// The vault if it's open, without any prompt: for requests that need
     /// neither an approval nor the sensitive key, and that just say so
     /// when locked.
-    pub fn current(&mut self) -> Option<Open<'_>> {
-        self.expire();
-        let (vault, at) = self.unlocked.as_mut()?;
-        *at = Instant::now();
-        Some(Open { vault, at })
+    pub fn current(&mut self) -> Option<Open<'_, P>> {
+        self.is_unlocked().then(|| Open {
+            guard: self,
+            reason: String::new(),
+            approved: false,
+        })
     }
 
     /// The vault, ready for a request needing `needs`, prompting with
-    /// `reason` if it must. `reason` names the request.
-    pub fn open(&mut self, reason: &str, needs: Needs) -> Result<Open<'_>, Refusal> {
+    /// `reason` if it must. `reason` names the request; a locked vault
+    /// unlocks with it, and that unlock approves this request.
+    pub fn open(&mut self, reason: &str, needs: Needs) -> Result<Open<'_, P>, Refusal> {
         self.expire();
-        let result = self.prepare(reason, needs);
-        if result == Err(Refusal::Declined) && self.policy.pause_after_decline {
-            self.last_decline = Some(Instant::now());
+        let approved = match self.unlocked {
+            Some(_) => false,
+            None => {
+                let result = self.unlock(reason);
+                self.note_decline(&result);
+                result?
+            }
+        };
+        let mut open = Open {
+            guard: self,
+            reason: reason.to_owned(),
+            approved,
+        };
+        open.require(needs)?;
+        Ok(open)
+    }
+
+    /// The vault, ready for a request needing `needs`, with the master
+    /// password the user just typed: it unlocks if need be, and approves.
+    pub fn open_with_password(
+        &mut self,
+        password: &[u8],
+        needs: Needs,
+    ) -> Result<Open<'_, P>, Refusal> {
+        self.expire();
+        match &mut self.unlocked {
+            None => {
+                let vault = Vault::open(&self.path, password)?;
+                crate::after_password_unlock(&self.path, &vault);
+                self.adopt(vault);
+            }
+            Some((vault, _)) => {
+                if vault.is_current() {
+                    // Checks the password, whether or not the key is needed.
+                    vault.unlock_sensitive(password)?;
+                } else {
+                    let check = Vault::open(&self.path, password)?;
+                    if !ct_eq(check.key(), vault.key()) {
+                        return Err(Refusal::WrongPassword);
+                    }
+                }
+            }
         }
-        result?;
-        let (vault, at) = self.unlocked.as_mut().expect("prepare unlocks");
-        *at = Instant::now();
-        Ok(Open { vault, at })
+        let (vault, _) = self.unlocked.as_mut().expect("unlocked above");
+        if needs.sensitive && vault.is_current() && !vault.has_sensitive() {
+            vault.unlock_sensitive(password)?;
+        }
+        Ok(Open {
+            guard: self,
+            reason: String::new(),
+            approved: true,
+        })
+    }
+
+    /// Take a vault the user just made with a password they typed.
+    pub fn adopt(&mut self, mut vault: Vault) {
+        vault.lock_sensitive();
+        self.audit_log.pin(&vault);
+        self.unlocked = Some((vault, Instant::now()));
     }
 
     /// Lock now.
@@ -209,72 +286,26 @@ impl<P: Prompt> Guard<P> {
         }
     }
 
-    fn prepare(&mut self, reason: &str, needs: Needs) -> Result<(), Refusal> {
-        let mut approved = false;
-        if self.unlocked.is_none() {
-            approved = self.unlock(reason)?;
+    fn note_decline<T>(&mut self, result: &Result<T, Refusal>) {
+        if matches!(result, Err(Refusal::Declined)) && self.policy.pause_after_decline {
+            self.last_decline = Some(Instant::now());
         }
-        let password_approves = matches!(self.policy.password, Password::Approves(_));
-        let (vault, _) = self.unlocked.as_mut().expect("unlocked above");
-        let has_sensitive = vault.has_sensitive();
-        if approved && needs.sensitive && !has_sensitive && !password_approves {
-            // The prompt just shown didn't recover the sensitive key.
-            return Err(no_sensitive(vault));
-        }
-        if (needs.approval && !approved) || (needs.sensitive && !has_sensitive) {
-            if password_approves {
-                if needs.sensitive && !has_sensitive {
-                    let Password::Approves(password) = &self.policy.password else {
-                        unreachable!()
-                    };
-                    vault
-                        .unlock_sensitive(password.as_bytes())
-                        .map_err(Refusal::failed)?;
-                }
-            } else {
-                self.check_pause()?;
-                let keys = self.prompt.ask(&self.path, reason)?;
-                let (vault, _) = self.unlocked.as_mut().expect("unlocked above");
-                if !ct_eq(keys.main.as_ref(), vault.key()) {
-                    return Err(Refusal::OutOfDate);
-                }
-                if needs.sensitive {
-                    take_sensitive(vault, &keys)?;
-                }
-            }
-        }
-        if !needs.sensitive
-            && let Some((vault, _)) = self.unlocked.as_mut()
-        {
-            // Only this request's own approval may leave it, and it didn't ask.
-            vault.lock_sensitive();
-        }
-        Ok(())
     }
 
     /// Unlock with `reason`. Returns whether the unlock approved the
-    /// request it was for.
+    /// request it was for. The sensitive key, if the unlock brought it,
+    /// stays until the request's [`Open`] goes away.
     fn unlock(&mut self, reason: &str) -> Result<bool, Refusal> {
         let (vault, approved) = match &self.policy.password {
             Password::Unlocks(password) | Password::Approves(password) => {
-                let vault =
-                    Vault::open(&self.path, password.as_bytes()).map_err(Refusal::failed)?;
+                let vault = Vault::open(&self.path, password.as_bytes())?;
                 crate::after_password_unlock(&self.path, &vault);
                 let approves = matches!(self.policy.password, Password::Approves(_));
                 (vault, approves)
             }
             Password::None => {
                 self.check_pause()?;
-                let keys = self.prompt.ask(&self.path, reason)?;
-                let mut vault =
-                    Vault::open_with_key(&self.path, &keys.main).map_err(|e| match e {
-                        stash_core::Error::WrongKey => Refusal::OutOfDate,
-                        e => Refusal::failed(e),
-                    })?;
-                if keys.sensitive.is_some() && vault.is_current() {
-                    take_sensitive(&mut vault, &keys)?;
-                }
-                (vault, true)
+                (touch_id_unlock(&mut self.prompt, &self.path, reason)?, true)
             }
         };
         self.audit_log.pin(&vault);
@@ -292,6 +323,48 @@ impl<P: Prompt> Guard<P> {
         }
         Ok(())
     }
+
+    fn vault_mut(&mut self) -> &mut Vault {
+        &mut self.unlocked.as_mut().expect("an Open keeps it unlocked").0
+    }
+}
+
+/// Unlock the vault at `path` on a prompt saying `reason`, with its
+/// sensitive key too if the prompt brought it. For one-off commands; a
+/// long-running process holds its vault in a [`Guard`].
+pub fn touch_id_unlock(
+    prompt: &mut impl Prompt,
+    path: &Path,
+    reason: &str,
+) -> Result<Vault, Refusal> {
+    let keys = prompt.ask(path, reason)?;
+    let mut vault = Vault::open_with_key(path, &keys.main).map_err(|e| match e {
+        stash_core::Error::WrongKey => Refusal::OutOfDate,
+        e => e.into(),
+    })?;
+    if keys.sensitive.is_some() && vault.is_current() {
+        take_sensitive(&mut vault, &keys)?;
+    }
+    Ok(vault)
+}
+
+/// A fresh approval of `reason` for an open vault: a prompt whose keys
+/// must be this vault's. With `sensitive`, it also unlocks the sensitive
+/// key. For one-off commands; a long-running process uses [`Open`].
+pub fn approve(
+    prompt: &mut impl Prompt,
+    vault: &mut Vault,
+    reason: &str,
+    sensitive: bool,
+) -> Result<(), Refusal> {
+    let keys = prompt.ask(vault.path(), reason)?;
+    if !ct_eq(keys.main.as_ref(), vault.key()) {
+        return Err(Refusal::OutOfDate);
+    }
+    if sensitive {
+        take_sensitive(vault, &keys)?;
+    }
+    Ok(())
 }
 
 /// Why an approval brought no sensitive key.
@@ -313,30 +386,89 @@ fn take_sensitive(vault: &mut Vault, keys: &touchid::Keys) -> Result<(), Refusal
         .map_err(|_| Refusal::OutOfDate)
 }
 
-/// The vault, ready for one request. When it goes away the sensitive key
-/// is dropped and the idle clock restarts.
-pub struct Open<'a> {
-    vault: &'a mut Vault,
-    at: &'a mut Instant,
+/// The vault, ready for one request. It stays open while the request is
+/// under way; when it goes away the sensitive key is dropped and the idle
+/// clock restarts.
+pub struct Open<'a, P: Prompt> {
+    guard: &'a mut Guard<P>,
+    /// The prompt wording of the request this is for.
+    reason: String,
+    /// Whether this request has been approved already (by the unlock its
+    /// prompt named, or a typed password).
+    approved: bool,
 }
 
-impl std::ops::Deref for Open<'_> {
+impl<P: Prompt> Open<'_, P> {
+    /// Make this request's vault ready for more than it was opened with:
+    /// for requests that look at the vault before they know what they
+    /// need. A prompt already approved for this request isn't shown again.
+    pub fn require(&mut self, needs: Needs) -> Result<(), Refusal> {
+        let result = self.prepare(needs);
+        self.guard.note_decline(&result);
+        result
+    }
+
+    fn prepare(&mut self, needs: Needs) -> Result<(), Refusal> {
+        let approves = matches!(self.guard.policy.password, Password::Approves(_));
+        let vault = self.guard.vault_mut();
+        // Vaults from before the sensitive key have none to take.
+        let sensitive = needs.sensitive && vault.is_current() && !vault.has_sensitive();
+        if self.approved && sensitive && !approves {
+            // The prompt that approved this request didn't bring the key.
+            return Err(no_sensitive(vault));
+        }
+        if !sensitive && (self.approved || !needs.approval) {
+            return Ok(());
+        }
+        if approves {
+            if sensitive {
+                let Password::Approves(password) = &self.guard.policy.password else {
+                    unreachable!()
+                };
+                let password = password.clone();
+                self.guard
+                    .vault_mut()
+                    .unlock_sensitive(password.as_bytes())?;
+            }
+        } else {
+            self.guard.check_pause()?;
+            if sensitive {
+                let guard = &mut *self.guard;
+                let (vault, _) = guard.unlocked.as_mut().expect("an Open keeps it unlocked");
+                approve(&mut guard.prompt, vault, &self.reason, true)?;
+            } else {
+                self.guard.prompt.confirm(&self.reason)?;
+            }
+        }
+        self.approved = true;
+        Ok(())
+    }
+}
+
+impl<P: Prompt> std::ops::Deref for Open<'_, P> {
     type Target = Vault;
     fn deref(&self) -> &Vault {
-        self.vault
+        &self
+            .guard
+            .unlocked
+            .as_ref()
+            .expect("an Open keeps it unlocked")
+            .0
     }
 }
 
-impl std::ops::DerefMut for Open<'_> {
+impl<P: Prompt> std::ops::DerefMut for Open<'_, P> {
     fn deref_mut(&mut self) -> &mut Vault {
-        self.vault
+        self.guard.vault_mut()
     }
 }
 
-impl Drop for Open<'_> {
+impl<P: Prompt> Drop for Open<'_, P> {
     fn drop(&mut self) {
-        self.vault.lock_sensitive();
-        *self.at = Instant::now();
+        if let Some((vault, at)) = self.guard.unlocked.as_mut() {
+            vault.lock_sensitive();
+            *at = Instant::now();
+        }
     }
 }
 
@@ -346,7 +478,8 @@ pub mod testing {
     use std::sync::{Arc, Mutex};
 
     /// A prompt for tests: approves with the vault's keys (its password is
-    /// `pw`) unless told to decline, and records every reason it showed.
+    /// `pw` unless told otherwise) unless told to decline, and records every
+    /// reason it showed.
     #[derive(Clone, Default)]
     pub struct TestPrompt(Arc<Mutex<State>>);
 
@@ -354,6 +487,8 @@ pub mod testing {
     struct State {
         decline: bool,
         stale: bool,
+        not_set_up: bool,
+        password: Option<String>,
         reasons: Vec<String>,
     }
 
@@ -365,6 +500,14 @@ pub mod testing {
         pub fn stale(&self, stale: bool) {
             self.0.lock().unwrap().stale = stale;
         }
+        /// Act as if Touch ID unlock isn't set up for the vault.
+        pub fn not_set_up(&self, not_set_up: bool) {
+            self.0.lock().unwrap().not_set_up = not_set_up;
+        }
+        /// The vault's master password, if it isn't `pw`.
+        pub fn password(&self, password: &str) {
+            self.0.lock().unwrap().password = Some(password.to_owned());
+        }
         pub fn reasons(&self) -> Vec<String> {
             self.0.lock().unwrap().reasons.clone()
         }
@@ -375,22 +518,32 @@ pub mod testing {
 
     impl Prompt for TestPrompt {
         fn ask(&mut self, vault: &Path, reason: &str) -> Result<touchid::Keys, Refusal> {
-            let mut s = self.0.lock().unwrap();
-            s.reasons.push(reason.to_owned());
-            if s.decline {
-                return Err(Refusal::Declined);
+            if self.0.lock().unwrap().not_set_up {
+                return Err(Refusal::NotSetUp);
             }
-            if s.stale {
+            self.confirm(reason)?;
+            let password = self.0.lock().unwrap().password.clone();
+            if self.0.lock().unwrap().stale {
                 return Ok(touchid::Keys {
                     main: Zeroizing::new([7; 32]),
                     sensitive: Some(Zeroizing::new([7; 32])),
                 });
             }
-            let full = Vault::open(vault, b"pw").map_err(Refusal::failed)?;
+            let password = password.unwrap_or_else(|| "pw".into());
+            let full = Vault::open(vault, password.as_bytes())?;
             Ok(touchid::Keys {
                 main: Zeroizing::new(*full.key()),
                 sensitive: full.sensitive_key().map(|k| Zeroizing::new(*k)),
             })
+        }
+
+        fn confirm(&mut self, reason: &str) -> Result<(), Refusal> {
+            let mut s = self.0.lock().unwrap();
+            s.reasons.push(reason.to_owned());
+            if s.decline {
+                return Err(Refusal::Declined);
+            }
+            Ok(())
         }
     }
 }
@@ -450,7 +603,9 @@ mod tests {
     #[test]
     fn the_sensitive_key_lasts_one_request() {
         let (_dir, mut g, prompt) = guard(touch_id(false));
-        assert!(!g.open("unlock", Needs::default()).unwrap().has_sensitive());
+        // An unlock's key lasts only as long as its own request.
+        drop(g.open("unlock", Needs::default()).unwrap());
+        assert!(!g.current().unwrap().has_sensitive());
         {
             let open = g.open("pay", SENSITIVE).unwrap();
             assert!(open.has_sensitive());
@@ -527,8 +682,7 @@ mod tests {
         prompt.stale(false);
         drop(g.open("two", Needs::default()).unwrap());
         prompt.stale(true);
-        assert_eq!(g.open("three", APPROVE).err(), Some(Refusal::OutOfDate));
-        assert_eq!(g.open("four", SENSITIVE).err(), Some(Refusal::OutOfDate));
+        assert_eq!(g.open("three", SENSITIVE).err(), Some(Refusal::OutOfDate));
     }
 
     #[test]
@@ -582,5 +736,101 @@ mod tests {
         assert!(g.current().is_none());
         drop(g.open("two", Needs::default()).unwrap());
         assert_eq!(prompt.reasons().len(), 2);
+    }
+
+    #[test]
+    fn an_approval_carries_through_its_request() {
+        // A locked vault's unlock names the request, so the request may
+        // look first and approve after, without a second prompt.
+        let (_dir, mut g, prompt) = guard(touch_id(false));
+        let mut open = g.open("use token", Needs::default()).unwrap();
+        assert!(open.contains("token").unwrap());
+        open.require(SENSITIVE).unwrap();
+        assert!(open.has_sensitive());
+        drop(open);
+        assert_eq!(prompt.reasons(), ["use token"]);
+
+        // An unlocked vault asks once, on the request's own prompt.
+        let mut open = g.open("again", Needs::default()).unwrap();
+        open.require(APPROVE).unwrap();
+        open.require(APPROVE).unwrap();
+        drop(open);
+        assert_eq!(prompt.reasons(), ["use token", "again"]);
+    }
+
+    #[test]
+    fn a_decline_part_way_through_a_request_pauses_too() {
+        let (_dir, mut g, prompt) = guard(touch_id(true));
+        drop(g.open("unlock", Needs::default()).unwrap());
+        prompt.decline(true);
+        let mut open = g.open("use", Needs::default()).unwrap();
+        assert_eq!(open.require(APPROVE), Err(Refusal::Declined));
+        drop(open);
+        prompt.decline(false);
+        assert_eq!(g.open("use", APPROVE).err(), Some(Refusal::Paused));
+    }
+
+    #[test]
+    fn a_typed_password_unlocks_and_approves() {
+        let (_dir, mut g, prompt) = guard(touch_id(false));
+        assert_eq!(
+            g.open_with_password(b"wrong", Needs::default()).err(),
+            Some(Refusal::WrongPassword)
+        );
+        drop(g.open_with_password(b"pw", Needs::default()).unwrap());
+        assert!(!g.current().unwrap().has_sensitive());
+        assert_eq!(
+            g.open_with_password(b"wrong", SENSITIVE).err(),
+            Some(Refusal::WrongPassword)
+        );
+        assert!(
+            g.open_with_password(b"pw", SENSITIVE)
+                .unwrap()
+                .has_sensitive()
+        );
+        assert!(prompt.reasons().is_empty());
+    }
+
+    #[test]
+    fn an_adopted_vault_is_unlocked_without_its_sensitive_key() {
+        let (dir, mut g, prompt) = guard(touch_id(false));
+        let fresh = Vault::open(&dir.path().join("vault.db"), b"pw").unwrap();
+        g.adopt(fresh);
+        assert!(!g.current().unwrap().has_sensitive());
+        assert!(prompt.reasons().is_empty());
+    }
+
+    #[test]
+    fn one_off_commands_unlock_and_approve_through_the_same_rules() {
+        let (_dir, path) = vault();
+        let mut prompt = TestPrompt::default();
+        let mut vault = touch_id_unlock(&mut prompt, &path, "unlock").unwrap();
+        assert!(vault.has_sensitive(), "the unlock's own prompt brings it");
+        vault.lock_sensitive();
+
+        approve(&mut prompt, &mut vault, "confirm", false).unwrap();
+        assert!(!vault.has_sensitive());
+        approve(&mut prompt, &mut vault, "pay", true).unwrap();
+        assert!(vault.has_sensitive());
+
+        prompt.stale(true);
+        assert_eq!(
+            approve(&mut prompt, &mut vault, "stale", false),
+            Err(Refusal::OutOfDate)
+        );
+        assert_eq!(
+            touch_id_unlock(&mut prompt, &path, "stale").err(),
+            Some(Refusal::OutOfDate)
+        );
+        prompt.stale(false);
+        prompt.decline(true);
+        assert_eq!(
+            approve(&mut prompt, &mut vault, "no", true),
+            Err(Refusal::Declined)
+        );
+        assert_eq!(
+            prompt.reasons(),
+            ["unlock", "confirm", "pay", "stale", "stale", "no"]
+        );
     }
 }
