@@ -44,6 +44,18 @@ impl Kind {
     pub fn is_sensitive(self) -> bool {
         matches!(self, Kind::Card | Kind::Bank | Kind::Ssh)
     }
+
+    /// "a login", "an SSH key": for messages.
+    pub(crate) fn with_article(self) -> &'static str {
+        match self {
+            Kind::Secret => "a secret",
+            Kind::Login => "a login",
+            Kind::Note => "a note",
+            Kind::Card => "a card",
+            Kind::Bank => "a bank account",
+            Kind::Ssh => "an SSH key",
+        }
+    }
 }
 
 impl fmt::Display for Kind {
@@ -696,7 +708,8 @@ fn value_of(f: &Field) -> FieldValue<'_> {
     }
 }
 
-fn normalize(label: &str) -> String {
+/// What a label is, for matching: case, spaces, dashes, and underscores aside.
+pub(crate) fn normalize(label: &str) -> String {
     label
         .chars()
         .filter(|c| !matches!(c, ' ' | '-' | '_'))

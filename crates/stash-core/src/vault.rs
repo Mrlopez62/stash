@@ -50,7 +50,7 @@ use zeroize::Zeroizing;
 use crate::crypto::{self, KdfParams, SALT_LEN, SecretKey};
 use crate::item::{FieldValue, Item, Kind};
 use crate::reference::Reference;
-use crate::{Error, Result, validate_name};
+use crate::{Edit, Error, Result, validate_name};
 
 const FORMAT_VERSION: i64 = 3;
 const OLDEST_SUPPORTED_VERSION: i64 = 1;
@@ -131,6 +131,10 @@ impl Keys {
             b"stash/v3/key-check"
         };
         crypto::hmac(self.main.as_ref(), label)
+    }
+
+    fn item_id(&self, name: &str) -> [u8; 32] {
+        crypto::hmac(self.index.as_ref(), name.as_bytes())
     }
 
     fn item_aad(&self, id: &[u8]) -> Vec<u8> {
@@ -516,7 +520,7 @@ impl Vault {
     /// Whether an item with this name exists.
     pub fn contains(&self, name: &str) -> Result<bool> {
         validate_name(name)?;
-        Ok(self.row(&self.item_id(name))?.is_some())
+        Ok(row(&self.conn, &self.keys, &self.keys.item_id(name))?.is_some())
     }
 
     pub fn path(&self) -> &Path {
@@ -575,8 +579,8 @@ impl Vault {
         if !self.is_current() {
             return Err(self.upgrade_error());
         }
-        let payload = encode_secret(name, value);
-        self.write(name, &payload, None, overwrite)
+        let row = SealedRow::seal(&self.keys, name, &encode_secret(name, value), None)?;
+        self.write(name, &row, overwrite)
     }
 
     /// Store an item. A plain secret (one value, no notes) uses the secret
@@ -585,72 +589,52 @@ impl Vault {
     /// otherwise). `updated` is set to now, and `created` too if it's 0.
     pub fn put(&mut self, name: &str, item: &Item, overwrite: bool) -> Result<()> {
         validate_name(name)?;
-        // Normalized and checked here, not just in each client, so any edit
-        // is caught.
-        let mut item = item.clone();
-        item.summary = None;
-        item.normalize();
-        item.validate()?;
-        let plain_secret =
-            item.kind == Kind::Secret && item.fields.len() == 1 && item.notes.is_empty();
-        if plain_secret {
-            let value = item.primary().unwrap_or("");
-            return self.add(name, value.as_bytes(), overwrite);
-        }
         if !self.is_current() {
             return Err(self.upgrade_error());
         }
-        let now = unix_now();
-        item.updated = now;
-        if item.created == 0 {
-            item.created = now;
-        }
-        if item.kind.is_sensitive() {
-            if self.sensitive.is_none() {
-                return Err(Error::SensitiveLocked(name.to_owned()));
-            }
-            let public = encode_with(&REDACTED, name, &item.redacted())?;
-            let secret = encode_with(&STRUCTURED, name, &item)?;
-            self.write(name, &public, Some(&secret), overwrite)
-        } else {
-            let payload = encode_with(&STRUCTURED, name, &item)?;
-            self.write(name, &payload, None, overwrite)
-        }
+        let row = seal_item(&self.keys, self.sensitive.as_ref(), name, item)?;
+        self.write(name, &row, overwrite)
     }
 
-    fn write(
-        &mut self,
-        name: &str,
-        payload: &[u8],
-        secret: Option<&[u8]>,
-        overwrite: bool,
-    ) -> Result<()> {
-        let id = self.item_id(name);
-        let blob = crypto::seal(&self.keys.item, &self.keys.item_aad(&id), payload)?;
-        let sealed_secret = match secret {
-            Some(secret) => {
-                let key = sensitive_item_key(self.sensitive.as_ref().expect("checked by put"));
-                Some(crypto::seal(&key, &sensitive_aad(&id), secret)?)
+    /// Change an existing item, keeping whatever the edit doesn't mention
+    /// and when it was created. The item is read and written in one
+    /// transaction, so a change made elsewhere in the meantime is kept too,
+    /// and a rename never leaves two copies. Renaming onto another item
+    /// fails with [`Error::AlreadyExists`]. Sensitive items need the
+    /// sensitive key ([`Error::SensitiveLocked`] otherwise).
+    pub fn edit(&mut self, name: &str, edit: &Edit) -> Result<()> {
+        validate_name(name)?;
+        let new_name = edit.rename.as_deref().unwrap_or(name);
+        validate_name(new_name)?;
+        if !self.is_current() {
+            return Err(self.upgrade_error());
+        }
+        let sensitive = self.sensitive.as_ref();
+        let tx = begin_write(&mut self.conn, &self.keys, sensitive)?;
+        let mut item = read_stored(&tx, &self.keys, sensitive, name, true)?
+            .ok_or_else(|| Error::NotFound(name.to_owned()))?
+            .into_item(name)?;
+        edit.apply(name, &mut item)?;
+        let sealed = seal_item(&self.keys, sensitive, new_name, &item)?;
+        if new_name != name {
+            if row(&tx, &self.keys, &sealed.id)?.is_some() {
+                return Err(Error::AlreadyExists(new_name.to_owned()));
             }
-            None => None,
-        };
+            let old = self.keys.item_id(name);
+            tx.execute("DELETE FROM items WHERE id = ?1", params![old.as_slice()])?;
+        }
+        sealed.store(&tx)?;
+        bump_mac(&tx, &self.keys)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write(&mut self, name: &str, sealed: &SealedRow, overwrite: bool) -> Result<()> {
         let tx = begin_write(&mut self.conn, &self.keys, self.sensitive.as_ref())?;
-        let exists = tx
-            .query_row(
-                "SELECT 1 FROM items WHERE id = ?1",
-                params![id.as_slice()],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if exists && !overwrite {
+        if !overwrite && row(&tx, &self.keys, &sealed.id)?.is_some() {
             return Err(Error::AlreadyExists(name.to_owned()));
         }
-        tx.execute(
-            "INSERT INTO items (id, blob, secret) VALUES (?1, ?2, ?3)
-             ON CONFLICT (id) DO UPDATE SET blob = excluded.blob, secret = excluded.secret",
-            params![id.as_slice(), blob, sealed_secret],
-        )?;
+        sealed.store(&tx)?;
         bump_mac(&tx, &self.keys)?;
         tx.commit()?;
         Ok(())
@@ -686,18 +670,9 @@ impl Vault {
     }
 
     fn item_inner(&self, name: &str, full: bool) -> Result<Item> {
-        match self
-            .stored(name, full)?
+        self.stored(name, full)?
             .ok_or_else(|| Error::NotFound(name.to_owned()))?
-        {
-            Stored::Secret(value) => {
-                // Check before copying, so a failed conversion leaves no copy.
-                let text =
-                    std::str::from_utf8(&value).map_err(|_| Error::NotText(name.to_owned()))?;
-                Ok(Item::secret(text))
-            }
-            Stored::Structured(item) | Stored::Redacted(item) => Ok(item),
-        }
+            .into_item(name)
     }
 
     /// Resolve a `stash://name` or `stash://name#field` reference. An OTP
@@ -720,66 +695,8 @@ impl Vault {
         }
     }
 
-    /// The item stored under `name`. With `full`, a sensitive item is read
-    /// from its sealed secret (needing the sensitive key); without, its
-    /// redacted copy is returned unless the key is held.
     fn stored(&self, name: &str, full: bool) -> Result<Option<Stored>> {
-        validate_name(name)?;
-        let id = self.item_id(name);
-        let Some((blob, secret)) = self.row(&id)? else {
-            return Ok(None);
-        };
-        let payload = crypto::open(&self.keys.item, &self.keys.item_aad(&id), &blob)?;
-        let (stored_name, stored) = decode_item(&payload)?;
-        if stored_name != name {
-            return Err(Error::Corrupt(format!(
-                "item `{name}` holds a different name"
-            )));
-        }
-        if let Stored::Structured(item) = &stored
-            && !self.keys.legacy
-            && item.kind.is_sensitive()
-        {
-            // A card or SSH key must be split; a whole one in the main-key
-            // part wasn't written by stash.
-            return Err(Error::Corrupt(format!(
-                "item `{name}` holds a sensitive item outside its seal"
-            )));
-        }
-        let redacted_kind = match &stored {
-            Stored::Redacted(item) => item.kind,
-            _ => return Ok(Some(stored)),
-        };
-        // Only cards, bank accounts, and SSH keys are ever split; a
-        // redacted copy claiming another kind wasn't written by stash (and
-        // would let an edit save the hidden values under the main key).
-        if !redacted_kind.is_sensitive() {
-            return Err(Error::Corrupt(format!(
-                "item `{name}` has a redacted copy of the wrong kind"
-            )));
-        }
-        let Some(sensitive) = &self.sensitive else {
-            return if full {
-                Err(Error::SensitiveLocked(name.to_owned()))
-            } else {
-                Ok(Some(stored))
-            };
-        };
-        let secret =
-            secret.ok_or_else(|| Error::Corrupt(format!("item `{name}` lost its secret part")))?;
-        let full_payload =
-            crypto::open(&sensitive_item_key(sensitive), &sensitive_aad(&id), &secret)?;
-        let (secret_name, full_item) = decode_item(&full_payload)?;
-        let full_kind = match &full_item {
-            Stored::Structured(item) => Some(item.kind),
-            _ => None,
-        };
-        if secret_name != name || full_kind != Some(redacted_kind) {
-            return Err(Error::Corrupt(format!(
-                "item `{name}` holds a different secret"
-            )));
-        }
-        Ok(Some(full_item))
+        read_stored(&self.conn, &self.keys, self.sensitive.as_ref(), name, full)
     }
 
     /// Delete an item.
@@ -788,7 +705,7 @@ impl Vault {
         if !self.is_current() {
             return Err(self.upgrade_error());
         }
-        let id = self.item_id(name);
+        let id = self.keys.item_id(name);
         let tx = begin_write(&mut self.conn, &self.keys, None)?;
         let deleted = tx.execute("DELETE FROM items WHERE id = ?1", params![id.as_slice()])?;
         if deleted == 0 {
@@ -925,22 +842,149 @@ impl Vault {
         }
         Ok(out)
     }
+}
 
-    fn item_id(&self, name: &str) -> [u8; 32] {
-        crypto::hmac(self.keys.index.as_ref(), name.as_bytes())
+fn row(conn: &Connection, keys: &Keys, id: &[u8]) -> Result<Option<Row>> {
+    let sql = if keys.legacy {
+        "SELECT blob, NULL FROM items WHERE id = ?1"
+    } else {
+        "SELECT blob, secret FROM items WHERE id = ?1"
+    };
+    Ok(conn
+        .query_row(sql, params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?)
+}
+
+/// The item stored under `name`. With `full`, a sensitive item is read
+/// from its sealed secret (needing the sensitive key); without, its
+/// redacted copy is returned unless the key is held.
+fn read_stored(
+    conn: &Connection,
+    keys: &Keys,
+    sensitive: Option<&SecretKey>,
+    name: &str,
+    full: bool,
+) -> Result<Option<Stored>> {
+    validate_name(name)?;
+    let id = keys.item_id(name);
+    let Some((blob, secret)) = row(conn, keys, &id)? else {
+        return Ok(None);
+    };
+    let payload = crypto::open(&keys.item, &keys.item_aad(&id), &blob)?;
+    let (stored_name, stored) = decode_item(&payload)?;
+    if stored_name != name {
+        return Err(Error::Corrupt(format!(
+            "item `{name}` holds a different name"
+        )));
     }
-
-    fn row(&self, id: &[u8]) -> Result<Option<Row>> {
-        let sql = if self.version >= 3 {
-            "SELECT blob, secret FROM items WHERE id = ?1"
+    if let Stored::Structured(item) = &stored
+        && !keys.legacy
+        && item.kind.is_sensitive()
+    {
+        // A card or SSH key must be split; a whole one in the main-key
+        // part wasn't written by stash.
+        return Err(Error::Corrupt(format!(
+            "item `{name}` holds a sensitive item outside its seal"
+        )));
+    }
+    let redacted_kind = match &stored {
+        Stored::Redacted(item) => item.kind,
+        _ => return Ok(Some(stored)),
+    };
+    // Only cards, bank accounts, and SSH keys are ever split; a
+    // redacted copy claiming another kind wasn't written by stash (and
+    // would let an edit save the hidden values under the main key).
+    if !redacted_kind.is_sensitive() {
+        return Err(Error::Corrupt(format!(
+            "item `{name}` has a redacted copy of the wrong kind"
+        )));
+    }
+    let Some(sensitive) = sensitive else {
+        return if full {
+            Err(Error::SensitiveLocked(name.to_owned()))
         } else {
-            "SELECT blob, NULL FROM items WHERE id = ?1"
+            Ok(Some(stored))
         };
-        Ok(self
-            .conn
-            .query_row(sql, params![id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?)
+    };
+    let secret =
+        secret.ok_or_else(|| Error::Corrupt(format!("item `{name}` lost its secret part")))?;
+    let full_payload = crypto::open(&sensitive_item_key(sensitive), &sensitive_aad(&id), &secret)?;
+    let (secret_name, full_item) = decode_item(&full_payload)?;
+    let full_kind = match &full_item {
+        Stored::Structured(item) => Some(item.kind),
+        _ => None,
+    };
+    if secret_name != name || full_kind != Some(redacted_kind) {
+        return Err(Error::Corrupt(format!(
+            "item `{name}` holds a different secret"
+        )));
     }
+    Ok(Some(full_item))
+}
+
+/// An item's row, sealed and ready to store.
+struct SealedRow {
+    id: [u8; 32],
+    blob: Vec<u8>,
+    secret: Option<Vec<u8>>,
+}
+
+impl SealedRow {
+    /// `secret` is a sensitive item's full payload and the key to seal it.
+    fn seal(
+        keys: &Keys,
+        name: &str,
+        payload: &[u8],
+        secret: Option<(&[u8], &SecretKey)>,
+    ) -> Result<Self> {
+        let id = keys.item_id(name);
+        let blob = crypto::seal(&keys.item, &keys.item_aad(&id), payload)?;
+        let secret = secret
+            .map(|(payload, key)| {
+                crypto::seal(&sensitive_item_key(key), &sensitive_aad(&id), payload)
+            })
+            .transpose()?;
+        Ok(Self { id, blob, secret })
+    }
+
+    /// Add the row, or replace the one with its id.
+    fn store(&self, conn: &Connection) -> Result<()> {
+        conn.execute(
+            "INSERT INTO items (id, blob, secret) VALUES (?1, ?2, ?3)
+             ON CONFLICT (id) DO UPDATE SET blob = excluded.blob, secret = excluded.secret",
+            params![self.id.as_slice(), self.blob, self.secret],
+        )?;
+        Ok(())
+    }
+}
+
+/// Normalize, check, and seal an item. Done here, not just in each client,
+/// so any bad save is caught.
+fn seal_item(
+    keys: &Keys,
+    sensitive: Option<&SecretKey>,
+    name: &str,
+    item: &Item,
+) -> Result<SealedRow> {
+    let mut item = item.clone();
+    item.summary = None;
+    item.normalize();
+    item.validate()?;
+    if item.kind == Kind::Secret && item.fields.len() == 1 && item.notes.is_empty() {
+        let value = item.primary().unwrap_or("");
+        return SealedRow::seal(keys, name, &encode_secret(name, value.as_bytes()), None);
+    }
+    item.updated = unix_now();
+    if item.created == 0 {
+        item.created = item.updated;
+    }
+    if !item.kind.is_sensitive() {
+        return SealedRow::seal(keys, name, &encode_with(&STRUCTURED, name, &item)?, None);
+    }
+    let key = sensitive.ok_or_else(|| Error::SensitiveLocked(name.to_owned()))?;
+    let public = encode_with(&REDACTED, name, &item.redacted())?;
+    let full = encode_with(&STRUCTURED, name, &item)?;
+    SealedRow::seal(keys, name, &public, Some((&full, key)))
 }
 
 /// Unwrap the main key (and, in v3, the sensitive key) with the password.
@@ -1409,6 +1453,18 @@ impl Stored {
             Stored::Secret(_) => None,
         }
     }
+
+    fn into_item(self, name: &str) -> Result<Item> {
+        match self {
+            Stored::Secret(value) => {
+                // Check before copying, so a failed conversion leaves no copy.
+                let text =
+                    std::str::from_utf8(&value).map_err(|_| Error::NotText(name.to_owned()))?;
+                Ok(Item::secret(text))
+            }
+            Stored::Structured(item) | Stored::Redacted(item) => Ok(item),
+        }
+    }
 }
 
 fn name_header(name: &str) -> [u8; 2] {
@@ -1717,7 +1773,7 @@ mod tests {
         let (_dir, _path, mut vault) = new_vault();
         vault.add("a", b"1", false).unwrap();
         vault.add("b", b"2", false).unwrap();
-        let (id_a, id_b) = (vault.item_id("a"), vault.item_id("b"));
+        let (id_a, id_b) = (vault.keys.item_id("a"), vault.keys.item_id("b"));
         vault
             .conn
             .execute(
@@ -1868,6 +1924,88 @@ mod tests {
         // A brand-new item put over the old one (`add --force`) is new.
         vault.put("github", &github_login(), true).unwrap();
         assert!(vault.item("github").unwrap().created > 1_000);
+    }
+
+    fn set(label: &str, value: &str) -> Edit {
+        Edit {
+            changes: vec![crate::Change::set(label, crate::FieldKind::Text, value)],
+            ..Edit::default()
+        }
+    }
+
+    fn rename(to: &str) -> Edit {
+        Edit {
+            rename: Some(to.to_owned()),
+            ..Edit::default()
+        }
+    }
+
+    #[test]
+    fn an_edit_keeps_what_another_client_just_changed() {
+        let (_dir, path, mut vault) = new_vault();
+        let mut original = github_login();
+        original.created = 1_000;
+        vault.put("github", &original, false).unwrap();
+
+        // Both open before either edits.
+        let mut other = Vault::open(&path, b"correct horse").unwrap();
+        other.edit("github", &set("team", "core")).unwrap();
+        vault.edit("github", &set("username", "hubot")).unwrap();
+
+        let item = vault.item("github").unwrap();
+        assert_eq!(item.labeled("team").unwrap().value, "core");
+        assert_eq!(item.username(), Some("hubot"));
+        assert_eq!(item.primary(), Some("hunter2!"));
+        assert_eq!(item.created, 1_000);
+        assert!(matches!(
+            vault.edit("nope", &set("a", "b")),
+            Err(Error::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn an_edit_renames_without_leaving_a_copy_or_clobbering() {
+        let (_dir, path, mut vault) = new_vault();
+        vault.put("github", &github_login(), false).unwrap();
+        vault.add("token", b"abc", false).unwrap();
+
+        let mut edit = rename("token");
+        edit.changes = set("username", "hubot").changes;
+        assert!(matches!(
+            vault.edit("github", &edit),
+            Err(Error::AlreadyExists(_))
+        ));
+        assert_eq!(value(&vault, "token"), b"abc");
+        // Nothing from the refused edit was kept.
+        assert_eq!(vault.item("github").unwrap().username(), Some("octocat"));
+
+        vault.edit("github", &rename("work/github")).unwrap();
+        vault.edit("token", &rename("token")).unwrap();
+        drop(vault);
+        let vault = Vault::open(&path, b"correct horse").unwrap();
+        assert_eq!(vault.names().unwrap(), ["token", "work/github"]);
+        assert_eq!(value(&vault, "work/github"), b"hunter2!");
+    }
+
+    #[test]
+    fn editing_a_sensitive_item_needs_its_key() {
+        let (_dir, _path, mut vault) = new_vault();
+        vault.put("cards/visa", &visa(), false).unwrap();
+        let number = value(&vault, "cards/visa");
+        vault.lock_sensitive();
+        assert!(matches!(
+            vault.edit("cards/visa", &set("cardholder", "Sam")),
+            Err(Error::SensitiveLocked(_))
+        ));
+        vault.unlock_sensitive(b"correct horse").unwrap();
+        let mut edit = rename("cards/work");
+        edit.changes = set("cardholder", "Sam").changes;
+        vault.edit("cards/visa", &edit).unwrap();
+        assert_eq!(value(&vault, "cards/work"), number);
+        vault.lock_sensitive();
+        let shown = vault.item_redacted("cards/work").unwrap();
+        assert_eq!(shown.labeled("cardholder").unwrap().value, "Sam");
+        assert_eq!(shown.labeled("number").unwrap().value, "");
     }
 
     #[test]
@@ -2087,7 +2225,7 @@ mod tests {
     fn sensitive_values_never_leave_the_sensitive_seal() {
         let (_dir, path, mut vault) = new_vault();
         vault.put("cards/visa", &visa(), false).unwrap();
-        let id = vault.item_id("cards/visa");
+        let id = vault.keys.item_id("cards/visa");
         drop(vault);
         let conn = Connection::open(&path).unwrap();
         let (blob, secret): (Vec<u8>, Option<Vec<u8>>) = conn
@@ -2163,7 +2301,7 @@ mod tests {
         let (_dir, path, mut vault) = new_vault();
         vault.add("a", b"1", false).unwrap();
         vault.add("b", b"2", false).unwrap();
-        let (id_a, id_b) = (vault.item_id("a"), vault.item_id("b"));
+        let (id_a, id_b) = (vault.keys.item_id("a"), vault.keys.item_id("b"));
         vault
             .conn
             .execute(
@@ -2508,7 +2646,7 @@ mod tests {
     fn a_whole_sensitive_item_outside_its_seal_is_refused() {
         let (_dir, path, mut vault) = new_vault();
         // Someone with the main key plants an unsplit "card" and re-MACs.
-        let id = vault.item_id("cards/planted");
+        let id = vault.keys.item_id("cards/planted");
         let payload = encode_with(&STRUCTURED, "cards/planted", &visa()).unwrap();
         let blob = crypto::seal(&vault.keys.item, &vault.keys.item_aad(&id), &payload).unwrap();
         {
@@ -2556,7 +2694,7 @@ mod tests {
         // Someone with the main key re-seals the redacted copy as a plain
         // "secret" and re-MACs, hoping an edit will save the private key
         // under the main key.
-        let id = vault.item_id("ssh/id");
+        let id = vault.keys.item_id("ssh/id");
         let mut fake = vault.item("ssh/id").unwrap().redacted();
         fake.kind = Kind::Secret;
         let payload = encode_with(&REDACTED, "ssh/id", &fake).unwrap();

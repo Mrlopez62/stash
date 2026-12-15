@@ -11,11 +11,11 @@ use anyhow::{Context, Result, bail};
 use clap::Args;
 use stash_core::generate::{self, Rules};
 use stash_core::item::{
-    ACCOUNT_NUMBER, CARD_NUMBER, FieldValue, IBAN, ONE_TIME_PASSWORD, PASSWORD, USERNAME, WEBSITE,
+    ACCOUNT_NUMBER, CARD_NUMBER, FieldValue, IBAN, ONE_TIME_PASSWORD, USERNAME, WEBSITE,
 };
 use stash_core::otp::Totp;
-use stash_core::{FieldKind, Item, Kind, Vault};
-use zeroize::{Zeroize, Zeroizing};
+use stash_core::{Change, Edit, FieldKind, Item, Kind, Vault};
+use zeroize::Zeroizing;
 
 use crate::{read_input, stdin_is_terminal, ui};
 
@@ -349,20 +349,12 @@ pub fn edit(vault: &mut Vault, name: &str, args: &EditArgs) -> Result<()> {
         bail!("nothing to change (see `stash edit --help`)");
     }
 
-    let mut item = vault.item(name)?;
-    // Only a one-value, no-notes secret that stays that way can be saved in
-    // a vault that hasn't been upgraded yet.
-    let stays_plain_secret = item.kind == Kind::Secret
-        && item.fields.len() == 1
-        && item.notes.is_empty()
-        && !touches_login
-        && args.set.is_empty()
-        && !args.notes
-        && args.unset.is_empty();
-    if !stays_plain_secret && !vault.is_current() {
+    let item = vault.item(name)?;
+    // `Vault::edit` has the last word on what's allowed. These checks only
+    // come first so that no secret is asked for before an error.
+    if !vault.is_current() {
         return Err(vault.upgrade_error().into());
     }
-    // Checked up front so no secret is asked for before an error.
     for pair in &args.set {
         let label = pair
             .split_once('=')
@@ -380,14 +372,8 @@ pub fn edit(vault: &mut Vault, name: &str, args: &EditArgs) -> Result<()> {
         if is_value {
             bail!("that's {name}'s value; to delete the item, use `stash rm {name}`");
         }
-    }
-    // A secret that gains login details becomes a login: its value becomes
-    // the password, and its notes and any other fields are kept.
-    if item.kind == Kind::Secret && touches_login {
-        item.kind = Kind::Login;
-        if let Some(first) = item.fields.first_mut() {
-            first.label = PASSWORD.to_owned();
-            first.kind = FieldKind::Concealed;
+        if item.labeled(label).is_none() {
+            bail!("{name} has no field `{label}`");
         }
     }
     if item.kind.is_payment() && touches_login {
@@ -405,29 +391,15 @@ pub fn edit(vault: &mut Vault, name: &str, args: &EditArgs) -> Result<()> {
         bail!("{name} is a note, which has no password or 2FA");
     }
 
+    let mut edit = Edit::default();
+    // A secret that gains login details becomes a login.
+    if item.kind == Kind::Secret && touches_login {
+        edit.changes.push(Change::MakeLogin);
+    }
     if changes_password {
-        let password = new_password(login)?;
-        match item.kind {
-            Kind::Card => item.set(CARD_NUMBER, FieldKind::Concealed, password.as_str()),
-            Kind::Bank => {
-                let label =
-                    if item.labeled(ACCOUNT_NUMBER).is_none() && item.labeled(IBAN).is_some() {
-                        IBAN
-                    } else {
-                        ACCOUNT_NUMBER
-                    };
-                item.set(label, FieldKind::Concealed, password.as_str());
-            }
-            // Replace the value in place, keeping notes and other fields.
-            Kind::Secret => {
-                let label = item
-                    .fields
-                    .first()
-                    .map_or_else(|| "value".to_owned(), |f| f.label.clone());
-                item.set(&label, FieldKind::Concealed, password.as_str());
-            }
-            _ => item.set(PASSWORD, FieldKind::Concealed, password.as_str()),
-        }
+        edit.changes.push(Change::SetMain {
+            value: new_password(login)?,
+        });
     }
     if let Some(username) = &login.username {
         let kind = if username.contains('@') {
@@ -435,37 +407,35 @@ pub fn edit(vault: &mut Vault, name: &str, args: &EditArgs) -> Result<()> {
         } else {
             FieldKind::Text
         };
-        item.set(USERNAME, kind, username.as_str());
+        edit.changes.push(Change::set(USERNAME, kind, username));
     }
     if let Some(url) = &login.url {
-        item.set(WEBSITE, FieldKind::Url, url.as_str());
+        edit.changes.push(Change::set(WEBSITE, FieldKind::Url, url));
     }
     if login.otp {
-        item.set(ONE_TIME_PASSWORD, FieldKind::Otp, read_otp()?.as_str());
+        edit.changes
+            .push(Change::set(ONE_TIME_PASSWORD, FieldKind::Otp, &read_otp()?));
     }
     for pair in &args.set {
         let (label, value) = pair
             .split_once('=')
             .with_context(|| format!("--set expects LABEL=VALUE, got `{pair}`"))?;
-        let label = label.trim();
-        // Updating a visible field keeps its type (a website stays a URL).
-        let kind = item.labeled(label).map_or(FieldKind::Text, |f| f.kind);
-        item.set(label, kind, value);
+        edit.changes.push(Change::Set {
+            label: label.trim().to_owned(),
+            // Updating a visible field keeps its type (a website stays a URL).
+            kind: None,
+            value: Zeroizing::new(value.to_owned()),
+        });
     }
     for label in &args.unset {
-        let before = item.fields.len();
-        let wanted = item.labeled(label).map(|f| f.label.clone());
-        item.fields.retain(|f| Some(&f.label) != wanted.as_ref());
-        if item.fields.len() == before {
-            bail!("{name} has no field `{label}`");
-        }
+        edit.changes.push(Change::Remove {
+            label: label.clone(),
+        });
     }
     if args.notes {
-        let notes = read_text("Notes: ")?;
-        item.notes.zeroize();
-        item.notes = notes.to_string();
+        edit.notes = Some(read_text("Notes: ")?);
     }
-    vault.put(name, &item, true)?;
+    vault.edit(name, &edit)?;
     eprintln!("Updated {name}");
     Ok(())
 }
