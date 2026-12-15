@@ -899,13 +899,6 @@ struct QRStatus: Equatable {
     var text: String
 }
 
-struct CustomField: Identifiable {
-    let id = UUID()
-    var label = ""
-    var value = ""
-    var kind: FieldKind = .text
-}
-
 struct GeneratorView: View {
     @EnvironmentObject var model: AppModel
     let use: (String) -> Void
