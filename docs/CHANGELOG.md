@@ -7,6 +7,9 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 ### Added
 - **Recovery codes for logins,** in the Mac and iPhone apps. Paste the backup codes a site gives you with 2FA, one per line, when adding or editing a login. They stay hidden until revealed, and each has its own copy button. From the terminal, `stash://github#recovery-codes` reads them. `stash export --phone --logins` leaves them on your Mac.
 
+### Changed
+- **A declined prompt in the browser pauses all of its prompts.** For 10 seconds after you decline any browser autofill prompt, stash shows no other, including unlocks for login fills. Before, only payment fills paused. Login fills that need no prompt still work.
+
 ### Security
 - **Post-quantum protection where stash uses public-key encryption**, so copies taken today can't be read by a future quantum computer. Each uses a hybrid that keeps the classical algorithm, so breaking it needs both broken. See `docs/design/post-quantum.md`.
   - **The audit log** is sealed with X-Wing (X25519 + ML-KEM-768). Older entries still open, and `stash audit` reseals them.

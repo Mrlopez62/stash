@@ -31,11 +31,10 @@
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
-use stash_core::crypto::SecretKey;
 use stash_core::item::{
     ACCOUNT_HOLDER, ACCOUNT_NUMBER, ACCOUNT_TYPE, BANK_NAME, BILLING_ZIP, CARD_NUMBER, CARDHOLDER,
     CVV, EXPIRY, IBAN, PASSWORD, ROUTING_NUMBER, SWIFT,
@@ -44,7 +43,8 @@ use stash_core::otp::Totp;
 use stash_core::{Change, Edit, FieldKind, Item, Kind, Vault, payment, site};
 use zeroize::Zeroizing;
 
-use crate::{audit, procinfo, text, touchid};
+use crate::unlock::{Guard, Needs, Open, Password, Policy, Prompt, Refusal, TouchId};
+use crate::{audit, procinfo, text};
 
 pub const HOST_NAME: &str = "dev.stash.autofill";
 /// The unpacked Chrome extension's ID, fixed by the `key` in its manifest.
@@ -53,10 +53,6 @@ pub const FIREFOX_EXTENSION_ID: &str = "autofill@stash.dev";
 const IDLE_LOCK: Duration = Duration::from_secs(10 * 60);
 /// Native messaging allows 1 MB from the host; requests here are tiny.
 const MAX_REQUEST: usize = 64 * 1024;
-/// After a declined payment prompt, payment fills are refused for this
-/// long, so a misbehaving extension can't keep asking until one is
-/// approved out of habit.
-const DENIAL_COOLDOWN: Duration = Duration::from_secs(10);
 
 /// The browsers that may start the host (macOS): each app's code-signing
 /// Team ID *and* its app identifier, with the name prompts use. The Team
@@ -243,134 +239,64 @@ fn browser() -> Result<BrowserApp, String> {
     }
 }
 
-/// How the host unlocks and approves. Touch ID in real use.
-pub trait Gate {
-    /// Unlock the vault (with its sensitive key, if the unlock yields it).
-    fn unlock(&mut self, vault: &Path, reason: &str) -> Result<Vault, String>;
-    /// A fresh approval that recovers the sensitive key, for one payment
-    /// fill: the fingerprint *is* what decrypts the card.
-    fn sensitive(&mut self, vault: &Path, reason: &str) -> Result<SecretKey, String>;
-}
+/// What a payment fill or card save needs: a fresh approval that brings
+/// the sensitive key. The fingerprint *is* what decrypts the card.
+const PAYMENT: Needs = Needs {
+    approval: true,
+    sensitive: true,
+};
 
-pub struct TouchIdGate;
-
-fn describe(e: touchid::UnlockError) -> String {
-    match e {
-        touchid::UnlockError::Cancelled => "cancelled".into(),
-        touchid::UnlockError::Unavailable(why) => format!("Touch ID unavailable: {why}"),
-        touchid::UnlockError::Failed(why) => format!("Touch ID failed: {why}"),
-    }
-}
-
-impl Gate for TouchIdGate {
-    fn unlock(&mut self, vault: &Path, reason: &str) -> Result<Vault, String> {
-        let helper = touchid::helper().ok_or("the stash-touchid helper was not found")?;
-        if !touchid::is_enrolled(vault) {
-            return Err("browser autofill needs Touch ID; run `stash touchid enable`".into());
+/// The extension's words for why a prompt didn't open the vault. It knows
+/// "cancelled"; "blocked: " is logged as blocked and cut from the reply.
+fn words(refusal: Refusal) -> String {
+    match refusal {
+        Refusal::Declined => "cancelled".into(),
+        Refusal::Paused => {
+            "blocked: a Touch ID prompt was just declined; try again in a few seconds".into()
         }
-        let keys = touchid::unlock(&helper, vault, reason).map_err(describe)?;
-        let mut opened = Vault::open_with_key(vault, &keys.main).map_err(|e| e.to_string())?;
-        if let Some(sensitive) = &keys.sensitive
-            && opened.is_current()
-        {
-            opened
-                .unlock_sensitive_with_key(sensitive)
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(opened)
-    }
-
-    fn sensitive(&mut self, vault: &Path, reason: &str) -> Result<SecretKey, String> {
-        let helper = touchid::helper().ok_or("the stash-touchid helper was not found")?;
-        let keys = touchid::unlock(&helper, vault, reason).map_err(describe)?;
-        keys.sensitive.ok_or_else(|| {
+        Refusal::NotSetUp => "browser autofill needs Touch ID; run `stash touchid enable`".into(),
+        Refusal::Unavailable(why) => format!("Touch ID unavailable: {why}"),
+        Refusal::OutOfDate => {
             "Touch ID needs updating for this vault: run `stash touchid enable`".into()
-        })
+        }
+        Refusal::Failed(why) => why,
     }
 }
 
-pub struct Host<G: Gate> {
-    vault_path: PathBuf,
-    audit_log: audit::Log,
+pub struct Host<P: Prompt> {
     browser: String,
-    gate: G,
-    unlocked: Option<(Vault, Instant)>,
-    last_denial: Option<Instant>,
+    guard: Guard<P>,
     /// Set when the host must refuse everything (a tampered extension).
     refuse: Option<String>,
 }
 
-impl<G: Gate> Host<G> {
-    pub fn new(vault_path: PathBuf, browser: String, gate: G) -> Self {
+impl<P: Prompt> Host<P> {
+    /// The host unlocks with Touch ID only (never a password, even one in
+    /// its environment), locks after [`IDLE_LOCK`], and pauses prompts
+    /// after a declined one.
+    pub fn new(vault_path: PathBuf, browser: String, prompt: P) -> Self {
+        let policy = Policy {
+            idle: IDLE_LOCK,
+            pause_after_decline: true,
+            password: Password::None,
+        };
         Self {
-            audit_log: audit::path_for(&vault_path),
-            vault_path,
             browser,
-            gate,
-            unlocked: None,
-            last_denial: None,
+            guard: Guard::new(vault_path, policy, prompt),
             refuse: None,
         }
     }
 
-    /// Ask for a payment approval (or unlock), honoring the cooldown after
-    /// a decline.
-    fn payment_prompt(&mut self, reason: &str, unlock: bool) -> Result<(), String> {
-        if self
-            .last_denial
-            .is_some_and(|at| at.elapsed() < DENIAL_COOLDOWN)
-        {
-            return Err(
-                "blocked: a payment fill was just declined; try again in a few seconds".into(),
-            );
-        }
-        let result = if unlock {
-            self.unlock(reason)
-        } else {
-            match self.gate.sensitive(&self.vault_path, reason) {
-                Ok(key) => match self.vault_mut() {
-                    Some(vault) => vault
-                        .unlock_sensitive_with_key(&key)
-                        .map_err(|e| e.to_string()),
-                    None => Err("stash is locked".into()),
-                },
-                Err(why) => Err(why),
-            }
-        };
-        if matches!(&result, Err(why) if why == "cancelled") {
-            self.last_denial = Some(Instant::now());
-        }
-        result
+    /// The vault if it's unlocked; requests that don't prompt say so when
+    /// it isn't.
+    fn vault(&mut self) -> Option<Open<'_>> {
+        self.guard.current()
     }
 
-    fn vault(&mut self) -> Option<&Vault> {
-        if self
-            .unlocked
-            .as_ref()
-            .is_some_and(|(_, at)| at.elapsed() >= IDLE_LOCK)
-        {
-            self.unlocked = None;
-        }
-        let (vault, at) = self.unlocked.as_mut()?;
-        *at = Instant::now();
-        Some(vault)
-    }
-
-    /// Unlock. The sensitive key, if the unlock yielded it, stays only
-    /// until the request that asked is done (see `forget_sensitive`).
-    fn unlock(&mut self, reason: &str) -> Result<(), String> {
-        let vault = self.gate.unlock(&self.vault_path, reason)?;
-        self.audit_log.pin(&vault);
-        self.unlocked = Some((vault, Instant::now()));
-        Ok(())
-    }
-
-    /// The host never keeps the sensitive key between requests: every card
-    /// or bank fill decrypts it again with a fresh fingerprint.
-    fn forget_sensitive(&mut self) {
-        if let Some((vault, _)) = self.unlocked.as_mut() {
-            vault.lock_sensitive();
-        }
+    /// The vault, ready for a request needing `needs`, prompting with
+    /// `reason` if it must.
+    fn open(&mut self, reason: &str, needs: Needs) -> Result<Open<'_>, String> {
+        self.guard.open(reason, needs).map_err(words)
     }
 
     pub fn respond(&mut self, request: &Value) -> Value {
@@ -379,7 +305,6 @@ impl<G: Gate> Host<G> {
             return json!({ "id": id, "ok": false, "error": why });
         }
         let result = self.dispatch(request);
-        self.forget_sensitive();
         match result {
             Ok(Value::Object(mut map)) => {
                 map.insert("id".into(), id);
@@ -394,7 +319,7 @@ impl<G: Gate> Host<G> {
     fn dispatch(&mut self, request: &Value) -> Result<Value, String> {
         match request.get("type").and_then(Value::as_str) {
             Some("status") => Ok(json!({
-                "locked": self.vault().is_none(),
+                "locked": !self.guard.is_unlocked(),
                 "version": env!("CARGO_PKG_VERSION"),
             })),
             Some("suggest") => self.suggest(request),
@@ -405,7 +330,7 @@ impl<G: Gate> Host<G> {
             Some("check_card") => self.check_card(request),
             Some("save_card") => self.save_card(request),
             Some("lock") => {
-                self.unlocked = None;
+                self.guard.lock();
                 Ok(json!({ "locked": true }))
             }
             _ => Err("unknown request".to_owned()),
@@ -455,14 +380,15 @@ impl<G: Gate> Host<G> {
 
     fn unlock_and_suggest(&mut self, request: &Value) -> Result<Value, String> {
         let (_, host) = Self::page(request)?;
-        if self.vault().is_none() {
+        if !self.guard.is_unlocked() {
             // One unlock covers login fills on every site until stash
             // locks, so the prompt says so.
-            self.unlock(&format!(
+            let reason = format!(
                 "unlock your vault for autofill in {}: logins on any site for the next {} minutes, starting with {host}",
                 self.browser,
                 IDLE_LOCK.as_secs() / 60
-            ))?;
+            );
+            self.open(&reason, Needs::default())?;
         }
         self.suggest(request)
     }
@@ -502,7 +428,7 @@ impl<G: Gate> Host<G> {
             .into();
             event.detail = Some(format!("fill on {host}: {why}"));
         }
-        if let Err(e) = audit::record(&self.audit_log, &event) {
+        if let Err(e) = audit::record(self.guard.audit_log(), &event) {
             eprintln!("stash native-host: could not write the audit log: {e:#}");
         }
         result.map_err(|why| why.trim_start_matches("blocked: ").to_owned())
@@ -550,8 +476,7 @@ impl<G: Gate> Host<G> {
             text::clean(name, 40),
             self.browser
         );
-        self.payment_prompt(&reason, true)?;
-        let vault = self.vault().ok_or("stash is locked")?;
+        let vault = self.open(&reason, PAYMENT)?;
         let item = vault.item(name).map_err(|e| e.to_string())?;
         if !item.kind.is_payment() {
             return Err(format!("blocked: {name} isn't a card or bank account"));
@@ -578,7 +503,7 @@ impl<G: Gate> Host<G> {
         let Some(vault) = self.vault() else {
             return Ok(json!({ "state": "locked", "host": host }));
         };
-        let state = match existing_login(vault, &url, username).map_err(|e| e.to_string())? {
+        let state = match existing_login(&vault, &url, username).map_err(|e| e.to_string())? {
             None => "new",
             Some((_, item))
                 if current_password(&item).is_some_and(|p| p.as_str() == password.as_str()) =>
@@ -608,17 +533,13 @@ impl<G: Gate> Host<G> {
                 .ok_or("there's no password to save")?
                 .to_owned(),
         );
-        if self.vault().is_none() {
-            self.unlock(&format!(
-                "unlock your vault to save your login for {host} in {}",
-                self.browser
-            ))?;
-        }
-        let audit_log = self.audit_log.clone();
-        let browser = self.browser.clone();
-        let vault = self.vault_mut().ok_or("stash is locked")?;
+        let reason = format!(
+            "unlock your vault to save your login for {host} in {}",
+            self.browser
+        );
+        let mut vault = self.open(&reason, Needs::default())?;
         let user = username.as_deref().unwrap_or("");
-        let (name, action) = match existing_login(vault, &url, user).map_err(|e| e.to_string())? {
+        let (name, action) = match existing_login(&vault, &url, user).map_err(|e| e.to_string())? {
             Some((name, item))
                 if current_password(&item).is_some_and(|p| p.as_str() == password.as_str()) =>
             {
@@ -639,16 +560,17 @@ impl<G: Gate> Host<G> {
             None => {
                 let base = site::item_name(&url).ok_or("this page can't be saved")?;
                 let name =
-                    free_name(vault, &base, username.as_deref()).map_err(|e| e.to_string())?;
+                    free_name(&vault, &base, username.as_deref()).map_err(|e| e.to_string())?;
                 let website = site::origin(&url).ok_or("this page can't be saved")?;
                 let item = Item::login(username.as_deref(), &password, Some(&website));
                 vault.put(&name, &item, false).map_err(|e| e.to_string())?;
                 (name, "created")
             }
         };
+        drop(vault);
         let event = audit::Event {
             time: audit::now_rfc3339(),
-            client: browser,
+            client: self.browser.clone(),
             tool: "autofill-save".into(),
             secrets: vec![name.clone()],
             command: None,
@@ -656,7 +578,7 @@ impl<G: Gate> Host<G> {
             exit_code: None,
             detail: Some(format!("{action} from {host}")),
         };
-        if let Err(e) = audit::record(&audit_log, &event) {
+        if let Err(e) = audit::record(self.guard.audit_log(), &event) {
             eprintln!("stash native-host: could not write the audit log: {e:#}");
         }
         Ok(json!({ "name": name, "action": action }))
@@ -675,7 +597,7 @@ impl<G: Gate> Host<G> {
         let Some(vault) = self.vault() else {
             return Ok(json!({ "state": "locked", "host": host, "summary": summary }));
         };
-        let saved = card_already_saved(vault, &summary).map_err(|e| e.to_string())?;
+        let saved = card_already_saved(&vault, &summary).map_err(|e| e.to_string())?;
         Ok(json!({
             "state": if saved { "saved" } else { "new" },
             "host": host,
@@ -704,12 +626,8 @@ impl<G: Gate> Host<G> {
             text::clean(&summary, 48),
             self.browser
         );
-        let locked = self.vault().is_none();
-        self.payment_prompt(&reason, locked)?;
-        let audit_log = self.audit_log.clone();
-        let browser = self.browser.clone();
-        let vault = self.vault_mut().ok_or("stash is locked")?;
-        if card_already_saved(vault, &summary).map_err(|e| e.to_string())? {
+        let mut vault = self.open(&reason, PAYMENT)?;
+        if card_already_saved(&vault, &summary).map_err(|e| e.to_string())? {
             return Ok(json!({ "action": "unchanged", "summary": summary }));
         }
         let brand: String = stash_core::payment::brand(&card.number)
@@ -719,11 +637,12 @@ impl<G: Gate> Host<G> {
             .collect::<Vec<_>>()
             .join("-");
         let base = format!("cards/{brand}-{}", stash_core::payment::last4(&card.number));
-        let name = free_name(vault, &base, None).map_err(|e| e.to_string())?;
+        let name = free_name(&vault, &base, None).map_err(|e| e.to_string())?;
         vault.put(&name, &item, false).map_err(|e| e.to_string())?;
+        drop(vault);
         let event = audit::Event {
             time: audit::now_rfc3339(),
-            client: browser,
+            client: self.browser.clone(),
             tool: "autofill-save".into(),
             secrets: vec![name.clone()],
             command: None,
@@ -731,15 +650,10 @@ impl<G: Gate> Host<G> {
             exit_code: None,
             detail: Some(format!("card from {host}")),
         };
-        if let Err(e) = audit::record(&audit_log, &event) {
+        if let Err(e) = audit::record(self.guard.audit_log(), &event) {
             eprintln!("stash native-host: could not write the audit log: {e:#}");
         }
         Ok(json!({ "name": name, "action": "created", "summary": summary }))
-    }
-
-    fn vault_mut(&mut self) -> Option<&mut Vault> {
-        self.vault()?;
-        self.unlocked.as_mut().map(|(v, _)| v)
     }
 
     fn fill_login(&mut self, url: &str, name: &str) -> Result<Value, String> {
@@ -781,8 +695,7 @@ impl<G: Gate> Host<G> {
             text::clean(what, 48),
             self.browser
         );
-        self.payment_prompt(&reason, false)?;
-        let vault = self.vault().ok_or("stash is locked")?;
+        let vault = self.open(&reason, PAYMENT)?;
         let item = vault.item(name).map_err(|e| e.to_string())?;
         Ok(payment_values(&item))
     }
@@ -996,7 +909,7 @@ pub fn serve(vault: &Path, args: &[String]) -> Result<()> {
         Err(_) if cfg!(debug_assertions) => "a test browser".to_owned(),
         Err(why) => bail!("stash native-host only serves a signed web browser: {why}"),
     };
-    let mut host = Host::new(vault.to_owned(), browser, TouchIdGate);
+    let mut host = Host::new(vault.to_owned(), browser, TouchId);
     let extension = vault
         .parent()
         .map(|d| d.join("browser-extension"))
@@ -1018,41 +931,12 @@ pub fn serve(vault: &Path, args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::unlock::testing::TestPrompt;
     use stash_core::KdfParams;
     use stash_core::item::CardDetails;
-    use std::cell::RefCell;
-    use std::rc::Rc;
     use tempfile::TempDir;
 
-    #[derive(Default)]
-    struct Prompts {
-        seen: Vec<String>,
-        deny: bool,
-    }
-
-    struct TestGate(Rc<RefCell<Prompts>>);
-
-    impl Gate for TestGate {
-        fn unlock(&mut self, vault: &Path, reason: &str) -> Result<Vault, String> {
-            let mut p = self.0.borrow_mut();
-            p.seen.push(format!("unlock: {reason}"));
-            if p.deny {
-                return Err("cancelled".into());
-            }
-            Vault::open(vault, b"pw").map_err(|e| e.to_string())
-        }
-        fn sensitive(&mut self, vault: &Path, reason: &str) -> Result<SecretKey, String> {
-            let mut p = self.0.borrow_mut();
-            p.seen.push(format!("approve: {reason}"));
-            if p.deny {
-                return Err("cancelled".into());
-            }
-            let full = Vault::open(vault, b"pw").map_err(|e| e.to_string())?;
-            Ok(zeroize::Zeroizing::new(*full.sensitive_key().unwrap()))
-        }
-    }
-
-    fn host() -> (TempDir, Host<TestGate>, Rc<RefCell<Prompts>>) {
+    fn host() -> (TempDir, Host<TestPrompt>, TestPrompt) {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("vault.db");
         let fast = KdfParams {
@@ -1084,15 +968,15 @@ mod tests {
         })
         .unwrap();
         vault.put("cards/visa", &card, false).unwrap();
-        let prompts = Rc::new(RefCell::new(Prompts::default()));
-        let host = Host::new(path, "Test Browser".into(), TestGate(Rc::clone(&prompts)));
+        let prompts = TestPrompt::default();
+        let host = Host::new(path, "Test Browser".into(), prompts.clone());
         (dir, host, prompts)
     }
 
-    fn unlocked() -> (TempDir, Host<TestGate>, Rc<RefCell<Prompts>>) {
+    fn unlocked() -> (TempDir, Host<TestPrompt>, TestPrompt) {
         let (dir, mut host, prompts) = host();
         host.respond(&json!({ "id": 0, "type": "unlock", "url": "https://github.com/" }));
-        prompts.borrow_mut().seen.clear();
+        prompts.clear();
         (dir, host, prompts)
     }
 
@@ -1211,7 +1095,7 @@ mod tests {
         let r = host.respond(&json!({ "id": 1, "type": "fill", "url": "https://github.com/login", "name": "github" }));
         assert_eq!(r["password"], "hunter2!", "{r}");
         assert_eq!(r["otp"].as_str().unwrap().len(), 6);
-        assert!(prompts.borrow().seen.is_empty(), "logins reuse the unlock");
+        assert!(prompts.reasons().is_empty(), "logins reuse the unlock");
         for url in [
             "https://github.com.evil.io/login",
             "https://gitlab.com/",
@@ -1242,13 +1126,13 @@ mod tests {
         assert_eq!(r["cvv"], "123");
         host.respond(&fill);
         assert_eq!(
-            prompts.borrow().seen,
+            prompts.reasons(),
             vec![
-                "approve: fill Visa •••• 4242 · 08/27 on shop.example in Test Browser".to_owned();
+                "fill Visa •••• 4242 · 08/27 on shop.example in Test Browser".to_owned();
                 2
             ]
         );
-        prompts.borrow_mut().deny = true;
+        prompts.decline(true);
         let r = host.respond(&fill);
         assert_eq!(r["ok"], false);
         assert!(r.get("number").is_none());
@@ -1257,24 +1141,6 @@ mod tests {
         // Never on plain http.
         let r = host.respond(&json!({ "id": 1, "type": "fill", "url": "http://shop.example/", "name": "cards/visa" }));
         assert_eq!(r["ok"], false);
-    }
-
-    #[test]
-    fn a_declined_payment_prompt_pauses_payment_fills() {
-        let (_dir, mut host, prompts) = unlocked();
-        let fill = json!({ "id": 1, "type": "fill", "url": "https://shop.example/", "name": "cards/visa", "kind": "card" });
-        prompts.borrow_mut().deny = true;
-        host.respond(&fill);
-        prompts.borrow_mut().deny = false;
-        let r = host.respond(&fill);
-        assert_eq!(r["ok"], false, "{r}");
-        assert_eq!(
-            prompts.borrow().seen.len(),
-            1,
-            "no second prompt during the pause"
-        );
-        host.last_denial = Some(Instant::now() - DENIAL_COOLDOWN);
-        assert_eq!(host.respond(&fill)["cvv"], "123");
     }
 
     #[test]
@@ -1294,10 +1160,9 @@ mod tests {
         let r = host.respond(&json!({ "id": 1, "type": "fill", "url": "https://shop.example/", "name": "cards/visa", "kind": "card" }));
         assert_eq!(r["cvv"], "123", "{r}");
         assert_eq!(
-            prompts.borrow().seen,
+            prompts.reasons(),
             vec![
-                "unlock: fill your payment details “cards/visa” on shop.example in Test Browser"
-                    .to_owned()
+                "fill your payment details “cards/visa” on shop.example in Test Browser".to_owned()
             ]
         );
     }
@@ -1310,7 +1175,7 @@ mod tests {
         let r = host.respond(&json!({ "id": 3, "type": "fill", "url": "https://github.com/", "name": "github", "kind": "login" }));
         assert_eq!(r["error"], "stash is locked");
         assert!(
-            prompts.borrow().seen.is_empty(),
+            prompts.reasons().is_empty(),
             "no prompt that would mislabel a login"
         );
         // Claiming a login is a card still can't get it filled.
@@ -1322,7 +1187,7 @@ mod tests {
     #[test]
     fn saves_new_logins_named_after_the_site() {
         let (dir, mut host, _) = unlocked();
-        let check = |host: &mut Host<TestGate>, user: &str, pw: &str| {
+        let check = |host: &mut Host<TestPrompt>, user: &str, pw: &str| {
             host.respond(&json!({ "id": 1, "type": "check_saved", "url": "https://shop.example/login", "username": user, "password": pw }))["state"].clone()
         };
         assert_eq!(check(&mut host, "me@x.com", "s3cret"), "new");
@@ -1353,8 +1218,7 @@ mod tests {
             (Some("github"), Some("updated")),
             "{r}"
         );
-        let vault = host.vault().unwrap();
-        let item = vault.item("github").unwrap();
+        let item = host.vault().unwrap().item("github").unwrap();
         assert_eq!(item.labeled(PASSWORD).unwrap().value, "new-pass!");
         let previous = item.labeled(PREVIOUS_PASSWORD).unwrap();
         assert_eq!(
@@ -1400,10 +1264,9 @@ mod tests {
         let r = host.respond(&json!({ "id": 2, "type": "save_login", "url": "https://shop.example/", "username": "u", "password": "p" }));
         assert_eq!(r["action"], "created", "{r}");
         assert_eq!(
-            prompts.borrow().seen,
+            prompts.reasons(),
             vec![
-                "unlock: unlock your vault to save your login for shop.example in Test Browser"
-                    .to_owned()
+                "unlock your vault to save your login for shop.example in Test Browser".to_owned()
             ]
         );
     }
@@ -1411,7 +1274,7 @@ mod tests {
     #[test]
     fn offers_to_save_only_new_real_cards() {
         let (_dir, mut host, _) = unlocked();
-        let check = |host: &mut Host<TestGate>, number: &str, month: &str| {
+        let check = |host: &mut Host<TestPrompt>, number: &str, month: &str| {
             host.respond(&json!({ "id": 1, "type": "check_card", "url": "https://shop.example/pay", "number": number, "exp_month": month, "exp_year": "2027" }))
         };
         // The fixture already has a Visa ending 4242, expiring 08/27.
@@ -1444,8 +1307,11 @@ mod tests {
             "{r}"
         );
         assert_eq!(
-            prompts.borrow().seen,
-            vec!["approve: save your Mastercard •••• 4444 · 03/27 from shop.example to stash in Test Browser".to_owned()]
+            prompts.reasons(),
+            vec![
+                "save your Mastercard •••• 4444 · 03/27 from shop.example to stash in Test Browser"
+                    .to_owned()
+            ]
         );
         // It's a full card, sealed, and filled like any other.
         let r = host.respond(&json!({ "id": 2, "type": "fill", "url": "https://other.example/", "name": "cards/mastercard-4444", "kind": "card" }));
@@ -1455,7 +1321,7 @@ mod tests {
         );
         // Saving it again changes nothing; declining saves nothing.
         assert_eq!(host.respond(&save)["action"], "unchanged");
-        prompts.borrow_mut().deny = true;
+        prompts.decline(true);
         let r = host.respond(&json!({ "id": 3, "type": "save_card", "url": "https://shop.example/", "number": "378282246310005", "exp_month": "1", "exp_year": "2030" }));
         assert_eq!(r["ok"], false);
         let log = audit_text(&dir);

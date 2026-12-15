@@ -134,10 +134,8 @@ pub fn agent(vault: &Path, socket: &Path, lock_after: Duration, no_approval: boo
     let vault = vault.canonicalize()?;
     let agent = ssh_agent::Agent::new(
         vault,
-        lock_after,
-        ssh_agent::TouchIdGate {
-            approve: !no_approval,
-        },
+        ssh_agent::policy(lock_after, no_approval),
+        crate::unlock::TouchId,
     );
     ssh_agent::serve(socket, agent)
 }

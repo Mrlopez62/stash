@@ -21,6 +21,7 @@ mod text;
 mod touchid;
 mod trust;
 mod ui;
+mod unlock;
 
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
