@@ -13,6 +13,7 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 - **The Mac app falls back to your master password when Touch ID can't be used** (for example after too many failed attempts) to show or change a card, bank account, or SSH key. Before, it showed an error.
 
 ### Fixed
+- **A bank account's IBAN row in the Mac app showed the account number's last four digits** when the account has both. Each hidden number now shows its own last four, or only dots when an account saved by an older version doesn't say. Card faces, lists, and the browser's "already saved" check for cards now use the summary's facts (brand, last four, expiry) instead of reading them back out of its text.
 - **`stash export --phone` keeps a card's color.** Before, the phone vault left it out and counted the card as having custom fields left behind.
 - **A card or bank field is recognized however its label is written.** A CVV added as `CVV` or a PIN as `Pin` is now always stored hidden, as `cvv` and `pin` were. Before, `stash show` could print it.
 - **Field aliases only work in their kind of item.** `#pan`, `#cvc`, and `#zip` name card fields, and `#routing`, `#account`, and `#bic` bank fields. Before, `#pan` could also find a login's field called `number`.

@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use stash_core::generate::{self, Rules};
 use stash_core::import;
-use stash_core::item::FieldValue;
+use stash_core::item::{FieldValue, Summary};
 use stash_core::otp::Totp;
 use stash_core::{Edit, Error, Field, FieldKind, Item, KdfParams, Kind, Vault};
 use zeroize::{Zeroize, Zeroizing};
@@ -372,15 +372,13 @@ impl<P: Prompt> Server<P> {
                 field
             })
             .collect();
-        // For drawing a card face: the brand and last four digits only.
-        let card = (item.kind == Kind::Card)
-            .then(|| card_face(&item))
-            .flatten();
+        let summary = item.summary();
         Ok(json!({
             "name": name,
             "kind": item.kind,
             "subtitle": item.subtitle(),
-            "card": card,
+            "card": summary.as_ref().and_then(card_face),
+            "last4": summary.as_ref().map(last4s),
             "fields": fields,
             "has_notes": !item.notes.is_empty(),
             "binary": binary,
@@ -772,7 +770,8 @@ fn save_item(vault: &mut Vault, request: &SaveRequest) -> Reply {
         notes: request.notes.clone(),
         created: 0,
         updated: 0,
-        summary: None,
+        masked: None,
+        summary_text: None,
     };
     let result = vault.put(&request.name, &item, false);
     item.notes.zeroize();
@@ -780,20 +779,23 @@ fn save_item(vault: &mut Vault, request: &SaveRequest) -> Reply {
     Ok(json!({}))
 }
 
-/// The brand and last four digits, for drawing a card face: from the
-/// number when it's there, or from the redacted copy's summary
-/// ("Visa •••• 4242 · 08/27").
-fn card_face(item: &Item) -> Option<Value> {
-    if let Some(number) = item.primary().filter(|n| !n.is_empty()) {
-        return Some(json!({
-            "brand": stash_core::payment::brand(number).name(),
-            "last4": stash_core::payment::last4(number),
-        }));
+/// For drawing a card face: the brand and last four digits only.
+fn card_face(summary: &Summary) -> Option<Value> {
+    match summary {
+        Summary::Card { brand, last4, .. } => Some(json!({ "brand": brand, "last4": last4 })),
+        _ => None,
     }
-    let summary = item.summary.as_deref()?;
-    let (brand, rest) = summary.split_once(" •••• ")?;
-    let last4: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    Some(json!({ "brand": brand, "last4": last4 }))
+}
+
+/// For a hidden card or account number: its last four digits, by field
+/// label (`{"account number": "6789", "iban": "5432"}`).
+fn last4s(summary: &Summary) -> Value {
+    summary
+        .last4s()
+        .into_iter()
+        .map(|(label, last4)| (label.to_owned(), json!(last4)))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 fn name_param(params: &Value, key: &str) -> std::result::Result<String, Failure> {
@@ -1146,6 +1148,7 @@ mod tests {
         let item = f.ok("item", json!({ "name": "visa" }));
         assert_eq!(item["card"]["brand"], "Visa");
         assert_eq!(item["card"]["last4"], "4242");
+        assert_eq!(item["last4"], json!({ "number": "4242" }));
         let shown = format!("{list}{item}");
         assert!(
             !shown.contains("4242424242424242") && !shown.contains("\"123\""),

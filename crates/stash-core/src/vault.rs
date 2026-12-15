@@ -48,7 +48,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::crypto::{self, KdfParams, SALT_LEN, SecretKey};
-use crate::item::{FieldValue, Item, Kind};
+use crate::item::{FieldValue, Item, Kind, Summary};
 use crate::reference::Reference;
 use crate::{Edit, Error, Result, validate_name};
 
@@ -71,15 +71,17 @@ const MAX_KDF: KdfParams = KdfParams {
 /// One row of a listing: enough for `stash ls --long` or the app's sidebar,
 /// without any secret values.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Summary {
+pub struct Listing {
     pub name: String,
     pub kind: Kind,
     pub username: Option<String>,
     pub url: Option<String>,
     pub has_otp: bool,
     pub updated: u64,
-    /// For cards and bank accounts: "Visa •••• 4242 · 08/27". Never more
-    /// than the last four digits.
+    /// For cards, bank accounts, and SSH keys: what can be shown without
+    /// the sensitive key. Never more than the last four digits.
+    pub summary: Option<Summary>,
+    /// The summary's one line: "Visa •••• 4242 · 08/27". For people only.
     pub subtitle: Option<String>,
 }
 
@@ -733,7 +735,7 @@ impl Vault {
 
     /// One summary per item, sorted by name: kind, username, URL, whether it
     /// has 2FA. No secret values, and no sensitive key needed.
-    pub fn summaries(&self) -> Result<Vec<Summary>> {
+    pub fn summaries(&self) -> Result<Vec<Listing>> {
         let mut stmt = self.conn.prepare("SELECT id, blob FROM items")?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
@@ -743,22 +745,24 @@ impl Vault {
             let payload = crypto::open(&self.keys.item, &self.keys.item_aad(&id), &blob)?;
             let (name, stored) = decode_item(&payload)?;
             out.push(match stored.structured() {
-                None => Summary {
+                None => Listing {
                     name,
                     kind: Kind::Secret,
                     username: None,
                     url: None,
                     has_otp: false,
                     updated: 0,
+                    summary: None,
                     subtitle: None,
                 },
-                Some(item) => Summary {
+                Some(item) => Listing {
                     name,
                     kind: item.kind,
                     username: item.username().map(str::to_owned),
                     url: item.url().map(str::to_owned),
                     has_otp: item.has_otp(),
                     updated: item.updated,
+                    summary: item.summary(),
                     subtitle: item.subtitle(),
                 },
             });
@@ -967,7 +971,10 @@ fn seal_item(
     item: &Item,
 ) -> Result<SealedRow> {
     let mut item = item.clone();
-    item.summary = None;
+    // What a redacted copy says about itself is never trusted: it's made
+    // again from the values below.
+    item.masked = None;
+    item.summary_text = None;
     item.normalize();
     item.validate()?;
     if item.kind == Kind::Secret && item.fields.len() == 1 && item.notes.is_empty() {
@@ -1488,7 +1495,14 @@ fn encode_with(marker: &[u8; 2], name: &str, item: &Item) -> Result<Zeroizing<Ve
     // un-wiped copies of the JSON behind.
     let estimate = 256
         + item.notes.len() * 6
-        + item.summary.as_ref().map_or(0, |s| s.len() * 6)
+        + item.summary_text.as_ref().map_or(0, |s| s.len() * 6)
+        + item.masked.as_ref().map_or(0, |m| {
+            64 + m.brand.as_ref().map_or(0, |b| b.len() * 6)
+                + m.last4
+                    .iter()
+                    .map(|(k, v)| 16 + (k.len() + v.len()) * 6)
+                    .sum::<usize>()
+        })
         + item
             .fields
             .iter()
@@ -2073,6 +2087,34 @@ mod tests {
     }
 
     #[test]
+    fn a_bank_accounts_numbers_keep_their_own_last_four_without_the_sensitive_key() {
+        let (_dir, path, mut vault) = new_vault();
+        let bank = Item::bank(&crate::item::BankDetails {
+            bank: Some("Chase"),
+            account_number: Some("000123456789"),
+            iban: Some("GB82WEST12345698765432"),
+            ..Default::default()
+        })
+        .unwrap();
+        vault.put("banks/chase", &bank, false).unwrap();
+        let main = *vault.key();
+        drop(vault);
+        let session = Vault::open_with_key(&path, &main).unwrap();
+        let listing = &session.summaries().unwrap()[0];
+        let summary = listing.summary.as_ref().unwrap();
+        assert_eq!(
+            summary.last4s(),
+            [
+                (crate::item::ACCOUNT_NUMBER, "6789"),
+                (crate::item::IBAN, "5432")
+            ]
+        );
+        assert_eq!(listing.subtitle.as_deref(), Some("Chase · •••• 6789"));
+        let redacted = session.item_redacted("banks/chase").unwrap();
+        assert_eq!(redacted.summary().as_ref(), Some(summary));
+    }
+
+    #[test]
     fn cards_are_validated_on_every_save_and_summarized_safely() {
         let (_dir, path, mut vault) = new_vault();
         let card = Item::card(&crate::item::CardDetails {
@@ -2176,6 +2218,13 @@ mod tests {
         let summaries = session.summaries().unwrap();
         let card = summaries.iter().find(|s| s.name == "cards/visa").unwrap();
         assert_eq!(card.subtitle.as_deref(), Some("Visa •••• 4242 · 08/27"));
+        assert_eq!(
+            card.summary,
+            Some(crate::item::Summary::card(
+                "4242424242424242",
+                Some("08/27")
+            ))
+        );
         let redacted = session.item_redacted("cards/visa").unwrap();
         assert!(redacted.is_redacted());
         assert_eq!(redacted.labeled("cardholder").unwrap().value, "Samus Aran");
