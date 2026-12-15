@@ -25,7 +25,7 @@ use stash_core::item::{
     RECOVERY_CODES,
 };
 use stash_core::otp::Totp;
-use stash_core::{FieldKind, Item, KdfParams, Kind, Vault, generate, payment};
+use stash_core::{Edit, FieldKind, Item, KdfParams, Kind, Vault, generate, payment};
 use zeroize::{Zeroize, Zeroizing};
 
 /// An open vault (opaque to C).
@@ -217,117 +217,32 @@ pub unsafe extern "C" fn stash_add_item(
     }
 }
 
-/// Replace an item's details, keeping when it was created and its notes. It
-/// must already exist and stay the same kind. A login sent without an "otp"
-/// key keeps its 2FA (the apps never read that secret back), one without
-/// "recovery_codes" keeps those, and a card without a color keeps its color. A non-null `new_name` also renames it,
-/// keeping all of that; the new copy is saved before the old one goes, so a
-/// failure can't lose it. False sets `*error`.
+/// Change an existing item. `edit` is the JSON [`Edit`] decodes, the same
+/// the Mac app sends: `{"rename", "notes", "changes": [{"op": "set",
+/// "label", "kind", "value"}, {"op": "remove", "label"}, …]}`. Only what's
+/// listed changes; everything else is kept. False sets `*error`.
 ///
 /// # Safety
 /// `vault` came from a `stash_open_*` or `stash_create` call and holds no
-/// other reference; `name` and `json` are NUL-terminated, and `new_name` is
-/// too unless it's null.
+/// other reference; `name` and `edit` are NUL-terminated.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn stash_update_item(
+pub unsafe extern "C" fn stash_edit_item(
     vault: *mut StashVault,
     name: *const c_char,
-    new_name: *const c_char,
-    json: *const c_char,
+    edit: *const c_char,
     error: *mut *mut c_char,
 ) -> bool {
-    let (Some(v), Some(name), Some(json)) =
+    let (Some(v), Some(name), Some(edit)) =
         (unsafe { vault.as_mut() }, unsafe { from_c(name) }, unsafe {
-            from_c(json)
+            from_c(edit)
         })
     else {
         set_error(error, "invalid arguments");
         return false;
     };
-    let result = (|| {
-        let old = v.vault.item(name).map_err(|e| e.to_string())?;
-        let mut item = phone_item(json)?;
-        if item.kind != old.kind {
-            return Err("a card can't become a bank account, or the other way round".to_owned());
-        }
-        item.created = old.created;
-        item.notes = old.notes.clone();
-        let sent: Value = serde_json::from_str(json).map_err(|_| "invalid item".to_owned())?;
-        if sent.get("otp").is_none()
-            && let Some(otp) = old.labeled(ONE_TIME_PASSWORD)
-        {
-            item.set(ONE_TIME_PASSWORD, otp.kind, otp.value.clone());
-        }
-        if sent.get("recovery_codes").is_none()
-            && let Some(codes) = old.labeled(RECOVERY_CODES)
-        {
-            item.set(RECOVERY_CODES, codes.kind, codes.value.clone());
-        }
-        // A kept 2FA was added after any codes sent: put it back before them.
-        item.fields.sort_by_key(|f| f.label == RECOVERY_CODES);
-        if item.labeled(CARD_COLOR).is_none()
-            && let Some(color) = old.labeled(CARD_COLOR)
-        {
-            item.set(CARD_COLOR, color.kind, color.value.clone());
-        }
-        // SAFETY: the caller guarantees it's null or NUL-terminated.
-        match unsafe { from_c(new_name) } {
-            Some(new_name) => {
-                v.vault
-                    .put(new_name, &item, false)
-                    .map_err(|e| e.to_string())?;
-                v.vault.remove(name).map_err(|e| e.to_string())
-            }
-            None if new_name.is_null() => v.vault.put(name, &item, true).map_err(|e| e.to_string()),
-            None => Err("invalid arguments".to_owned()),
-        }
-    })();
-    match result {
-        Ok(()) => true,
-        Err(why) => {
-            set_error(error, why);
-            false
-        }
-    }
-}
-
-/// Set a card's color (`""` goes back to the network's). It only changes how
-/// the card looks, so this works on a vault from the Mac too. False sets
-/// `*error`.
-///
-/// # Safety
-/// `vault` came from a `stash_open_*` or `stash_create` call and holds no
-/// other reference; `name` and `color` are NUL-terminated.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn stash_set_card_color(
-    vault: *mut StashVault,
-    name: *const c_char,
-    color: *const c_char,
-    error: *mut *mut c_char,
-) -> bool {
-    let (Some(v), Some(name), Some(color)) =
-        (unsafe { vault.as_mut() }, unsafe { from_c(name) }, unsafe {
-            from_c(color)
-        })
-    else {
-        set_error(error, "invalid arguments");
-        return false;
-    };
-    let result = (|| {
-        if !color.is_empty() && !CARD_COLORS.contains(&color) {
-            return Err("unknown card color".to_owned());
-        }
-        let mut item = v.vault.item(name).map_err(|e| e.to_string())?;
-        if item.kind != Kind::Card {
-            return Err("only cards have a color".to_owned());
-        }
-        if color.is_empty() {
-            item.fields.retain(|f| f.label != CARD_COLOR);
-        } else {
-            item.set(CARD_COLOR, FieldKind::Text, color);
-        }
-        v.vault.put(name, &item, true).map_err(|e| e.to_string())
-    })();
+    let result = serde_json::from_str::<Edit>(edit)
+        .map_err(|e| format!("invalid edit: {e}"))
+        .and_then(|edit| v.vault.edit(name, &edit).map_err(|e| e.to_string()));
     match result {
         Ok(()) => true,
         Err(why) => {
@@ -765,34 +680,38 @@ mod tests {
         assert!(!unsafe { stash_add_item(v, name.as_ptr(), card.as_ptr(), &mut error) });
         take(error);
 
-        // Editing replaces the details of an item that exists, kind unchanged.
-        let edited = CString::new(
-            r#"{"kind":"card","cardholder":"Samus Aran","number":"5555555555554444","expiry":"09/29","cvv":"456"}"#,
+        // An edit changes only what it lists, and only items that exist.
+        let edit = |name: &CString, edit: Value| -> Result<(), String> {
+            let edit = CString::new(edit.to_string()).unwrap();
+            let mut error: *mut c_char = ptr::null_mut();
+            if unsafe { stash_edit_item(v, name.as_ptr(), edit.as_ptr(), &mut error) } {
+                Ok(())
+            } else {
+                Err(take(error))
+            }
+        };
+        edit(
+            &name,
+            json!({"changes": [{"op": "set", "label": "number", "kind": "concealed", "value": "5555 5555 5555 4444"}]}),
         )
         .unwrap();
-        assert!(unsafe {
-            stash_update_item(v, name.as_ptr(), ptr::null(), edited.as_ptr(), &mut error)
-        });
         assert_eq!(
             take(unsafe { stash_reveal(v, name.as_ptr(), field.as_ptr(), ptr::null_mut()) }),
             "5555555555554444"
         );
+        let cvv = CString::new("cvv").unwrap();
+        assert_eq!(
+            take(unsafe { stash_reveal(v, name.as_ptr(), cvv.as_ptr(), ptr::null_mut()) }),
+            "123",
+            "the CVV wasn't in the edit, so it's kept"
+        );
         let missing = CString::new("cards/missing").unwrap();
-        assert!(!unsafe {
-            stash_update_item(
-                v,
-                missing.as_ptr(),
-                ptr::null(),
-                edited.as_ptr(),
-                &mut error,
-            )
-        });
-        take(error);
-        let as_bank = CString::new(r#"{"kind":"bank","bank":"Chase","routing":"021000021","account_number":"000123456789"}"#).unwrap();
-        assert!(!unsafe {
-            stash_update_item(v, name.as_ptr(), ptr::null(), as_bank.as_ptr(), &mut error)
-        });
-        assert!(take(error).contains("can't become"));
+        assert!(edit(&missing, json!({})).is_err());
+        assert!(
+            edit(&name, json!({"changes": [{"op": "replace"}]}))
+                .unwrap_err()
+                .contains("invalid edit")
+        );
 
         // A mistyped card is refused, as on the Mac.
         let typo_name = CString::new("cards/typo").unwrap();
@@ -826,67 +745,18 @@ mod tests {
         let code: Value = serde_json::from_str(&code).unwrap();
         assert_eq!(code["code"].as_str().unwrap().len(), 6);
 
-        // Editing without "otp" keeps the 2FA; an empty one removes it.
-        let kept = CString::new(r#"{"kind":"login","username":"samus","password":"new"}"#).unwrap();
-        assert!(unsafe {
-            stash_update_item(
-                v,
-                login_name.as_ptr(),
-                ptr::null(),
-                kept.as_ptr(),
-                &mut error,
-            )
-        });
-        let code = unsafe { stash_otp(v, login_name.as_ptr(), ptr::null_mut()) };
-        assert!(!code.is_null());
-        take(code);
-        // Renaming keeps the 2FA too, and never replaces another item.
+        // A rename moves the login, 2FA and all, and never replaces another item.
         let renamed = CString::new("logins/gh").unwrap();
-        assert!(unsafe {
-            stash_update_item(
-                v,
-                login_name.as_ptr(),
-                renamed.as_ptr(),
-                kept.as_ptr(),
-                &mut error,
-            )
-        });
-        let code = unsafe { stash_otp(v, renamed.as_ptr(), ptr::null_mut()) };
-        assert!(!code.is_null(), "the 2FA moved with the login");
-        take(code);
+        edit(
+            &login_name,
+            json!({"rename": "logins/gh", "changes": [{"op": "set", "label": "username", "kind": "text", "value": "samus"}]}),
+        )
+        .unwrap();
+        take(unsafe { stash_otp(v, renamed.as_ptr(), ptr::null_mut()) });
         assert!(unsafe { stash_otp(v, login_name.as_ptr(), &mut error) }.is_null());
         take(error);
-        assert!(!unsafe {
-            stash_update_item(
-                v,
-                renamed.as_ptr(),
-                name.as_ptr(),
-                kept.as_ptr(),
-                &mut error,
-            )
-        });
-        take(error);
-        take(unsafe { stash_otp(v, renamed.as_ptr(), ptr::null_mut()) });
-        assert!(unsafe {
-            stash_update_item(
-                v,
-                renamed.as_ptr(),
-                login_name.as_ptr(),
-                kept.as_ptr(),
-                &mut error,
-            )
-        });
-
-        let cleared = CString::new(r#"{"kind":"login","password":"new","otp":""}"#).unwrap();
-        assert!(unsafe {
-            stash_update_item(
-                v,
-                login_name.as_ptr(),
-                ptr::null(),
-                cleared.as_ptr(),
-                &mut error,
-            )
-        });
+        assert!(edit(&renamed, json!({"rename": "cards/visa-4242"})).is_err());
+        edit(&renamed, json!({"rename": "logins/github", "changes": [{"op": "remove", "label": "one-time password"}]})).unwrap();
         assert!(unsafe { stash_otp(v, login_name.as_ptr(), &mut error) }.is_null());
         take(error);
 
@@ -920,11 +790,9 @@ mod tests {
         take(error);
 
         // Card colors: known ones only, kept across edits, not shown as a field.
-        let plum = CString::new("plum").unwrap();
-        assert!(unsafe { stash_set_card_color(v, name.as_ptr(), plum.as_ptr(), &mut error) });
-        assert!(unsafe {
-            stash_update_item(v, name.as_ptr(), ptr::null(), edited.as_ptr(), &mut error)
-        });
+        let color = |c: &str| json!({"changes": [{"op": "set", "label": "card color", "kind": "text", "value": c}]});
+        edit(&name, color("plum")).unwrap();
+        edit(&name, json!({"changes": [{"op": "set", "label": "expiry", "kind": "text", "value": "09/29"}]})).unwrap();
         let shown = take(unsafe { stash_item(v, name.as_ptr(), ptr::null_mut()) });
         let shown: Value = serde_json::from_str(&shown).unwrap();
         assert_eq!(shown["card_color"], "plum");
@@ -935,15 +803,12 @@ mod tests {
                 .iter()
                 .all(|f| f["label"] != "card color")
         );
-        let neon = CString::new("neon").unwrap();
-        assert!(!unsafe { stash_set_card_color(v, name.as_ptr(), neon.as_ptr(), &mut error) });
-        take(error);
-        assert!(!unsafe {
-            stash_set_card_color(v, login_name.as_ptr(), plum.as_ptr(), &mut error)
-        });
-        take(error);
-        let automatic = CString::new("").unwrap();
-        assert!(unsafe { stash_set_card_color(v, name.as_ptr(), automatic.as_ptr(), &mut error) });
+        assert!(edit(&name, color("neon")).is_err());
+        edit(
+            &name,
+            json!({"changes": [{"op": "remove", "label": "card color"}]}),
+        )
+        .unwrap();
         assert!(
             take(unsafe { stash_item(v, name.as_ptr(), ptr::null_mut()) })
                 .contains(r#""card_color":null"#)
@@ -983,61 +848,6 @@ mod tests {
         let v = unsafe { stash_open_keys(c_path.as_ptr(), keys.as_ptr(), ptr::null_mut()) };
         assert!(!v.is_null());
         assert!(unsafe { stash_add_item(v, name.as_ptr(), card.as_ptr(), &mut error) });
-        unsafe { stash_close(v) };
-    }
-
-    #[test]
-    fn recovery_codes_are_hidden_kept_replaced_and_removed() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("phone.stashvault");
-        let path = CString::new(path.to_str().unwrap()).unwrap();
-        let mut error: *mut c_char = ptr::null_mut();
-        let pw = b"phone-password";
-        let v = unsafe { stash_create(path.as_ptr(), pw.as_ptr(), pw.len(), ptr::null_mut()) };
-        assert!(!v.is_null());
-
-        let name = CString::new("logins/github").unwrap();
-        let renamed = CString::new("logins/gh").unwrap();
-        let field = CString::new("recovery codes").unwrap();
-        let json = |v: Value| CString::new(v.to_string()).unwrap();
-        let codes = |name: &CString| unsafe {
-            stash_reveal(v, name.as_ptr(), field.as_ptr(), ptr::null_mut())
-        };
-
-        let login = json!({"kind": "login", "password": "x", "otp": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", "recovery_codes": "aaaa-1111\n\nbbbb-2222\n"});
-        assert!(unsafe { stash_add_item(v, name.as_ptr(), json(login).as_ptr(), &mut error) });
-        let shown = take(unsafe { stash_item(v, name.as_ptr(), ptr::null_mut()) });
-        assert!(shown.contains("recovery codes") && !shown.contains("aaaa-1111"));
-        assert_eq!(take(codes(&name)), "aaaa-1111\nbbbb-2222");
-
-        // Left out, they're kept, through a rename too.
-        let edit = json(json!({"kind": "login", "password": "new"}));
-        assert!(unsafe {
-            stash_update_item(
-                v,
-                name.as_ptr(),
-                renamed.as_ptr(),
-                edit.as_ptr(),
-                &mut error,
-            )
-        });
-        assert_eq!(take(codes(&renamed)), "aaaa-1111\nbbbb-2222");
-
-        // Sent, they're replaced; empty, they're removed.
-        let update = |sent: &str| {
-            let edit = json(json!({"kind": "login", "password": "new", "recovery_codes": sent}));
-            let mut error: *mut c_char = ptr::null_mut();
-            assert!(unsafe {
-                stash_update_item(v, renamed.as_ptr(), ptr::null(), edit.as_ptr(), &mut error)
-            });
-        };
-        update("bbbb-2222");
-        // Still listed after the 2FA code, which was kept.
-        let shown = take(unsafe { stash_item(v, renamed.as_ptr(), ptr::null_mut()) });
-        assert!(shown.find("one-time password").unwrap() < shown.find("recovery codes").unwrap());
-        assert_eq!(take(codes(&renamed)), "bbbb-2222");
-        update("");
-        assert!(codes(&renamed).is_null());
         unsafe { stash_close(v) };
     }
 

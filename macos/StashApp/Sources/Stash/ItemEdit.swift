@@ -30,12 +30,16 @@ struct EditRequest: Equatable {
     /// The item's name once this is saved.
     var newName: String { rename ?? name }
 
-    var params: [String: Any] {
+    /// The edit itself, as stash-core decodes it.
+    var edit: [String: Any] {
         var edit: [String: Any] = ["changes": changes.map(\.params)]
         if let rename { edit["rename"] = rename }
         if let notes { edit["notes"] = notes }
-        return ["name": name, "edit": edit]
+        return edit
     }
+
+    /// The backend's `edit` message.
+    var params: [String: Any] { ["name": name, "edit": edit] }
 
     /// What an editor changed: `fields` is the form as it is now (a nil
     /// value keeps the stored one), `original` the item as it was loaded.

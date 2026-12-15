@@ -30,6 +30,7 @@ targets:
       - path: ../macos/StashApp/Sources/Stash/ItemText.swift
       - path: ../macos/StashApp/Sources/Stash/Payments.swift
       - path: ../macos/StashApp/Sources/Stash/Models.swift
+      - path: ../macos/StashApp/Sources/Stash/ItemEdit.swift
       - path: ../macos/StashApp/Sources/Stash/ViewState.swift
       - path: ../macos/StashApp/Sources/Stash/Fonts
         buildPhase: resources
