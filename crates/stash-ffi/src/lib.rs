@@ -22,10 +22,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use stash_core::field::{self, Shown};
 use stash_core::item::{
-    BankDetails, CARD_COLOR, CardDetails, FieldValue, ONE_TIME_PASSWORD, RECOVERY_CODES,
+    BankDetails, CARD_COLOR, CardDetails, FieldValue, ONE_TIME_PASSWORD, RECOVERY_CODES, Summary,
 };
 use stash_core::otp::Totp;
-use stash_core::{Edit, FieldKind, Item, KdfParams, Kind, Vault, generate, payment};
+use stash_core::{Edit, FieldKind, Item, KdfParams, Kind, Vault, generate};
 use zeroize::{Zeroize, Zeroizing};
 
 /// An open vault (opaque to C).
@@ -498,16 +498,27 @@ pub unsafe extern "C" fn stash_list(
 }
 
 /// For a card face: the brand and last four digits only.
-fn card_face(item: &Item) -> Option<Value> {
-    let number = item.primary().filter(|n| !n.is_empty())?;
-    Some(json!({
-        "brand": payment::brand(number).name(),
-        "last4": payment::last4(number),
-    }))
+fn card_face(summary: &Summary) -> Option<Value> {
+    match summary {
+        Summary::Card { brand, last4, .. } => Some(json!({ "brand": brand, "last4": last4 })),
+        _ => None,
+    }
+}
+
+/// For a hidden card or account number: its last four digits, by field
+/// label.
+fn last4s(summary: &Summary) -> Value {
+    summary
+        .last4s()
+        .into_iter()
+        .map(|(label, last4)| (label.to_owned(), json!(last4)))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 /// One item, as JSON, without secret values: `{"name", "kind",
-/// "subtitle", "card": {"brand", "last4"}?, "fields": [{"label", "kind",
+/// "subtitle", "card": {"brand", "last4"}?, "last4": {label: digits}?,
+/// "fields": [{"label", "kind",
 /// "value"?}], "has_notes"}`. Concealed fields have no `value`; reveal them
 /// with [`stash_reveal`].
 ///
@@ -545,15 +556,14 @@ pub unsafe extern "C" fn stash_item(
             field
         })
         .collect();
-    let card = (item.kind == Kind::Card)
-        .then(|| card_face(&item))
-        .flatten();
+    let summary = item.summary();
     to_c(
         json!({
             "name": name,
             "kind": kind_name(item.kind),
             "subtitle": item.subtitle(),
-            "card": card,
+            "card": summary.as_ref().and_then(card_face),
+            "last4": summary.as_ref().map(last4s),
             "card_color": item.labeled(CARD_COLOR).map(|f| f.value.clone()),
             "fields": fields,
             "has_notes": !item.notes.is_empty(),

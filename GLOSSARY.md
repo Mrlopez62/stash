@@ -32,6 +32,10 @@ _Avoid_: Sensitive field, concealed field
 A card, bank account, or SSH key. Its hidden values are sealed under a second key, which takes a fresh Touch ID or the master password each time.
 _Avoid_: Payment item, protected item
 
+**Summary**:
+What can be shown about a sensitive item without its second key: a card's brand, last four digits, and expiry; a bank account's bank, type, and the last four digits of each of its numbers; an SSH key's fingerprint. Its one-line text is made from it, never the other way round.
+_Avoid_: Subtitle (for the facts)
+
 **Unlock**:
 Opening the vault, with Touch ID, the master password, or a session. An unlock lasts until the vault sits unused for a while or is locked.
 _Avoid_: Open, log in

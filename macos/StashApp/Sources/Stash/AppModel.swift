@@ -557,11 +557,17 @@ final class MockBackend: VaultBackend {
                 .init(label: "account number", kind: .concealed, value: nil),
             ]
         }
-        let card = summary.kind == .card
-            ? CardFace(brand: summary.subtitle?.components(separatedBy: " •").first ?? "Card",
-                       last4: String(summary.subtitle?.split(separator: " ").dropLast(2).last ?? "4242"))
-            : nil
-        return .init(name: name, kind: summary.kind, subtitle: summary.subtitle, card: card, fields: fields,
+        let card: CardFace? = switch name {
+        case "cards/amex-business": CardFace(brand: "American Express", last4: "0005")
+        case _ where summary.kind == .card: CardFace(brand: "Visa", last4: "4242")
+        default: nil
+        }
+        let last4: [String: String]? = switch summary.kind {
+        case .card: ["number": card?.last4 ?? ""]
+        case .bank: ["account number": "6789"]
+        default: nil
+        }
+        return .init(name: name, kind: summary.kind, subtitle: summary.subtitle, card: card, last4: last4, fields: fields,
                      hasNotes: summary.kind == .login || summary.kind == .note, binary: false,
                      created: summary.updated, updated: summary.updated)
     }

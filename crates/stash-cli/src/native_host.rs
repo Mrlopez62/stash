@@ -37,7 +37,7 @@ use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
 use stash_core::item::{
     ACCOUNT_HOLDER, ACCOUNT_NUMBER, ACCOUNT_TYPE, BANK_NAME, BILLING_ZIP, CARD_NUMBER, CARDHOLDER,
-    CVV, EXPIRY, IBAN, PASSWORD, PREVIOUS_PASSWORD, ROUTING_NUMBER, SWIFT,
+    CVV, EXPIRY, IBAN, PASSWORD, PREVIOUS_PASSWORD, ROUTING_NUMBER, SWIFT, Summary,
 };
 use stash_core::otp::Totp;
 use stash_core::{Change, Edit, FieldKind, Item, Kind, Vault, payment, site};
@@ -585,8 +585,8 @@ impl<P: Prompt> Host<P> {
         Ok(json!({ "name": name, "action": action }))
     }
 
-    /// Is the card from a checkout already saved? Compared by what the
-    /// summaries show (brand, last four, expiry), so no sensitive key is
+    /// Is the card from a checkout already saved? Compared by the saved
+    /// cards' summaries (brand, last four, expiry), so no sensitive key is
     /// needed and nothing is decrypted: "new", "saved", "locked", or
     /// "invalid" (not a real card number).
     fn check_card(&mut self, request: &Value) -> Result<Value, String> {
@@ -596,13 +596,13 @@ impl<P: Prompt> Host<P> {
             return Ok(json!({ "state": "invalid", "host": host }));
         };
         let Some(vault) = self.vault() else {
-            return Ok(json!({ "state": "locked", "host": host, "summary": summary }));
+            return Ok(json!({ "state": "locked", "host": host, "summary": summary.text() }));
         };
         let saved = card_already_saved(&vault, &summary).map_err(|e| e.to_string())?;
         Ok(json!({
             "state": if saved { "saved" } else { "new" },
             "host": host,
-            "summary": summary,
+            "summary": summary.text(),
         }))
     }
 
@@ -624,12 +624,12 @@ impl<P: Prompt> Host<P> {
         .map_err(|e| e.to_string())?;
         let reason = format!(
             "save your {} from {host} to stash in {}",
-            text::clean(&summary, 48),
+            text::clean(&summary.text(), 48),
             self.browser
         );
         let mut vault = self.open(&reason, PAYMENT)?;
         if card_already_saved(&vault, &summary).map_err(|e| e.to_string())? {
-            return Ok(json!({ "action": "unchanged", "summary": summary }));
+            return Ok(json!({ "action": "unchanged", "summary": summary.text() }));
         }
         let brand: String = stash_core::payment::brand(&card.number)
             .name()
@@ -654,7 +654,7 @@ impl<P: Prompt> Host<P> {
         if let Err(e) = audit::record(self.guard.audit_log(), &event) {
             eprintln!("stash native-host: could not write the audit log: {e:#}");
         }
-        Ok(json!({ "name": name, "action": "created", "summary": summary }))
+        Ok(json!({ "name": name, "action": "created", "summary": summary.text() }))
     }
 
     fn fill_login(&mut self, url: &str, name: &str) -> Result<Value, String> {
@@ -772,37 +772,43 @@ impl CapturedCard {
         ))
     }
 
-    /// "Visa •••• 4242 · 08/27", as the vault's own summaries say it, if
-    /// the number is a real card number.
-    fn summary(&self) -> Option<String> {
+    /// The card's summary, if the number is a real card number.
+    fn summary(&self) -> Option<Summary> {
         stash_core::payment::validate_card_number(&self.number).ok()?;
-        let mut s = format!(
-            "{} •••• {}",
-            stash_core::payment::brand(&self.number).name(),
-            stash_core::payment::last4(&self.number)
-        );
-        if let Some(expiry) = self.expiry() {
-            s.push_str(&format!(" · {expiry}"));
-        }
-        Some(s)
+        Some(Summary::card(&self.number, self.expiry().as_deref()))
     }
 }
 
-/// Whether a saved card has this summary (brand, last four, and expiry if
-/// known). Reads only the summaries.
-fn card_already_saved(vault: &Vault, summary: &str) -> stash_core::Result<bool> {
-    let prefix = summary.split(" · ").next().unwrap_or(summary);
-    let has_expiry = summary.contains(" · ");
-    Ok(vault.summaries()?.iter().any(|s| {
-        s.kind == Kind::Card
-            && s.subtitle.as_deref().is_some_and(|sub| {
-                if has_expiry {
-                    sub == summary || sub == prefix
-                } else {
-                    sub.split(" · ").next() == Some(prefix)
-                }
-            })
-    }))
+/// Whether a saved card is this one: the same brand and last four, and
+/// the same expiry unless either doesn't say. Reads only the summaries.
+fn card_already_saved(vault: &Vault, card: &Summary) -> stash_core::Result<bool> {
+    Ok(vault
+        .summaries()?
+        .iter()
+        .filter_map(|s| s.summary.as_ref())
+        .any(|saved| same_card(card, saved)))
+}
+
+fn same_card(card: &Summary, saved: &Summary) -> bool {
+    match (card, saved) {
+        (
+            Summary::Card {
+                brand,
+                last4,
+                expiry,
+            },
+            Summary::Card {
+                brand: saved_brand,
+                last4: saved_last4,
+                expiry: saved_expiry,
+            },
+        ) => {
+            brand == saved_brand
+                && last4 == saved_last4
+                && (expiry.is_none() || saved_expiry.is_none() || expiry == saved_expiry)
+        }
+        _ => false,
+    }
 }
 
 fn current_password(item: &Item) -> Option<Zeroizing<String>> {
@@ -1267,6 +1273,26 @@ mod tests {
                 "unlock your vault to save your login for shop.example in Test Browser".to_owned()
             ]
         );
+    }
+
+    #[test]
+    fn a_saved_card_matches_on_brand_last_four_and_any_known_expiry() {
+        let card = |number: &str, expiry: Option<&str>| Summary::card(number, expiry);
+        let visa = card("4242424242424242", Some("08/27"));
+        assert!(same_card(&visa, &visa));
+        assert!(same_card(&visa, &card("4242424242424242", None)));
+        assert!(same_card(&card("4242424242424242", None), &visa));
+        assert!(!same_card(&visa, &card("4242424242424242", Some("09/27"))));
+        assert!(!same_card(&visa, &card("5555555555554444", Some("08/27"))));
+        // Same last four, different network.
+        assert!(!same_card(&visa, &card("5200828282824242", Some("08/27"))));
+        let bank = Summary::Bank {
+            bank: None,
+            account_type: None,
+            account_last4: Some("4242".into()),
+            iban_last4: None,
+        };
+        assert!(!same_card(&visa, &bank));
     }
 
     #[test]
