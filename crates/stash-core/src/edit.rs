@@ -5,6 +5,7 @@
 //! removing a field is always explicit. [`crate::Vault::edit`] applies it to
 //! the item as stored at that moment, in one transaction.
 
+use serde::Deserialize;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::item::{
@@ -13,8 +14,12 @@ use crate::item::{
 use crate::otp::Totp;
 use crate::{Error, Field, FieldKind, Item, Kind, Result};
 
-/// Changes to one existing item.
-#[derive(Default)]
+/// Changes to one existing item. Clients send it as JSON:
+/// `{"rename": "work/github", "notes": "…", "changes": [{"op": "set",
+/// "label": "username", "kind": "text", "value": "octocat"}, {"op":
+/// "remove", "label": "website"}]}`, every key optional.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Edit {
     /// The item's new name.
     pub rename: Option<String>,
@@ -25,13 +30,17 @@ pub struct Edit {
 }
 
 /// One change to an item's fields. Labels match ignoring case, spaces, `-`,
-/// and `_`.
+/// and `_`. In JSON, `op` names the change: `set`, `set_main`, `remove`,
+/// `relabel`, or `make_login`.
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
     /// Give a field a value, adding the field if it isn't there. Without a
     /// `kind`, a field keeps the one it has, and a new one is text. A hidden
     /// field stays hidden whatever `kind` says.
     Set {
         label: String,
+        #[serde(default)]
         kind: Option<FieldKind>,
         value: Zeroizing<String>,
     },
@@ -259,6 +268,40 @@ mod tests {
         let mut item = Item::login(Some("octocat"), "hunter2!", Some("https://github.com"));
         item.notes = "ask Sam".into();
         item
+    }
+
+    #[test]
+    fn decodes_from_json() {
+        let edit: Edit = serde_json::from_str(
+            r#"{"rename": "work/github", "notes": "new", "changes": [
+                {"op": "set", "label": "team", "value": "core"},
+                {"op": "set", "label": "website", "kind": "url", "value": "https://github.com/x"},
+                {"op": "set_main", "value": "s3cret"},
+                {"op": "remove", "label": "username"},
+                {"op": "relabel", "from": "team", "to": "squad"},
+                {"op": "make_login"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(edit.rename.as_deref(), Some("work/github"));
+        let mut item = login();
+        edit.apply("github", &mut item).unwrap();
+        assert_eq!(item.notes, "new");
+        let labels: Vec<&str> = item.fields.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(labels, [PASSWORD, WEBSITE, "squad"]);
+        assert_eq!(item.fields[2].value, "core");
+        assert_eq!(item.fields[1].value, "https://github.com/x");
+        assert_eq!(item.primary(), Some("s3cret"));
+
+        let empty: Edit = serde_json::from_str("{}").unwrap();
+        assert!(empty.rename.is_none() && empty.notes.is_none() && empty.changes.is_empty());
+        for bad in [
+            r#"{"changes": [{"op": "replace_all"}]}"#,
+            r#"{"changes": [{"op": "remove", "label": "x", "value": "y"}]}"#,
+            r#"{"name": "x"}"#,
+        ] {
+            assert!(serde_json::from_str::<Edit>(bad).is_err(), "{bad}");
+        }
     }
 
     fn card() -> Item {

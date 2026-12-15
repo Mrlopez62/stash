@@ -208,12 +208,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             m.search = search
             return m
         }
-        func login(_ name: String, editing: String? = nil) -> SaveRequest {
-            SaveRequest(name: name, originalName: editing, kind: .login,
-                        fields: [.init(label: "password", kind: .concealed, value: "pw")], notes: nil)
+        func login(_ name: String) -> SaveRequest {
+            SaveRequest(name: name, kind: .login,
+                        fields: [.init(label: "password", kind: .concealed, value: "pw")], notes: "")
         }
         func bank(_ name: String) -> SaveRequest {
-            SaveRequest(name: name, originalName: nil, kind: .bank, fields: [], notes: nil)
+            SaveRequest(name: name, kind: .bank, fields: [], notes: "")
         }
 
         var m = await fresh(.kind(.ssh))
@@ -247,8 +247,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         check(m.search == "fre", "a search that matches it is kept")
 
         m = await fresh(.kind(.ssh))
-        _ = await m.save(login("github", editing: "github"))
-        check(m.filter == .kind(.ssh), "editing never moves you")
+        _ = await m.edit(EditRequest(name: "github", changes: [.set(label: "username", kind: .text, value: "hubot")]))
+        check(m.filter == .kind(.ssh) && m.toast == nil, "editing never moves you")
+
+        m = await fresh(.all)
+        _ = await m.edit(EditRequest(name: "github", rename: "work/github", changes: []))
+        check(m.selection == "work/github" && !m.items.contains { $0.name == "github" }, "a rename selects the new name")
 
         m = await fresh(.kind(.login))
         _ = await m.addSSHKey(name: "ssh/new") { try await $0.sshGenerate(name: "ssh/new", comment: nil) }
@@ -326,7 +330,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 say("locked list refused: ok")
             }
             try await b.unlock(password: "selftest-password")
-            try await b.save(SaveRequest(name: "selftest/github", originalName: nil, kind: .login, fields: [
+            try await b.save(SaveRequest(name: "selftest/github", kind: .login, fields: [
                 .init(label: "username", kind: .text, value: "octocat"),
                 .init(label: "password", kind: .concealed, value: "hunter2!"),
                 .init(label: "website", kind: .url, value: "https://github.com"),
@@ -340,11 +344,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             say("reveal password: \(try await b.reveal("selftest/github", field: "password"))")
             let code = try await b.otp("selftest/github")
             say("otp: \(code.code.count) digits, \(code.remaining)s left")
-            try await b.save(SaveRequest(name: "selftest/github", originalName: "selftest/github", kind: .login, fields: [
+            try await b.edit(EditRequest(original: d, name: "selftest/github", fields: [
                 .init(label: "username", kind: .text, value: "hubot"),
                 .init(label: "password", kind: .concealed, value: nil),
+                .init(label: "one-time password", kind: .otp, value: nil),
                 .init(label: ItemText.recoveryCodes, kind: .concealed, value: nil),
-            ], notes: nil))
+            ], loadedNotes: nil, notes: ""))
+            let edited = try await b.item("selftest/github")
+            say("after edit: \(edited.fields.map { "\($0.label)=\($0.value ?? "<hidden>")" }) notes=\(edited.hasNotes)")
             say("after edit, password kept: \(try await b.reveal("selftest/github", field: "password"))")
             let codes = try await b.reveal("selftest/github", field: ItemText.recoveryCodes)
             say("\(ItemText.codes(in: codes) == ["aaaa-1111", "bbbb-2222"] ? "" : "FAIL: ")after edit, recovery codes kept")

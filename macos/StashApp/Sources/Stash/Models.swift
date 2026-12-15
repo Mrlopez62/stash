@@ -102,34 +102,30 @@ struct OTPCode: Decodable {
     var period: Int
 }
 
-/// A field to save. `value == nil` keeps the stored value, so editing never
-/// requires loading secrets into the app.
+/// A field in the item editor's form. `value == nil` keeps the stored value,
+/// so editing never requires loading secrets into the app.
 struct SaveField {
     var label: String
     var kind: FieldKind
     var value: String?
 }
 
+/// A new item. Changing one that exists is an `EditRequest`.
 struct SaveRequest {
     var name: String
-    var originalName: String?
     var kind: ItemKind
     var fields: [SaveField]
-    /// `nil` keeps the stored notes.
-    var notes: String?
+    var notes: String
 
     var params: [String: Any] {
         var p: [String: Any] = [
             "name": name,
             "kind": kind.rawValue,
             "fields": fields.map { f -> [String: Any] in
-                var d: [String: Any] = ["label": f.label, "kind": f.kind.rawValue]
-                if let v = f.value { d["value"] = v }
-                return d
+                ["label": f.label, "kind": f.kind.rawValue, "value": f.value ?? ""]
             },
         ]
-        if let originalName { p["original_name"] = originalName }
-        if let notes { p["notes"] = notes }
+        if !notes.isEmpty { p["notes"] = notes }
         return p
     }
 }
