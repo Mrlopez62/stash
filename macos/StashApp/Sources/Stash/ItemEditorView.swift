@@ -16,9 +16,10 @@ enum EditorTarget: Identifiable {
     }
 }
 
-/// Create or edit an item. An edit sends only what changed, so secret fields
-/// you don't touch are never loaded into the app, and a field another app
-/// changed meanwhile is kept.
+/// Create or edit an item: draws an `ItemDraft`, which holds the form's
+/// rules. An edit sends only what changed, so secret fields you don't touch
+/// are never loaded into the app, and a field another app changed meanwhile
+/// is kept.
 struct ItemEditorView: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -26,59 +27,18 @@ struct ItemEditorView: View {
     /// Back to the "New Item" picker, when this form was opened from it.
     var onBack: (() -> Void)? = nil
 
-    @ViewState private var kind: ItemKind = .login
-    @ViewState private var name = ""
-    @ViewState private var username = ""
-    @ViewState private var website = ""
-    @ViewState private var secret = ""
-    @ViewState private var otp = ""
-    @ViewState private var hadOTP = false
-    /// The saved 2FA field's label.
-    @ViewState private var otpLabel = "one-time password"
-    @ViewState private var removeOTP = false
-    @ViewState private var recoveryCodes = ""
-    /// The saved recovery codes' label; nil if there are none (or they were
-    /// removed here). They're kept unless changed, and loaded only to edit.
-    @ViewState private var storedRecovery: String?
-    @ViewState private var recoveryLoaded = false
-    @ViewState private var notes = ""
-    @ViewState private var notesLoaded = false
-    /// The notes as loaded to edit, to tell whether they changed.
-    @ViewState private var loadedNotes: String?
-    @ViewState private var hadNotes = false
-    /// Visible custom fields (editable) and hidden ones (kept as they are).
-    @ViewState private var custom: [CustomField] = []
-    @ViewState private var keptHidden: [FieldInfo] = []
-    @ViewState private var secretLabel = "value"
+    @ViewState private var draft = ItemDraft(new: .login)
     @ViewState private var showGenerator = false
     @ViewState private var showSecret = false
-    // Payment cards. Sensitive values are empty unless being changed.
-    @ViewState private var cardholder = ""
-    @ViewState private var cardNumber = ""
-    @ViewState private var expiry = ""
-    @ViewState private var cvv = ""
-    @ViewState private var pin = ""
-    @ViewState private var billingZip = ""
-    /// The card's color; nil lets its network pick.
-    @ViewState private var cardColor: CardFinish?
     @ViewState private var showCardNumber = false
     @FocusState private var cvvFocused: Bool
-    /// Which sensitive payment fields the item already has (kept if untouched).
-    @ViewState private var storedSensitive: Set<String> = []
 
+    // Making or importing an SSH key isn't a draft: it's done here.
     @ViewState private var sshComment = ""
     @ViewState private var sshImporting = false
     @ViewState private var sshFile: URL?
     @ViewState private var sshPassphrase = ""
     @ViewState private var sshNeedsPassphrase = false
-    // Bank accounts.
-    @ViewState private var bankName = ""
-    @ViewState private var holder = ""
-    @ViewState private var accountType = "checking"
-    @ViewState private var routing = ""
-    @ViewState private var accountNumber = ""
-    @ViewState private var iban = ""
-    @ViewState private var swift = ""
     /// The result of the last QR scan, shown under the 2FA field.
     @ViewState private var qrStatus: QRStatus?
     @ViewState private var dropTargeted = false
@@ -86,7 +46,8 @@ struct ItemEditorView: View {
     /// each field with a problem shows it in red, until it's fixed.
     @ViewState private var showErrors = false
 
-    private var isNew: Bool { if case .new = target { true } else { false } }
+    private var kind: ItemKind { draft.kind }
+    private var isNew: Bool { if case .edit = target { false } else { true } }
     private var original: ItemDetail? { if case .edit(let d) = target { d } else { nil } }
 
     var body: some View {
@@ -109,14 +70,14 @@ struct ItemEditorView: View {
                         VStack(alignment: .leading, spacing: 14) {
                             LabeledInput("Name", hint: "Use a slash for folders, like work/aws", error: error(.name)) {
                                 FieldBox {
-                                    TextField("", text: $name, prompt: Text(namePlaceholder).foregroundStyle(Color.inkTertiary))
+                                    TextField("", text: $draft.name, prompt: Text(namePlaceholder).foregroundStyle(Color.inkTertiary))
                                 }
                             }
-                            .id(FormField.name)
+                            .id(EditorField.draft(.name))
                             if kind == .login {
                                 LabeledInput("Username") {
                                     FieldBox(mono: false) {
-                                        TextField("", text: $username, prompt: Text("you@example.com").foregroundStyle(Color.inkTertiary))
+                                        TextField("", text: $draft.username, prompt: Text("you@example.com").foregroundStyle(Color.inkTertiary))
                                     }
                                 }
                             }
@@ -130,7 +91,7 @@ struct ItemEditorView: View {
                             if kind == .login {
                                 LabeledInput("Website") {
                                     FieldBox(mono: false) {
-                                        TextField("", text: $website, prompt: Text("https://").foregroundStyle(Color.inkTertiary))
+                                        TextField("", text: $draft.website, prompt: Text("https://").foregroundStyle(Color.inkTertiary))
                                     }
                                 }
                                 otpInput
@@ -143,19 +104,18 @@ struct ItemEditorView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("Notes").font(.plex(11.5, weight: .medium))
                                 .foregroundStyle(error(.notes) == nil ? Color.inkTertiary : Color.danger)
-                            if hadNotes && !notesLoaded {
+                            if draft.notes.stored && draft.notes.loaded == nil && !draft.notes.removed {
                                 Button {
                                     Task {
-                                        notes = await model.reveal("notes") ?? ""
-                                        loadedNotes = notes
-                                        notesLoaded = true
+                                        guard let notes = await model.reveal("notes") else { return }
+                                        draft.notes.load(notes)
                                     }
                                 } label: {
                                     Label("Edit notes", systemImage: "eye")
                                 }
                                 .buttonStyle(SecondaryButtonStyle())
                             } else {
-                                TextEditor(text: $notes)
+                                TextEditor(text: $draft.notes.text)
                                     .font(.plex(13.5))
                                     .scrollContentBackground(.hidden)
                                     .padding(8)
@@ -167,13 +127,13 @@ struct ItemEditorView: View {
                             if let message = error(.notes) { FieldError(message) }
                         }
                     }
-                    .id(FormField.notes)
+                    .id(EditorField.draft(.notes))
 
                     if kind != .note && kind != .ssh {
                         Card(padding: 16, fill: true) {
                             VStack(alignment: .leading, spacing: 10) {
                                 Text("More fields").font(.plex(11.5, weight: .medium)).foregroundStyle(Color.inkTertiary)
-                                ForEach($custom) { $field in
+                                ForEach($draft.custom) { $field in
                                     HStack(spacing: 8) {
                                         FieldBox(mono: false) {
                                             TextField("", text: $field.label, prompt: Text("Label").foregroundStyle(Color.inkTertiary))
@@ -184,12 +144,12 @@ struct ItemEditorView: View {
                                             TextField("", text: $field.value, prompt: Text("Value").foregroundStyle(Color.inkTertiary))
                                         } trailing: {
                                             IconButton("trash", help: "Remove field") {
-                                                custom.removeAll { $0.id == field.id }
+                                                draft.custom.removeAll { $0.id == field.id }
                                             }
                                         }
                                     }
                                 }
-                                ForEach(keptHidden) { f in
+                                ForEach(draft.keptHidden) { f in
                                     HStack {
                                         Text(displayLabel(f.label)).font(.plex(13)).foregroundStyle(Color.ink)
                                         Spacer()
@@ -197,7 +157,7 @@ struct ItemEditorView: View {
                                     }
                                 }
                                 if let message = error(.customLabels) { FieldError(message) }
-                                Button { custom.append(CustomField()) } label: {
+                                Button { draft.custom.append(CustomField()) } label: {
                                     Label("Add field", systemImage: "plus")
                                 }
                                 .buttonStyle(SecondaryButtonStyle())
@@ -206,7 +166,7 @@ struct ItemEditorView: View {
                                     .foregroundStyle(Color.inkTertiary)
                             }
                         }
-                        .id(FormField.customLabels)
+                        .id(EditorField.draft(.customLabels))
                     }
                 }
                 .padding(.horizontal, 24)
@@ -280,27 +240,40 @@ struct ItemEditorView: View {
         }
     }
 
-    private func keepPrompt(_ label: String, _ empty: String = "") -> Text {
-        Text(storedSensitive.contains(label) ? "Unchanged" : empty).foregroundStyle(Color.inkTertiary)
+    /// "Unchanged" for a stored hidden value, "Will be removed" once removed.
+    private func keepPrompt(_ field: HiddenField, _ empty: String = "") -> Text {
+        let text = !field.stored ? empty : field.removed ? "Will be removed" : "Unchanged"
+        return Text(text).foregroundStyle(Color.inkTertiary)
+    }
+
+    /// Remove a stored hidden value, or undo that.
+    @ViewBuilder private func removeButton(_ path: WritableKeyPath<ItemDraft, HiddenField>, _ what: String) -> some View {
+        if draft[keyPath: path].stored {
+            if draft[keyPath: path].removed {
+                IconButton("arrow.uturn.backward", help: "Keep the \(what)") { draft[keyPath: path].undoRemove() }
+            } else {
+                IconButton("trash", help: "Remove the \(what)") { draft[keyPath: path].remove() }
+            }
+        }
     }
 
     /// The live card above the form: it fills in as you type, and turns over
     /// while you enter the security code.
     private var cardPreview: some View {
         let editingFace: CardFace? = if case .edit(let d) = target { d.card } else { nil }
-        let brand = PaymentHints.brand(cardNumber) ?? (cardNumber.isEmpty ? editingFace?.brand : nil)
-        let number = cardNumber.isEmpty && editingFace != nil
+        let typed = draft.number.text
+        let number = typed.isEmpty && editingFace != nil
             ? CardNumberDisplay.preview("000000000000" + editingFace!.last4, reveal: false)
-            : CardNumberDisplay.preview(cardNumber, reveal: showCardNumber)
-        let code = String(repeating: "•", count: min(cvv.count, 4))
+            : CardNumberDisplay.preview(typed, reveal: showCardNumber)
+        let code = String(repeating: "•", count: min(draft.cvv.text.count, 4))
         return PremiumCard(
             content: CardContent(
-                brand: brand,
+                brand: draft.brand,
                 number: number,
-                cardholder: cardholder.isEmpty ? nil : cardholder,
-                expiry: expiry.isEmpty ? nil : expiry,
+                cardholder: draft.cardholder.isEmpty ? nil : draft.cardholder,
+                expiry: draft.expiry.isEmpty ? nil : draft.expiry,
                 cvv: code.isEmpty ? nil : code,
-                finish: cardColor),
+                finish: draft.cardColor),
             flipped: cvvFocused,
             interactive: false,
             sheenOnAppear: true,
@@ -313,11 +286,11 @@ struct ItemEditorView: View {
     @ViewBuilder private var cardInputs: some View {
         cardPreview
         LabeledInput("Card color") {
-            CardFinishPicker(selection: $cardColor)
+            CardFinishPicker(selection: $draft.cardColor)
         }
         LabeledInput("Cardholder") {
             FieldBox(mono: false) {
-                TextField("", text: $cardholder, prompt: Text("Name on the card").foregroundStyle(Color.inkTertiary))
+                TextField("", text: $draft.cardholder, prompt: Text("Name on the card").foregroundStyle(Color.inkTertiary))
             }
         }
         LabeledInput("Card number", error: error(.cardNumber)) {
@@ -325,9 +298,9 @@ struct ItemEditorView: View {
                 FieldBox {
                     Group {
                         if showCardNumber {
-                            TextField("", text: $cardNumber, prompt: keepPrompt("number", "1234 5678 9012 3456"))
+                            TextField("", text: $draft.number.text, prompt: keepPrompt(draft.number, "1234 5678 9012 3456"))
                         } else {
-                            SecureField("", text: $cardNumber, prompt: keepPrompt("number", "1234 5678 9012 3456"))
+                            SecureField("", text: $draft.number.text, prompt: keepPrompt(draft.number, "1234 5678 9012 3456"))
                         }
                     }
                 } trailing: {
@@ -336,49 +309,53 @@ struct ItemEditorView: View {
                     }
                 }
                 // In groups as it's typed, like the card itself: 4242 4242 4242 4242.
-                .onChange(of: cardNumber) { _, new in
+                .onChange(of: draft.number.text) { _, new in
                     let grouped = CardNumberDisplay.typed(new)
-                    if grouped != new { cardNumber = grouped }
+                    if grouped != new { draft.number.text = grouped }
                 }
-                if error(.cardNumber) == nil, let status = PaymentHints.cardStatus(cardNumber) {
+                if error(.cardNumber) == nil, let status = PaymentHints.cardStatus(draft.number.text) {
                     CardStatusLine(ok: status.ok, brand: status.brand, text: status.text, note: status.note)
                         .font(.plex(11.5, weight: .medium))
                         .foregroundStyle(Color.inkSecondary)
                 }
             }
         }
-        .id(FormField.cardNumber)
+        .id(EditorField.draft(.cardNumber))
         HStack(alignment: .top, spacing: 12) {
             LabeledInput("Expires", invalid: error(.expiry) != nil) {
                 FieldBox {
-                    TextField("", text: $expiry, prompt: Text("MM/YY").foregroundStyle(Color.inkTertiary))
+                    TextField("", text: $draft.expiry, prompt: Text("MM/YY").foregroundStyle(Color.inkTertiary))
                         .help("MM/YY or MM/YYYY")
-                        .onChange(of: expiry) { _, new in
-                            let formatted = PaymentHints.formatExpiry(new)
-                            if !new.contains("/") && formatted != new { expiry = formatted }
-                        }
                 }
             }
             LabeledInput("Security code", invalid: error(.cvv) != nil) {
-                FieldBox { SecureField("", text: $cvv, prompt: keepPrompt("cvv", "CVV")).focused($cvvFocused) }
+                FieldBox {
+                    SecureField("", text: $draft.cvv.text, prompt: keepPrompt(draft.cvv, "CVV")).focused($cvvFocused)
+                } trailing: {
+                    removeButton(\.cvv, "security code")
+                }
             }
-            .id(FormField.cvv)
+            .id(EditorField.draft(.cvv))
             LabeledInput("PIN") {
-                FieldBox { SecureField("", text: $pin, prompt: keepPrompt("pin", "Optional")) }
+                FieldBox {
+                    SecureField("", text: $draft.pin.text, prompt: keepPrompt(draft.pin, "Optional"))
+                } trailing: {
+                    removeButton(\.pin, "PIN")
+                }
             }
         }
-        .id(FormField.expiry)
+        .id(EditorField.draft(.expiry))
         // The row's columns are too narrow for a message, so expiry and
         // security code problems are spelled out under the whole row.
         if let message = error(.expiry) {
             FieldError(message)
-        } else if let status = PaymentHints.expiryStatus(expiry) {
+        } else if let status = PaymentHints.expiryStatus(draft.expiry) {
             CheckLine(ok: status.ok, text: status.text)
                 .font(.plex(11.5, weight: .medium))
         }
         if let message = error(.cvv) { FieldError(message) }
         LabeledInput("Billing ZIP or postal code") {
-            FieldBox { TextField("", text: $billingZip, prompt: Text("Optional").foregroundStyle(Color.inkTertiary)) }
+            FieldBox { TextField("", text: $draft.billingZip, prompt: Text("Optional").foregroundStyle(Color.inkTertiary)) }
         }
     }
 
@@ -386,15 +363,12 @@ struct ItemEditorView: View {
         HStack(alignment: .top, spacing: 12) {
             LabeledInput("Bank") {
                 FieldBox(mono: false) {
-                    TextField("", text: $bankName, prompt: Text("Chase").foregroundStyle(Color.inkTertiary))
+                    TextField("", text: $draft.bank, prompt: Text("Chase").foregroundStyle(Color.inkTertiary))
                 }
             }
             LabeledInput("Account type") {
-                Picker("", selection: $accountType) {
-                    Text("Checking").tag("checking")
-                    Text("Savings").tag("savings")
-                    Text("Business").tag("business")
-                    Text("Other").tag("other")
+                Picker("", selection: $draft.accountType) {
+                    ForEach(ItemDraft.accountTypes, id: \.self) { Text($0.capitalized).tag($0) }
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
@@ -403,33 +377,40 @@ struct ItemEditorView: View {
         }
         LabeledInput("Account holder") {
             FieldBox(mono: false) {
-                TextField("", text: $holder, prompt: Text("Name on the account").foregroundStyle(Color.inkTertiary))
+                TextField("", text: $draft.holder, prompt: Text("Name on the account").foregroundStyle(Color.inkTertiary))
             }
         }
         LabeledInput("Routing number", hint: routingHint, error: error(.routing)) {
-            FieldBox { TextField("", text: $routing, prompt: Text("9 digits (US)").foregroundStyle(Color.inkTertiary)) }
+            FieldBox { TextField("", text: $draft.routing, prompt: Text("9 digits (US)").foregroundStyle(Color.inkTertiary)) }
         }
-        .id(FormField.routing)
+        .id(EditorField.draft(.routing))
         LabeledInput("Account number", error: error(.accountNumber)) {
-            FieldBox { SecureField("", text: $accountNumber, prompt: keepPrompt("account number")) }
+            FieldBox {
+                SecureField("", text: $draft.accountNumber.text, prompt: keepPrompt(draft.accountNumber))
+            } trailing: {
+                removeButton(\.accountNumber, "account number")
+            }
         }
-        .id(FormField.accountNumber)
+        .id(EditorField.draft(.accountNumber))
         HStack(alignment: .top, spacing: 12) {
             LabeledInput("IBAN", error: error(.iban)) {
-                FieldBox { SecureField("", text: $iban, prompt: keepPrompt("iban", "Optional, outside the US")) }
+                FieldBox {
+                    SecureField("", text: $draft.iban.text, prompt: keepPrompt(draft.iban, "Optional, outside the US"))
+                } trailing: {
+                    removeButton(\.iban, "IBAN")
+                }
             }
-            .id(FormField.iban)
+            .id(EditorField.draft(.iban))
             LabeledInput("SWIFT/BIC") {
-                FieldBox { TextField("", text: $swift, prompt: Text("Optional").foregroundStyle(Color.inkTertiary)) }
+                FieldBox { TextField("", text: $draft.swift, prompt: Text("Optional").foregroundStyle(Color.inkTertiary)) }
             }
             .frame(width: 150)
         }
     }
 
     private var routingHint: String? {
-        let d = PaymentHints.digits(routing)
-        guard !d.isEmpty else { return nil }
-        if d.count < 9 { return nil }
+        let d = PaymentHints.digits(draft.routing)
+        guard d.count >= 9 else { return nil }
         return PaymentHints.routingOK(d) ? "Routing number checks out" : "That routing number doesn't check out; look for a typo"
     }
 
@@ -438,9 +419,9 @@ struct ItemEditorView: View {
             FieldBox {
                 Group {
                     if showSecret {
-                        TextField("", text: $secret, prompt: Text(isNew ? "" : "Unchanged").foregroundStyle(Color.inkTertiary))
+                        TextField("", text: $draft.secret.text, prompt: keepPrompt(draft.secret))
                     } else {
-                        SecureField("", text: $secret, prompt: Text(isNew ? "" : "Unchanged").foregroundStyle(Color.inkTertiary))
+                        SecureField("", text: $draft.secret.text, prompt: keepPrompt(draft.secret))
                     }
                 }
             } trailing: {
@@ -448,22 +429,25 @@ struct ItemEditorView: View {
                 if kind == .login {
                     IconButton("dice", help: "Generate a password") { showGenerator = true }
                         .popover(isPresented: $showGenerator, arrowEdge: .trailing) {
-                            GeneratorView { secret = $0; showSecret = true; showGenerator = false }
+                            GeneratorView { draft.secret.text = $0; showSecret = true; showGenerator = false }
                         }
+                    // A secret's value is what it is: it can't be removed.
+                    removeButton(\.secret, "password")
                 }
             }
         }
-        .id(FormField.secret)
+        .id(EditorField.draft(.secret))
     }
 
     private var otpInput: some View {
-        LabeledInput(
-            hadOTP && !removeOTP ? "Two-factor" : "Two-factor (optional)",
+        let kept = draft.otp.stored && !draft.otp.removed
+        return LabeledInput(
+            kept ? "Two-factor" : "Two-factor (optional)",
             hint: qrStatus == nil ? "Scan the site's 2FA QR code, drop a screenshot of it here, or paste its setup key" : nil
         ) {
             VStack(alignment: .leading, spacing: 6) {
                 FieldBox {
-                    SecureField("", text: $otp, prompt: Text(hadOTP && !removeOTP ? "Unchanged" : "otpauth://… or setup key").foregroundStyle(Color.inkTertiary))
+                    SecureField("", text: $draft.otp.text, prompt: keepPrompt(draft.otp, "otpauth://… or setup key"))
                 } trailing: {
                     Menu {
                         Button { Task { await scan { try await QRScanner.scanScreen() } } } label: {
@@ -489,15 +473,14 @@ struct ItemEditorView: View {
                     .tint(Color.inkSecondary)
                     .foregroundStyle(Color.inkSecondary)
                     .help("Set up 2FA from the site's QR code")
-                    if hadOTP && !removeOTP {
-                        IconButton("trash", help: "Remove two-factor") { removeOTP = true; otp = ""; qrStatus = nil }
-                    }
+                    removeButton(\.otp, "two-factor")
                 }
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(Color.keyholeAmber, style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
                         .opacity(dropTargeted ? 1 : 0))
                 .onDrop(of: [.image, .fileURL], isTargeted: $dropTargeted, perform: dropped)
+                .onChange(of: draft.otp.removed) { _, removed in if removed { qrStatus = nil } }
                 if let qrStatus {
                     Label(qrStatus.text, systemImage: qrStatus.ok ? "checkmark.circle.fill" : "exclamationmark.circle")
                         .font(.plex(11.5, weight: qrStatus.ok ? .medium : .regular))
@@ -509,28 +492,28 @@ struct ItemEditorView: View {
     }
 
     private var recoveryInput: some View {
-        LabeledInput(
-            storedRecovery == nil ? "Recovery codes (optional)" : "Recovery codes",
-            hint: storedRecovery != nil && !recoveryLoaded
-                ? nil : "The backup codes a site gives you with 2FA, one per line"
+        let codes = draft.recoveryCodes
+        let kept = codes.stored && !codes.removed
+        return LabeledInput(
+            kept ? "Recovery codes" : "Recovery codes (optional)",
+            hint: kept && codes.loaded == nil ? nil : "The backup codes a site gives you with 2FA, one per line"
         ) {
-            if let stored = storedRecovery, !recoveryLoaded {
+            if kept && codes.loaded == nil {
                 HStack(spacing: 8) {
                     Button {
                         Task {
                             // Left as they are if they can't be read.
-                            guard let codes = await model.reveal(stored) else { return }
-                            recoveryCodes = codes
-                            recoveryLoaded = true
+                            guard let value = await model.reveal(codes.label) else { return }
+                            draft.recoveryCodes.load(value)
                         }
                     } label: {
                         Label("Edit recovery codes", systemImage: "eye")
                     }
                     .buttonStyle(SecondaryButtonStyle())
-                    IconButton("trash", help: "Remove recovery codes") { storedRecovery = nil }
+                    IconButton("trash", help: "Remove recovery codes") { draft.recoveryCodes.remove() }
                 }
             } else {
-                TextEditor(text: $recoveryCodes)
+                TextEditor(text: $draft.recoveryCodes.text)
                     .font(.mono(13.5))
                     .autocorrectionDisabled()
                     .scrollContentBackground(.hidden)
@@ -555,13 +538,12 @@ struct ItemEditorView: View {
     }
 
     private func apply(_ setup: OTPSetup) {
-        otp = setup.uri
-        removeOTP = false
-        if isNew && name.trimmingCharacters(in: .whitespaces).isEmpty, let suggested = setup.suggestedName {
-            name = suggested
+        draft.otp.text = setup.uri
+        if isNew && draft.name.trimmingCharacters(in: .whitespaces).isEmpty, let suggested = setup.suggestedName {
+            draft.name = suggested
         }
-        if kind == .login && username.isEmpty, let account = setup.account {
-            username = account
+        if kind == .login && draft.username.isEmpty, let account = setup.account {
+            draft.username = account
         }
         let who = [setup.issuer, setup.account].compactMap { $0 }.joined(separator: " · ")
         qrStatus = QRStatus(ok: true, text: who.isEmpty ? "Found a 2FA setup code" : "Found 2FA for \(who)")
@@ -584,65 +566,16 @@ struct ItemEditorView: View {
         return true
     }
 
-    /// The labels this kind's form fills in itself.
-    private var formLabels: [String] {
-        switch kind {
-        case .login: ["username", "password", "website", otpLabel] + [storedRecovery ?? ItemText.recoveryCodes]
-        case .secret: [secretLabel]
-        case .card: ["cardholder", "number", "expiry", "cvv", "pin", "billing zip", CardFinish.fieldLabel]
-        case .bank: ["bank", "account holder", "account type", "routing number", "account number", "iban", "swift", "pin"]
-        case .note, .ssh: []
-        }
-    }
-
-    /// Everything that stops a save, in the order the fields appear.
-    private var issues: [FormIssue] {
-        var found: [FormIssue] = []
-        func add(_ field: FormField, _ message: String) { found.append(FormIssue(field: field, message: message)) }
-
-        let trimmed = name.trimmingCharacters(in: .whitespaces)
-        if trimmed.isEmpty { add(.name, "Give it a name.") }
-        else if trimmed.contains(" ") { add(.name, "Names can't contain spaces (try github or work/aws).") }
+    /// Everything that stops a save, in the order the fields appear: the
+    /// draft's, and choosing an SSH key file to import.
+    private var issues: [EditorIssue] {
+        var found = draft.issues.map { EditorIssue(field: .draft($0.field), message: $0.message) }
         if kind == .ssh && isNew && sshImporting {
-            if sshFile == nil { add(.sshFile, "Choose the private key file to import.") }
-            else if sshNeedsPassphrase && sshPassphrase.isEmpty { add(.sshPassphrase, "Enter the key file's passphrase.") }
-        }
-        // Only logins and secrets have a single secret value; cards and bank
-        // accounts are checked field by field below.
-        if isNew && (kind == .login || kind == .secret) && secret.isEmpty {
-            add(.secret, kind == .login ? "Enter or generate a password." : "Enter the secret's value.")
-        }
-        if kind == .note && notes.isEmpty && !(hadNotes && !notesLoaded) { add(.notes, "Write the note.") }
-        if kind == .card {
-            if isNew && cardNumber.isEmpty { add(.cardNumber, "Enter the card number.") }
-            else if let message = PaymentHints.cardNumberProblem(cardNumber) { add(.cardNumber, message) }
-            if !expiry.isEmpty && expiry.range(of: #"^\d{1,2}/(\d{2}|\d{4})$"#, options: .regularExpression) == nil {
-                add(.expiry, "Use MM/YY for the expiry date.")
-            } else if let status = PaymentHints.expiryStatus(expiry), status.blocks {
-                add(.expiry, status.text)
-            }
-            // Untouched on an edit, the stored number decides the brand.
-            let editingBrand: String? = if case .edit(let d) = target { d.card?.brand } else { nil }
-            let brand = PaymentHints.brand(cardNumber) ?? (cardNumber.isEmpty ? editingBrand : nil)
-            if let message = PaymentHints.cvvProblem(cvv, brand: brand) { add(.cvv, message) }
-        }
-        if kind == .bank {
-            if !routing.isEmpty && !PaymentHints.routingOK(routing) { add(.routing, "Check the routing number for a typo.") }
-            let hasStored = storedSensitive.contains("account number") || storedSensitive.contains("iban")
-            if accountNumber.isEmpty && iban.isEmpty && !hasStored { add(.accountNumber, "Enter an account number or an IBAN.") }
-            if !iban.isEmpty && !PaymentHints.ibanOK(iban) { add(.iban, "That IBAN doesn't check out; look for a typo.") }
-        }
-        if custom.contains(where: { $0.label.trimmingCharacters(in: .whitespaces).isEmpty }) {
-            add(.customLabels, "Every field needs a label.")
-        } else if kind != .note && kind != .ssh {
-            // Labels that differ only in case, spaces, - or _ are one field.
-            // Ones saved before that rule are left as they are.
-            let saved = Set(original?.fields.map(\.label) ?? [])
-            var taken = Set((formLabels + keptHidden.map(\.label) + custom.map(\.label).filter(saved.contains))
-                .map(EditRequest.normalize))
-            let added = custom.map { $0.label.trimmingCharacters(in: .whitespaces) }.filter { !saved.contains($0) }
-            if added.contains(where: { !taken.insert(EditRequest.normalize($0)).inserted }) {
-                add(.customLabels, "Each field needs its own label.")
+            let at = found.first?.field == .draft(.name) ? 1 : 0
+            if sshFile == nil {
+                found.insert(EditorIssue(field: .sshFile, message: "Choose the private key file to import."), at: at)
+            } else if sshNeedsPassphrase && sshPassphrase.isEmpty {
+                found.insert(EditorIssue(field: .sshPassphrase, message: "Enter the key file's passphrase."), at: at)
             }
         }
         return found
@@ -652,7 +585,9 @@ struct ItemEditorView: View {
     private var problem: String? { issues.first?.message }
 
     /// The red message under a field, once Create has been pressed.
-    private func error(_ field: FormField) -> String? {
+    private func error(_ field: DraftField) -> String? { error(.draft(field)) }
+
+    private func error(_ field: EditorField) -> String? {
         guard showErrors else { return nil }
         return issues.first { $0.field == field }?.message
     }
@@ -671,47 +606,8 @@ struct ItemEditorView: View {
     private func load() {
         model.error = nil
         switch target {
-        case .choose(let k), .new(let k):
-            kind = k
-        case .edit(let d):
-            kind = d.kind
-            name = d.name
-            hadNotes = d.hasNotes
-            let standard = ["username", "password", "website", "one-time password"]
-            for (i, f) in d.fields.enumerated() {
-                switch (d.kind, f.label) {
-                case (.login, "username"): username = f.value ?? ""
-                case (.login, "website"): website = f.value ?? ""
-                case (.login, _) where f.kind == .otp && !hadOTP:
-                    hadOTP = true
-                    otpLabel = f.label
-                case (.login, "password"): break
-                case (.login, _) where ItemText.isRecoveryCodes(f.label) && f.kind != .otp && storedRecovery == nil:
-                    storedRecovery = f.label
-                case (.secret, _) where i == 0: secretLabel = f.label
-                case (.card, "cardholder"): cardholder = f.value ?? ""
-                case (.card, "expiry"): expiry = f.value ?? ""
-                case (.card, "billing zip"): billingZip = f.value ?? ""
-                case (.card, CardFinish.fieldLabel): cardColor = f.value.flatMap(CardFinish.init(rawValue:))
-                case (.card, "number"), (.card, "cvv"), (.card, "pin"),
-                     (.bank, "account number"), (.bank, "iban"), (.bank, "pin"):
-                    storedSensitive.insert(f.label)
-                case (.bank, "bank"): bankName = f.value ?? ""
-                case (.bank, "account holder"): holder = f.value ?? ""
-                case (.bank, "account type"): accountType = f.value ?? "checking"
-                case (.bank, "routing number"): routing = f.value ?? ""
-                case (.bank, "swift"): swift = f.value ?? ""
-                // The key can't be edited here; it's kept as is (and its
-                // public half is re-derived on save).
-                case (.ssh, _): keptHidden.append(f)
-                default:
-                    if f.kind.isSensitive {
-                        keptHidden.append(f)
-                    } else if !standard.contains(f.label) || d.kind != .login {
-                        custom.append(CustomField(label: f.label, value: f.value ?? "", kind: f.kind))
-                    }
-                }
-            }
+        case .choose(let k), .new(let k): draft = ItemDraft(new: k)
+        case .edit(let d): draft = ItemDraft(editing: d)
         }
     }
 
@@ -720,70 +616,15 @@ struct ItemEditorView: View {
             await saveNewSSHKey()
             return
         }
-        var fields: [SaveField] = []
-        let keepOrNew = { (value: String) -> String? in value.isEmpty ? nil : value }
-        switch kind {
-        case .login:
-            if !username.isEmpty {
-                fields.append(.init(label: "username", kind: username.contains("@") ? .email : .text, value: username))
-            }
-            fields.append(.init(label: "password", kind: .concealed, value: isNew ? secret : keepOrNew(secret)))
-            if !website.isEmpty { fields.append(.init(label: "website", kind: .url, value: website)) }
-            if !otp.isEmpty {
-                fields.append(.init(label: otpLabel, kind: .otp, value: otp))
-            } else if hadOTP && !removeOTP {
-                fields.append(.init(label: otpLabel, kind: .otp, value: nil))
-            }
-            if let stored = storedRecovery, !recoveryLoaded {
-                fields.append(.init(label: stored, kind: .concealed, value: nil))
-            } else if !ItemText.codes(in: recoveryCodes).isEmpty {
-                fields.append(.init(label: ItemText.recoveryCodes, kind: .concealed, value: recoveryCodes))
-            }
-        case .secret:
-            fields.append(.init(label: secretLabel, kind: .concealed, value: isNew ? secret : keepOrNew(secret)))
-        case .card:
-            appendText("cardholder", cardholder, to: &fields)
-            appendSecret("number", cardNumber, to: &fields)
-            appendText("expiry", expiry, to: &fields)
-            appendSecret("cvv", cvv, to: &fields)
-            appendSecret("pin", pin, to: &fields)
-            appendText("billing zip", billingZip, to: &fields)
-            // Left out for "Automatic", which removes a saved color.
-            if let cardColor { appendText(CardFinish.fieldLabel, cardColor.rawValue, to: &fields) }
-        case .bank:
-            appendText("bank", bankName, to: &fields)
-            appendText("account holder", holder, to: &fields)
-            appendText("account type", accountType, to: &fields)
-            appendText("routing number", routing, to: &fields)
-            appendSecret("account number", accountNumber, to: &fields)
-            appendSecret("iban", iban, to: &fields)
-            appendText("swift", swift, to: &fields)
-            appendSecret("pin", pin, to: &fields)
-        case .note, .ssh:
-            break
-        }
-        // A note's and an SSH key's other fields aren't shown, so they're
-        // sent unchanged and kept.
-        if kind != .ssh {
-            fields += custom.map { .init(label: $0.label.trimmingCharacters(in: .whitespaces), kind: $0.kind, value: $0.value) }
-        }
-        fields += keptHidden.map { .init(label: $0.label, kind: $0.kind, value: nil) }
-        let trimmedName = name.trimmingCharacters(in: .whitespaces)
-        let saved = if let original {
-            await model.edit(EditRequest(original: original, name: trimmedName, fields: fields,
-                                         loadedNotes: loadedNotes, notes: notes))
-        } else {
-            await model.save(SaveRequest(name: trimmedName, kind: kind, fields: fields, notes: notes))
+        let saved = switch draft.request {
+        case .new(let request): await model.save(request)
+        case .edit(let request): await model.edit(request)
         }
         if saved {
-            secret = ""
-            otp = ""
-            recoveryCodes = ""
-            cardNumber = ""
-            cvv = ""
-            pin = ""
-            accountNumber = ""
-            iban = ""
+            // Don't keep secrets around once they're saved.
+            for path in [\ItemDraft.secret, \.otp, \.recoveryCodes, \.number, \.cvv, \.pin, \.accountNumber, \.iban] {
+                draft[keyPath: path].text = ""
+            }
             dismiss()
         }
     }
@@ -814,17 +655,17 @@ struct ItemEditorView: View {
                         }
                     }
                 }
-                .id(FormField.sshFile)
+                .id(EditorField.sshFile)
                 if sshNeedsPassphrase {
                     LabeledInput("Passphrase", hint: "Only used to read the file. In stash, the vault protects the key.", error: error(.sshPassphrase)) {
                         FieldBox { SecureField("", text: $sshPassphrase, prompt: Text("The key file's passphrase").foregroundStyle(Color.inkTertiary)) }
                     }
-                    .id(FormField.sshPassphrase)
+                    .id(EditorField.sshPassphrase)
                 }
             } else {
                 LabeledInput("Comment", hint: "Shown at the end of the public key, like you@laptop.") {
                     FieldBox(mono: false) {
-                        TextField("", text: $sshComment, prompt: Text(name.isEmpty ? "you@laptop" : name).foregroundStyle(Color.inkTertiary))
+                        TextField("", text: $sshComment, prompt: Text(draft.name.isEmpty ? "you@laptop" : draft.name).foregroundStyle(Color.inkTertiary))
                     }
                 }
                 Label("A new Ed25519 key, made on this Mac. Only its public half ever leaves stash.", systemImage: "lock.shield")
@@ -851,7 +692,7 @@ struct ItemEditorView: View {
     }
 
     private func saveNewSSHKey() async {
-        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        let trimmed = draft.name.trimmingCharacters(in: .whitespaces)
         let result: (ok: Bool, needsPassphrase: Bool)
         if sshImporting, let sshFile {
             guard let text = try? String(contentsOf: sshFile, encoding: .utf8) else {
@@ -876,20 +717,6 @@ struct ItemEditorView: View {
         if result.ok {
             sshPassphrase = ""
             dismiss()
-        }
-    }
-
-    private func appendText(_ label: String, _ value: String, to fields: inout [SaveField]) {
-        let v = value.trimmingCharacters(in: .whitespaces)
-        if !v.isEmpty { fields.append(.init(label: label, kind: .text, value: v)) }
-    }
-
-    /// A new value if typed; "keep" if the item already has one; else nothing.
-    private func appendSecret(_ label: String, _ value: String, to fields: inout [SaveField]) {
-        if !value.isEmpty {
-            fields.append(.init(label: label, kind: .concealed, value: value))
-        } else if storedSensitive.contains(label) {
-            fields.append(.init(label: label, kind: .concealed, value: nil))
         }
     }
 }
@@ -1026,12 +853,13 @@ struct FieldError: View {
     }
 }
 
-/// The fields the editor can point at when something stops a save.
-enum FormField: Hashable {
-    case name, secret, notes, cardNumber, expiry, cvv, routing, accountNumber, iban, sshFile, sshPassphrase, customLabels
+/// The places the editor can point at when something stops a save.
+enum EditorField: Hashable {
+    case draft(DraftField)
+    case sshFile, sshPassphrase
 }
 
-struct FormIssue: Equatable {
-    let field: FormField
+struct EditorIssue: Equatable {
+    let field: EditorField
     let message: String
 }
