@@ -859,14 +859,10 @@ struct ItemEditorView: View {
                 return
             }
             let passphrase = sshPassphrase.isEmpty ? nil : sshPassphrase
-            result = await model.addSSHKey(name: trimmed) {
-                try await $0.sshImport(name: trimmed, key: text, passphrase: passphrase)
-            }
+            result = await model.importSSHKey(name: trimmed, key: text, passphrase: passphrase)
         } else {
             let comment = sshComment.trimmingCharacters(in: .whitespaces)
-            result = await model.addSSHKey(name: trimmed) {
-                try await $0.sshGenerate(name: trimmed, comment: comment.isEmpty ? nil : comment)
-            }
+            result = (await model.generateSSHKey(name: trimmed, comment: comment.isEmpty ? nil : comment), false)
         }
         if result.needsPassphrase {
             // Ask for it rather than showing an error.

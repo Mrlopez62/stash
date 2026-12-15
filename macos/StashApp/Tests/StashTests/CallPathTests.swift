@@ -1,0 +1,273 @@
+import Foundation
+import Testing
+@testable import Stash
+
+/// A backend that answers each request from a script: errors first, in
+/// order, then success. It records the password each request came with.
+final class ScriptedBackend: VaultBackend {
+    /// Errors to throw, per method, before it succeeds.
+    var script: [String: [BackendError]] = [:]
+    /// Each request as `method` or `method(password)`.
+    private(set) var sent: [String] = []
+
+    static let locked = BackendError(code: -32001, message: "stash is locked")
+    static let cancelled = BackendError(code: -32004, message: "Touch ID was cancelled")
+    static let wrongPassword = BackendError(code: -32003, message: "wrong password")
+    static let needsPassword = BackendError(code: -32008, message: "needs the master password")
+    static let failed = BackendError(code: -32000, message: "it broke")
+
+    let items: [ItemSummary] = [
+        .init(name: "github", kind: .login, username: "octocat", url: nil, hasOtp: true, updated: 0),
+        .init(name: "cards/visa", kind: .card, username: nil, url: nil, hasOtp: false, updated: 0),
+    ]
+
+    private func answer(_ method: String, password: String? = nil) throws {
+        sent.append(password.map { "\(method)(\($0))" } ?? method)
+        if var errors = script[method], !errors.isEmpty {
+            let next = errors.removeFirst()
+            script[method] = errors
+            throw next
+        }
+    }
+
+    func status() async throws -> VaultStatus {
+        .init(version: "test", vaultPath: "/tmp/vault.db", vaultExists: true, locked: false,
+              touchIdAvailable: false, touchIdEnabled: false, needsUpgrade: false)
+    }
+    func createVault(password: String) async throws { try answer("create_vault") }
+    func unlock(password: String) async throws { try answer("unlock") }
+    func unlockWithTouchID() async throws { try answer("unlock_touch_id") }
+    func lock() async throws { try answer("lock") }
+    func list() async throws -> [ItemSummary] { try answer("list"); return items }
+    func item(_ name: String) async throws -> ItemDetail {
+        try answer("item")
+        let kind = items.first { $0.name == name }?.kind ?? .login
+        return ItemDetail(name: name, kind: kind, subtitle: nil, card: nil,
+                          fields: [.init(label: kind == .card ? "cvv" : "password", kind: .concealed, value: nil)],
+                          hasNotes: false, binary: false, created: 0, updated: 0)
+    }
+    func reveal(_ name: String, field: String, password: String?) async throws -> String {
+        try answer("reveal", password: password)
+        return "secret"
+    }
+    func otp(_ name: String) async throws -> OTPCode { try answer("otp"); return .init(code: "123456", remaining: 20, period: 30) }
+    func otpLink(_ name: String) async throws -> OTPLink { try answer("otp_uri"); return .init(uri: "otpauth://", issuer: "x", account: "y") }
+    func save(_ request: SaveRequest, password: String?) async throws { try answer("save", password: password) }
+    func edit(_ request: EditRequest, password: String?) async throws { try answer("edit", password: password) }
+    func delete(_ name: String) async throws { try answer("delete") }
+    func generate(length: Int, symbols: Bool) async throws -> String { try answer("generate"); return "pw" }
+    func enableTouchID(password: String) async throws { try answer("enable_touch_id") }
+    func sshGenerate(name: String, comment: String?, password: String?) async throws -> SSHKeyInfo {
+        try answer("ssh_generate", password: password)
+        return .init(publicKey: "ssh-ed25519 AAAA", fingerprint: "SHA256:x")
+    }
+    func sshImport(name: String, key: String, passphrase: String?, password: String?) async throws -> SSHKeyInfo {
+        try answer("ssh_import", password: password)
+        return .init(publicKey: "ssh-ed25519 AAAA", fingerprint: "SHA256:x")
+    }
+    func importPreview(path: String) async throws -> ImportPreview {
+        try answer("import_preview")
+        return .init(format: "test", entries: [], skipped: [])
+    }
+    func importItems(path: String, indices: [Int], names: [String], password: String?) async throws -> ImportResult {
+        try answer("import", password: password)
+        return .init(added: [], same: 0, renamed: [], failed: [])
+    }
+}
+
+/// Every request a view makes goes through `AppModel`'s one call path: these
+/// check its handling of a locked vault, a cancelled Touch ID, and the
+/// master password, through the model's own methods.
+@MainActor
+struct CallPathTests {
+    let backend = ScriptedBackend()
+    let model: AppModel
+
+    init() {
+        model = AppModel(backend: backend)
+    }
+
+    /// An unlocked model looking at the card.
+    func opened() async -> AppModel {
+        await model.reload()
+        await model.select("cards/visa")
+        return model
+    }
+
+    /// Wait for the call path to open its password prompt.
+    func prompt() async -> AppModel.PasswordPrompt? {
+        for _ in 0..<1000 {
+            if let p = model.passwordPrompt { return p }
+            await Task.yield()
+        }
+        Issue.record("no password prompt")
+        return nil
+    }
+
+    /// Wait for the prompt to say the last password was wrong.
+    func wrongPrompt() async -> AppModel.PasswordPrompt? {
+        for _ in 0..<1000 {
+            if let p = model.passwordPrompt, p.wrong { return p }
+            await Task.yield()
+        }
+        return nil
+    }
+
+    @Test func aLockedAnswerClearsEverythingAndShowsTheLockScreen() async {
+        let model = await opened()
+        model.editor = .new(.login)
+        model.importFile = ImportFile(url: URL(fileURLWithPath: "/tmp/export.csv"))
+        backend.script["reveal"] = [ScriptedBackend.locked]
+
+        #expect(await model.reveal("cvv") == nil)
+        guard case .locked = model.screen else { Issue.record("not locked: \(model.screen)"); return }
+        #expect(model.items.isEmpty)
+        #expect(model.detail == nil && model.selection == nil)
+        #expect(model.editor == nil && model.importFile == nil)
+        #expect(model.error == nil)
+    }
+
+    @Test func quickAccessFollowsTheSameLockPolicy() async {
+        await model.reload()
+        backend.script["otp"] = [ScriptedBackend.locked]
+
+        #expect(await model.copyOTP(for: model.items[0]) == false)
+        guard case .locked = model.screen else { Issue.record("not locked: \(model.screen)"); return }
+        #expect(model.items.isEmpty)
+    }
+
+    @Test func aCancelledTouchIDIsSilent() async {
+        let model = await opened()
+        backend.script["reveal"] = [ScriptedBackend.cancelled]
+
+        #expect(await model.reveal("cvv") == nil)
+        #expect(model.failures.isEmpty)
+        #expect(model.passwordPrompt == nil)
+    }
+
+    @Test func aFailureShowsOnlyWhereTheRequestStarted() async {
+        await model.reload()
+        backend.script["otp"] = [ScriptedBackend.failed]
+
+        #expect(await model.copyOTP(for: model.items[0]) == false)
+        #expect(model.failures[.quickAccess] == "it broke")
+        #expect(model.error == nil)
+    }
+
+    @Test func needsPasswordAsksNamingTheRequestAndResendsIt() async {
+        let model = await opened()
+        backend.script["reveal"] = [ScriptedBackend.needsPassword]
+
+        async let value = model.reveal("cvv")
+        let asked = await prompt()
+        #expect(asked?.place == .window)
+        #expect(asked?.purpose == "Show the cvv of cards/visa")
+        #expect(asked?.wrong == false)
+        model.answerPassword("hunter2")
+
+        #expect(await value == "secret")
+        #expect(backend.sent.suffix(2) == ["reveal", "reveal(hunter2)"])
+        #expect(model.passwordPrompt == nil)
+        #expect(model.failures.isEmpty)
+    }
+
+    @Test func aWrongPasswordKeepsThePromptOpen() async {
+        let model = await opened()
+        backend.script["save"] = [ScriptedBackend.needsPassword, ScriptedBackend.wrongPassword]
+        let card = SaveRequest(name: "cards/amex", kind: .card, fields: [], notes: "")
+
+        async let saved = model.save(card)
+        let first = await prompt()
+        #expect(first?.purpose == "Save cards/amex")
+        model.answerPassword("wrong")
+        let second = await wrongPrompt()
+        #expect(second?.id == first?.id)
+        model.answerPassword("right")
+
+        #expect(await saved)
+        #expect(backend.sent.filter { $0.hasPrefix("save") } == ["save", "save(wrong)", "save(right)"])
+        #expect(model.failures.isEmpty)
+    }
+
+    @Test func cancellingThePromptIsSilent() async {
+        let model = await opened()
+        backend.script["edit"] = [ScriptedBackend.needsPassword]
+
+        async let saved = model.edit(EditRequest(name: "cards/visa", rename: "cards/old", changes: []))
+        _ = await prompt()
+        model.answerPassword(nil)
+
+        #expect(await saved == false)
+        #expect(backend.sent.filter { $0.hasPrefix("edit") } == ["edit"])
+        #expect(model.failures.isEmpty)
+        #expect(model.passwordPrompt == nil)
+    }
+
+    @Test func thePasswordIsNeverKept() async {
+        let model = await opened()
+        backend.script["reveal"] = [ScriptedBackend.needsPassword]
+
+        async let first = model.reveal("cvv")
+        _ = await prompt()
+        model.answerPassword("hunter2")
+        _ = await first
+
+        // The next request goes without it, and asks again.
+        backend.script["reveal"] = [ScriptedBackend.needsPassword]
+        async let second = model.reveal("cvv")
+        _ = await prompt()
+        model.answerPassword("hunter2")
+        _ = await second
+
+        #expect(backend.sent.filter { $0.hasPrefix("reveal") } == ["reveal", "reveal(hunter2)", "reveal", "reveal(hunter2)"])
+    }
+
+    @Test func lockingClosesAnOpenPrompt() async {
+        let model = await opened()
+        backend.script["ssh_generate"] = [ScriptedBackend.needsPassword]
+
+        async let made = model.generateSSHKey(name: "ssh/new", comment: nil)
+        let asked = await prompt()
+        #expect(asked?.purpose == "Add the SSH key ssh/new")
+        await model.lock()
+
+        #expect(await made == false)
+        #expect(model.passwordPrompt == nil)
+        guard case .locked = model.screen else { Issue.record("not locked: \(model.screen)"); return }
+    }
+
+    @Test func quickAccessAsksInItsOwnPlace() async {
+        await model.reload()
+        backend.script["reveal"] = [ScriptedBackend.needsPassword]
+
+        async let copied = model.copyPrimary(model.items[1])
+        let asked = await prompt()
+        #expect(asked?.place == .quickAccess)
+        #expect(asked?.purpose == "Show the cvv of cards/visa")
+        model.answerPassword(nil)
+        #expect(await copied == false)
+    }
+
+    @Test func importAsksForThePasswordToo() async {
+        backend.script["import"] = [ScriptedBackend.needsPassword]
+        let card = ImportPreview.Entry(index: 0, title: "Visa", name: "cards/visa", kind: .card, username: nil,
+                                       website: nil, subtitle: nil, warnings: [])
+
+        async let result = model.importItems(path: "/tmp/export.csv", entries: [card])
+        let asked = await prompt()
+        #expect(asked?.purpose == "Import 1 payment card")
+        model.answerPassword("hunter2")
+
+        #expect(await result != nil)
+        #expect(backend.sent.filter { $0.hasPrefix("import") } == ["import", "import(hunter2)"])
+    }
+
+    @Test func aWrongPasswordForSettingsStaysInSettings() async {
+        backend.script["enable_touch_id"] = [ScriptedBackend.wrongPassword]
+
+        #expect(await model.enableTouchID(password: "nope") == false)
+        #expect(model.failures[.settings] == "wrong password")
+        #expect(model.passwordPrompt == nil)
+        #expect(model.error == nil)
+    }
+}

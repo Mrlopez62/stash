@@ -11,7 +11,6 @@ final class AppModel: ObservableObject {
     @Published var selection: ItemSummary.ID?
     @Published var detail: ItemDetail?
     @Published var search = ""
-    @Published var error: String?
     @Published var busy = false
     /// A value briefly shown after "Copy", for the toast.
     @Published var toast: String?
@@ -24,7 +23,8 @@ final class AppModel: ObservableObject {
     /// with Touch ID": asking again right away would make locking pointless.
     var offerTouchIDOnShow = true
 
-    let backend: VaultBackend?
+    /// Only the call path below talks to it.
+    private let backend: VaultBackend?
 
     init(backend: VaultBackend?) {
         self.backend = backend
@@ -114,25 +114,110 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func run(_ work: () async throws -> Void) async {
+    // MARK: - The call path
+
+    /// Where a request started: its password prompt and its error show
+    /// there and nowhere else.
+    enum Place: Hashable { case window, quickAccess, settings }
+
+    /// The master password prompt for one request to a sensitive item: an
+    /// Approval, so it names the request. Answer with `answerPassword`.
+    struct PasswordPrompt: Identifiable {
+        /// The same for every ask of one request, so a wrong password
+        /// updates the open prompt rather than opening another.
+        let id: UUID
+        let place: Place
+        /// What the password is for, such as "Show the cvv of cards/visa".
+        let purpose: String
+        /// The last password typed for this request was wrong.
+        let wrong: Bool
+    }
+
+    /// The open password prompt, if any.
+    @Published private(set) var passwordPrompt: PasswordPrompt?
+    private var passwordAnswer: CheckedContinuation<String?, Never>?
+
+    /// The last failure in each place.
+    @Published var failures: [Place: String] = [:]
+
+    /// The main window's failure: the vault, editor, import sheet, and lock
+    /// screen show this one.
+    var error: String? {
+        get { failures[.window] }
+        set { failures[.window] = newValue }
+    }
+
+    private var calls = 0
+
+    /// Every request a view makes goes through here. `nil` means there's
+    /// nothing to show for it: the vault was locked (the lock screen is up),
+    /// the user cancelled Touch ID or the password prompt, or it failed and
+    /// `failures[place]` says why. Where the backend needs the master
+    /// password, this asks for it in `place`, naming `purpose`, and runs
+    /// `request` again with it; the password is used for that request only.
+    private func call<T>(
+        _ place: Place = .window,
+        _ purpose: String = "Continue",
+        do request: (VaultBackend, _ password: String?) async throws -> T
+    ) async -> T? {
+        guard let backend else { return nil }
+        calls += 1
         busy = true
-        defer { busy = false }
-        do {
-            error = nil
-            try await work()
-        } catch let e as BackendError where e.isLocked {
-            becameLocked()
-        } catch let e as BackendError where e.isCancelled {
-            // The user dismissed Touch ID: not an error worth shouting about.
-        } catch {
-            self.error = error.localizedDescription
+        defer {
+            calls -= 1
+            busy = calls > 0
+        }
+        failures[place] = nil
+        var password: String?
+        let promptID = UUID()
+        while true {
+            do {
+                return try await request(backend, password)
+            } catch let e as BackendError where e.isLocked {
+                becameLocked()
+                return nil
+            } catch let e as BackendError where e.isCancelled {
+                // The user dismissed Touch ID: not an error worth shouting about.
+                return nil
+            } catch let e as BackendError where e.needsPassword || (e.isWrongPassword && password != nil) {
+                guard let typed = await askPassword(promptID, place, purpose, wrong: e.isWrongPassword) else { return nil }
+                password = typed
+            } catch {
+                failures[place] = error.localizedDescription
+                return nil
+            }
         }
     }
 
+    private func askPassword(_ id: UUID, _ place: Place, _ purpose: String, wrong: Bool) async -> String? {
+        cancelPasswordPrompt()
+        return await withCheckedContinuation { continuation in
+            passwordAnswer = continuation
+            passwordPrompt = PasswordPrompt(id: id, place: place, purpose: purpose, wrong: wrong)
+        }
+    }
+
+    /// The password typed into the prompt, or `nil` for Cancel.
+    func answerPassword(_ password: String?) {
+        let answer = passwordAnswer
+        passwordAnswer = nil
+        passwordPrompt = nil
+        answer?.resume(returning: password.flatMap { $0.isEmpty ? nil : $0 })
+    }
+
+    func cancelPasswordPrompt() {
+        if passwordAnswer != nil { answerPassword(nil) }
+    }
+
+    /// One lock policy, wherever it's found: nothing from the vault stays
+    /// on screen or in memory.
     private func becameLocked() {
         items = []
         detail = nil
         selection = nil
+        editor = nil
+        importFile = nil
+        cancelPasswordPrompt()
         screen = .locked
     }
 
@@ -143,43 +228,44 @@ final class AppModel: ObservableObject {
     }
 
     func createVault(password: String) async {
-        await run {
-            try await backend?.createVault(password: password)
-            await didUnlock()
-        }
+        guard await call(do: { b, _ in try await b.createVault(password: password) }) != nil else { return }
+        await didUnlock()
     }
 
     func unlock(password: String) async {
-        await run {
-            try await backend?.unlock(password: password)
-            await didUnlock()
-        }
+        guard await call(do: { b, _ in try await b.unlock(password: password) }) != nil else { return }
+        await didUnlock()
     }
 
-    func unlockWithTouchID() async {
-        await run {
-            try await backend?.unlockWithTouchID()
-            await didUnlock()
-        }
+    func unlockWithTouchID(from place: Place = .window) async {
+        guard await call(place, "Unlock", do: { b, _ in try await b.unlockWithTouchID() }) != nil else { return }
+        await didUnlock()
     }
 
     func lock() async {
-        await run {
-            try await backend?.lock()
-            becameLocked()
+        guard await call(do: { b, _ in try await b.lock() }) != nil else { return }
+        becameLocked()
+    }
+
+    /// Turn on Touch ID unlock, from Settings. False if it didn't work
+    /// (`failures[.settings]` says why).
+    func enableTouchID(password: String) async -> Bool {
+        guard await call(.settings, do: { b, _ in try await b.enableTouchID(password: password) }) != nil else {
+            return false
         }
+        status = try? await backend?.status()
+        return true
     }
 
     // MARK: - Items
 
     func reload() async {
-        await run {
-            items = try await backend?.list() ?? []
-            if let selection, items.contains(where: { $0.id == selection }) {
-                await select(selection)
-            } else {
-                detail = nil
-            }
+        guard let list = await call(do: { b, _ in try await b.list() }) else { return }
+        items = list
+        if let selection, items.contains(where: { $0.id == selection }) {
+            await select(selection)
+        } else {
+            detail = nil
         }
     }
 
@@ -189,28 +275,28 @@ final class AppModel: ObservableObject {
             detail = nil
             return
         }
-        await run { detail = try await backend?.item(name) }
+        if let item = await call(do: { b, _ in try await b.item(name) }) { detail = item }
     }
 
     func reveal(_ field: String) async -> String? {
         guard let name = detail?.name else { return nil }
-        var value: String?
-        await run { value = try await backend?.reveal(name, field: field) }
-        return value
+        return await reveal(name, field: field, from: .window)
+    }
+
+    private func reveal(_ name: String, field: String, from place: Place) async -> String? {
+        return await call(place, "Show the \(field) of \(name)") { b, password in
+            try await b.reveal(name, field: field, password: password)
+        }
     }
 
     func otp() async -> OTPCode? {
         guard let name = detail?.name else { return nil }
-        var code: OTPCode?
-        await run { code = try await backend?.otp(name) }
-        return code
+        return await call { b, _ in try await b.otp(name) }
     }
 
     func otpLink() async -> OTPLink? {
         guard let name = detail?.name else { return nil }
-        var link: OTPLink?
-        await run { link = try await backend?.otpLink(name) }
-        return link
+        return await call { b, _ in try await b.otpLink(name) }
     }
 
     func copySecret(_ field: String, label: String) async {
@@ -245,57 +331,65 @@ final class AppModel: ObservableObject {
     }
 
     func save(_ request: SaveRequest) async -> Bool {
-        var ok = false
-        await run {
-            try await backend?.save(request)
-            ok = true
-            await reload()
-            showCreated(request.name)
-            await select(request.name)
-        }
-        return ok
+        guard await call(.window, "Save \(request.name)", do: { b, password in
+            try await b.save(request, password: password)
+        }) != nil else { return false }
+        await reload()
+        showCreated(request.name)
+        await select(request.name)
+        return true
     }
 
     func edit(_ request: EditRequest) async -> Bool {
         if request.isEmpty { return true }
-        var ok = false
-        await run {
-            try await backend?.edit(request)
-            ok = true
-            await reload()
-            await select(request.newName)
-        }
-        return ok
+        guard await call(.window, "Save changes to \(request.name)", do: { b, password in
+            try await b.edit(request, password: password)
+        }) != nil else { return false }
+        await reload()
+        await select(request.newName)
+        return true
     }
 
     func delete(_ name: String) async {
-        await run {
-            try await backend?.delete(name)
-            selection = nil
-            detail = nil
-            await reload()
+        guard await call(do: { b, _ in try await b.delete(name) }) != nil else { return }
+        selection = nil
+        detail = nil
+        await reload()
+    }
+
+    /// Make a new SSH key, then show it. False on failure.
+    func generateSSHKey(name: String, comment: String?) async -> Bool {
+        await addSSHKey(name: name) { b, password in
+            try await b.sshGenerate(name: name, comment: comment, password: password)
+        }.ok
+    }
+
+    /// Import an SSH private key, then show it. `needsPassphrase` is set when
+    /// the key file needs its passphrase.
+    func importSSHKey(name: String, key: String, passphrase: String?) async -> (ok: Bool, needsPassphrase: Bool) {
+        await addSSHKey(name: name) { b, password in
+            try await b.sshImport(name: name, key: key, passphrase: passphrase, password: password)
         }
     }
 
-    /// Make or import an SSH key, then show it. Returns false on failure;
-    /// `needsPassphrase` is set when an imported file needs one.
-    func addSSHKey(name: String, make: (VaultBackend) async throws -> SSHKeyInfo) async -> (ok: Bool, needsPassphrase: Bool) {
-        var ok = false
+    private func addSSHKey(
+        name: String, _ make: (VaultBackend, String?) async throws -> SSHKeyInfo
+    ) async -> (ok: Bool, needsPassphrase: Bool) {
         var needsPassphrase = false
-        await run {
-            guard let backend else { return }
+        let made = await call(.window, "Add the SSH key \(name)") { b, password in
             do {
-                _ = try await make(backend)
+                return try await make(b, password)
             } catch let e as BackendError where e.needsPassphrase {
+                // A question about the key file, not the vault.
                 needsPassphrase = true
                 throw e
             }
-            ok = true
-            await reload()
-            showCreated(name)
-            await select(name)
         }
-        return (ok, needsPassphrase)
+        guard made != nil else { return (false, needsPassphrase) }
+        await reload()
+        showCreated(name)
+        await select(name)
+        return (true, false)
     }
 
     /// After creating an item, make sure the list shows it. If the view
@@ -316,29 +410,56 @@ final class AppModel: ObservableObject {
         if let movedTo { flash("Saved to \(movedTo)") }
     }
 
+    /// What an export file holds, for the import sheet to show.
+    func importPreview(path: String) async -> ImportPreview? {
+        await call { b, _ in try await b.importPreview(path: path) }
+    }
+
     /// Import the chosen entries of an export file, then show the vault
     /// with them. `nil` on failure (`error` says why) or a cancelled
-    /// Touch ID prompt.
+    /// Touch ID or password prompt.
     func importItems(path: String, entries: [ImportPreview.Entry]) async -> ImportResult? {
-        var result: ImportResult?
-        await run {
-            result = try await backend?.importItems(
-                path: path, indices: entries.map(\.index), names: entries.map(\.name))
-            await reload()
-            // A category, folder, or search could hide what came in: show
-            // everything instead.
-            if let result, !result.added.isEmpty, filter != .all || !search.isEmpty {
-                filter = .all
-                search = ""
-            }
+        let what = [ItemKind](entries.map(\.kind)).summary
+        guard let result = await call(.window, "Import \(what)", do: { b, password in
+            try await b.importItems(path: path, indices: entries.map(\.index),
+                                    names: entries.map(\.name), password: password)
+        }) else { return nil }
+        await reload()
+        // A category, folder, or search could hide what came in: show
+        // everything instead.
+        if !result.added.isEmpty, filter != .all || !search.isEmpty {
+            filter = .all
+            search = ""
         }
         return result
     }
 
     func generate(length: Int, symbols: Bool) async -> String? {
-        var pw: String?
-        await run { pw = try await backend?.generate(length: length, symbols: symbols) }
-        return pw
+        await call { b, _ in try await b.generate(length: length, symbols: symbols) }
+    }
+
+    // MARK: - Quick Access
+
+    /// Copy an item's main value without opening it.
+    func copyPrimary(_ item: ItemSummary) async -> Bool {
+        guard let detail = await call(.quickAccess, do: { b, _ in try await b.item(item.name) }) else { return false }
+        // An SSH key's useful half is public: copy that, never the private key.
+        if detail.kind == .ssh {
+            guard let key = detail.fields.first(where: { $0.label == "public key" })?.value else { return false }
+            Clipboard.copy(key)
+            return true
+        }
+        let field = detail.fields.first(where: { $0.kind == .concealed })?.label
+            ?? (detail.hasNotes ? "notes" : nil)
+        guard let field, let value = await reveal(item.name, field: field, from: .quickAccess) else { return false }
+        Clipboard.copySecret(value)
+        return true
+    }
+
+    func copyOTP(for item: ItemSummary) async -> Bool {
+        guard let code = await call(.quickAccess, do: { b, _ in try await b.otp(item.name) }) else { return false }
+        Clipboard.copySecret(code.code)
+        return true
     }
 }
 
@@ -372,15 +493,19 @@ final class MockBackend: VaultBackend {
 
     /// Snapshots of the lock screen stay locked (Touch ID "cancelled").
     let stayLocked: Bool
+    /// Touch ID isn't set up: cards, bank accounts, and SSH keys need the
+    /// master password, as from the real backend.
+    let noTouchID: Bool
 
-    init(locked: Bool) {
+    init(locked: Bool, noTouchID: Bool = false) {
         self.locked = locked
         stayLocked = locked
+        self.noTouchID = noTouchID
     }
 
     func status() async throws -> VaultStatus {
         .init(version: "0.7.0", vaultPath: "~/.stash/vault.db", vaultExists: true, locked: locked,
-              touchIdAvailable: true, touchIdEnabled: true, needsUpgrade: false)
+              touchIdAvailable: true, touchIdEnabled: !noTouchID, needsUpgrade: false)
     }
     func createVault(password: String) async throws {}
     func unlock(password: String) async throws { locked = false }
@@ -440,7 +565,14 @@ final class MockBackend: VaultBackend {
                      hasNotes: summary.kind == .login || summary.kind == .note, binary: false,
                      created: summary.updated, updated: summary.updated)
     }
-    func reveal(_ name: String, field: String) async throws -> String {
+    func reveal(_ name: String, field: String, password: String?) async throws -> String {
+        let detail = try await item(name)
+        guard field == "notes" || detail.fields.contains(where: { $0.label == field }) else {
+            throw BackendError(code: -32000, message: "“\(name)” has no field “\(field)”")
+        }
+        if noTouchID && password == nil && [.card, .bank, .ssh].contains(detail.kind) {
+            throw BackendError(code: -32008, message: "Cards, bank accounts, and SSH keys need Touch ID or your master password.")
+        }
         if ItemText.isRecoveryCodes(field) { return "4f9c2-81bd7\na03e6-5c1f8\n77d2b-e940a" }
         return field == "cvv" ? (name.contains("amex") ? "4321" : "123") : "correct-horse-battery"
     }
@@ -448,7 +580,7 @@ final class MockBackend: VaultBackend {
     func otpLink(_ name: String) async throws -> OTPLink {
         .init(uri: "otpauth://totp/\(name):octocat?secret=JBSWY3DPEHPK3PXP&issuer=\(name)", issuer: name, account: "octocat")
     }
-    func save(_ request: SaveRequest) async throws {
+    func save(_ request: SaveRequest, password: String?) async throws {
         // Enough for the app's flows to work on sample data.
         let value = { (label: String) in request.fields.first { $0.label == label }?.value ?? nil }
         let summary = ItemSummary(name: request.name, kind: request.kind, username: value("username"),
@@ -456,7 +588,7 @@ final class MockBackend: VaultBackend {
         items.removeAll { $0.name == request.name }
         items.append(summary)
     }
-    func edit(_ request: EditRequest) async throws {
+    func edit(_ request: EditRequest, password: String?) async throws {
         guard let i = items.firstIndex(where: { $0.name == request.name }) else {
             throw BackendError(code: -32002, message: "\(request.name) isn't in the vault")
         }
@@ -475,7 +607,7 @@ final class MockBackend: VaultBackend {
     func delete(_ name: String) async throws {}
     func generate(length: Int, symbols: Bool) async throws -> String { "q7#Vd!xP2m@Kz9&Lw4$Rt8" }
     func enableTouchID(password: String) async throws {}
-    func sshGenerate(name: String, comment: String?) async throws -> SSHKeyInfo {
+    func sshGenerate(name: String, comment: String?, password: String?) async throws -> SSHKeyInfo {
         if !items.contains(where: { $0.name == name }) {
             items.append(.init(name: name, kind: .ssh, username: nil, url: nil, hasOtp: false,
                                updated: Int(Date().timeIntervalSince1970)))
@@ -498,7 +630,7 @@ final class MockBackend: VaultBackend {
                   website: nil, subtitle: nil, warnings: []),
         ], skipped: [.init(title: "Old card", why: "that card number doesn't pass its checksum (a typo?)")])
     }
-    func importItems(path: String, indices: [Int], names: [String]) async throws -> ImportResult {
+    func importItems(path: String, indices: [Int], names: [String], password: String?) async throws -> ImportResult {
         let preview = try await importPreview(path: path)
         let chosen = preview.entries.filter { indices.contains($0.index) }
         for e in chosen where !items.contains(where: { $0.name == e.name }) {
@@ -507,7 +639,7 @@ final class MockBackend: VaultBackend {
         }
         return .init(added: chosen.map(\.kind), same: 0, renamed: [], failed: [])
     }
-    func sshImport(name: String, key: String, passphrase: String?) async throws -> SSHKeyInfo {
-        try await sshGenerate(name: name, comment: nil)
+    func sshImport(name: String, key: String, passphrase: String?, password: String?) async throws -> SSHKeyInfo {
+        try await sshGenerate(name: name, comment: nil, password: password)
     }
 }

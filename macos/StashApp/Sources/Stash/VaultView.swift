@@ -50,14 +50,30 @@ struct VaultView: View {
         }
         .background(Color.canvas)
         .animation(.easeOut(duration: 0.18), value: model.detail?.name)
-        .sheet(item: $model.importFile) { ImportView(file: $0) }
+        // The password prompt sits over whatever is in front: the vault, or
+        // the editor or import sheet.
+        .passwordPromptSheet(model, inFront: model.importFile == nil && model.editor == nil)
+        .sheet(item: $model.importFile) { ImportView(file: $0).passwordPromptSheet(model) }
         .sheet(item: $model.editor) { target in
-            if case .choose(let suggested) = target {
-                NewItemFlow(suggested: suggested)
-            } else {
-                ItemEditorView(target: target)
+            Group {
+                if case .choose(let suggested) = target {
+                    NewItemFlow(suggested: suggested)
+                } else {
+                    ItemEditorView(target: target)
+                }
+            }
+            .passwordPromptSheet(model)
+        }
+        // The editor and import sheet show their own failures.
+        .overlay(alignment: .bottom) {
+            if let error = model.error, model.editor == nil, model.importFile == nil {
+                ErrorBanner(text: error) { model.error = nil }
+                    .padding(.bottom, model.toast == nil ? 24 : 72)
+                    .padding(.horizontal, 24)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .animation(.easeOut(duration: 0.2), value: model.error)
         .overlay(alignment: .bottom) {
             if let toast = model.toast {
                 Toast(text: toast)
