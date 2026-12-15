@@ -14,6 +14,7 @@ pub mod payment;
 pub mod reference;
 pub mod site;
 pub mod ssh;
+pub mod summary;
 mod vault;
 
 pub use crypto::KdfParams;
@@ -21,6 +22,6 @@ pub use edit::{Change, Edit};
 pub use error::Error;
 pub use item::{Field, FieldKind, Item, Kind};
 pub use name::validate_name;
-pub use vault::{AuditPublicKey, Vault, audit_hybrid_seed};
+pub use vault::{AuditPublicKey, Listing, Vault, audit_hybrid_seed};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

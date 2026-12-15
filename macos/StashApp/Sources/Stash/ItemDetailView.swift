@@ -147,10 +147,8 @@ struct InspectorView: View {
     /// Card and account numbers show their last four while hidden, the way
     /// a statement does.
     private func maskedPreview(for field: FieldInfo) -> String? {
-        guard detail.kind.isPayment, ["number", "account number", "iban"].contains(field.label) else { return nil }
-        if field.label == "number", let last4 = detail.card?.last4 { return "•••• •••• •••• \(last4)" }
-        // "Chase · Checking •••• 6789" → "6789"
-        return detail.subtitle?.split(separator: " ").last.map { "•••• \($0)" }
+        guard detail.kind.isPayment, let last4 = detail.last4?[field.label] else { return nil }
+        return field.label == "number" ? "•••• •••• •••• \(last4)" : "•••• \(last4)"
     }
 
     /// The icon already shows the kind, so only the folder needs saying.
