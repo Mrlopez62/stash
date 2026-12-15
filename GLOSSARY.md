@@ -23,3 +23,15 @@ _Avoid_: Sensitive field, concealed field
 **Sensitive item**:
 A card, bank account, or SSH key. Its hidden values are sealed under a second key, which takes a fresh Touch ID or the master password each time.
 _Avoid_: Payment item, protected item
+
+**Unlock**:
+Opening the vault, with Touch ID, the master password, or a session. An unlock lasts until the vault sits unused for a while or is locked.
+_Avoid_: Open, log in
+
+**Approval**:
+A fresh Touch ID or master password, on a prompt that names the request it's for. An unlock counts as an approval only if its prompt named that request; a session never does.
+_Avoid_: Confirm, consent, gate
+
+**Session**:
+A shell's unlock, kept for a while by a background helper so later commands in that shell don't ask again.
+_Avoid_: Login, cache

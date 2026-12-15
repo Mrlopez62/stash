@@ -22,15 +22,16 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use stash_core::crypto::SecretKey;
 use stash_core::ssh::{self, Reader, SignPurpose};
 use stash_core::{Kind, Vault};
 use zeroize::Zeroizing;
 
-use crate::{audit, procinfo, touchid};
+use crate::audit;
+use crate::procinfo;
+use crate::unlock::{Guard, Needs, Password, Policy, Prompt, Refusal};
 
 const REQUEST_IDENTITIES: u8 = 11;
 const IDENTITIES_ANSWER: u8 = 12;
@@ -48,80 +49,18 @@ pub fn default_socket() -> Result<PathBuf> {
     Ok(home.join(".stash").join("ssh-agent.sock"))
 }
 
-/// How the agent unlocks the vault and approves signatures. Touch ID in
-/// real use; tests substitute their own.
-pub trait Gate: Send {
-    /// Unlock the vault, asking the user. Counts as approving `reason`.
-    fn unlock(&mut self, vault: &Path, reason: &str) -> Result<Vault, String>;
-    /// A fresh approval that recovers the sensitive key, for one
-    /// signature: the fingerprint is what decrypts the private key.
-    fn sensitive(&mut self, vault: &Path, reason: &str) -> Result<SecretKey, String>;
-    /// Whether an unlock asked the user (Touch ID), so it can count as
-    /// approving the signature it was for. A password from the environment
-    /// asked nobody.
-    fn unlock_approves(&self) -> bool {
-        true
-    }
-}
-
-pub struct TouchIdGate {
-    /// Off only for headless use with STASH_PASSWORD (`--no-approval`).
-    pub approve: bool,
-}
-
-impl Gate for TouchIdGate {
-    fn unlock(&mut self, vault: &Path, reason: &str) -> Result<Vault, String> {
-        if let Ok(password) = std::env::var(crate::PASSWORD_ENV) {
-            // Headless use still needs a fingerprint per signature (below).
-            let password = Zeroizing::new(password);
-            let opened = Vault::open(vault, password.as_bytes()).map_err(|e| e.to_string())?;
-            crate::after_password_unlock(vault, &opened);
-            return Ok(opened);
-        }
-        let helper = touchid::helper().ok_or("the stash-touchid helper was not found")?;
-        if !touchid::is_enrolled(vault) {
-            return Err("the SSH agent needs Touch ID; run `stash touchid enable`".into());
-        }
-        let keys = touchid::unlock(&helper, vault, reason).map_err(describe)?;
-        let mut opened = Vault::open_with_key(vault, &keys.main).map_err(|e| e.to_string())?;
-        if let Some(sensitive) = &keys.sensitive
-            && opened.is_current()
-        {
-            opened
-                .unlock_sensitive_with_key(sensitive)
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(opened)
-    }
-
-    fn sensitive(&mut self, vault: &Path, reason: &str) -> Result<SecretKey, String> {
-        if !self.approve {
-            // Headless (`--no-approval` needs STASH_PASSWORD).
-            let password = Zeroizing::new(std::env::var(crate::PASSWORD_ENV).unwrap_or_default());
-            let opened = Vault::open(vault, password.as_bytes()).map_err(|e| e.to_string())?;
-            crate::after_password_unlock(vault, &opened);
-            return opened
-                .sensitive_key()
-                .map(|k| Zeroizing::new(*k))
-                .ok_or_else(|| "this vault needs `stash upgrade`".into());
-        }
-        let helper = touchid::helper().ok_or("the stash-touchid helper was not found")?;
-        let keys = touchid::unlock(&helper, vault, reason).map_err(describe)?;
-        keys.sensitive.ok_or_else(|| {
+/// Words for why a signature wasn't approved, for the log.
+fn describe(refusal: &Refusal) -> String {
+    match refusal {
+        Refusal::Declined => "declined".into(),
+        Refusal::Paused => "refused for a few seconds after a declined prompt".into(),
+        Refusal::NotSetUp => "the SSH agent needs Touch ID; run `stash touchid enable`".into(),
+        Refusal::Unavailable(why) => format!("Touch ID unavailable: {why}"),
+        Refusal::OutOfDate => {
             "Touch ID needs updating for this vault: run `stash touchid enable`".into()
-        })
-    }
-
-    fn unlock_approves(&self) -> bool {
-        std::env::var_os(crate::PASSWORD_ENV).is_none()
-    }
-}
-
-fn describe(e: touchid::UnlockError) -> String {
-    match e {
-        touchid::UnlockError::Cancelled => "cancelled".into(),
-        touchid::UnlockError::Unavailable(why) => format!("Touch ID unavailable: {why}"),
-        touchid::UnlockError::Failed(why) => format!("Touch ID failed: {why}"),
+        }
+        Refusal::WrongPassword => stash_core::Error::WrongPassword.to_string(),
+        Refusal::Failed(why) => why.clone(),
     }
 }
 
@@ -132,91 +71,69 @@ struct Listed {
     blob: Vec<u8>,
 }
 
-/// After a declined prompt, signing is refused for this long, so a process
-/// can't keep asking until a prompt gets approved out of habit.
-const DENIAL_COOLDOWN: Duration = Duration::from_secs(10);
+fn name_of(listed: &Option<Vec<Listed>>, blob: &[u8]) -> Option<String> {
+    listed
+        .as_ref()?
+        .iter()
+        .find(|k| k.blob == blob)
+        .map(|k| k.name.clone())
+}
 
-pub struct Agent<G: Gate> {
-    vault_path: PathBuf,
-    audit_log: audit::Log,
-    lock_after: Duration,
-    gate: G,
-    unlocked: Option<(Vault, Instant)>,
+fn relist(listed: &mut Option<Vec<Listed>>, vault: &Vault) {
+    match list(vault) {
+        Ok(keys) => *listed = Some(keys),
+        Err(e) => eprintln!("stash ssh agent: could not list keys: {e}"),
+    }
+}
+
+/// The agent's unlock policy: it locks after `lock_after` without use, and
+/// pauses prompts after a declined one. `no_approval` (headless, with
+/// STASH_PASSWORD) lets the password stand in for each signature's prompt.
+pub fn policy(lock_after: Duration, no_approval: bool) -> Policy {
+    Policy {
+        idle: lock_after,
+        pause_after_decline: true,
+        password: Password::from_env(no_approval),
+    }
+}
+
+pub struct Agent<P: Prompt> {
+    guard: Guard<P>,
     /// Public keys, refreshed whenever the vault is unlocked and kept while
     /// it's locked, so listing never needs a prompt after the first time.
     listed: Option<Vec<Listed>>,
-    last_denial: Option<Instant>,
 }
 
-impl<G: Gate> Agent<G> {
-    pub fn new(vault_path: PathBuf, lock_after: Duration, gate: G) -> Self {
+impl<P: Prompt> Agent<P> {
+    pub fn new(vault_path: PathBuf, policy: Policy, prompt: P) -> Self {
         Self {
-            audit_log: audit::path_for(&vault_path),
-            vault_path,
-            lock_after,
-            gate,
-            unlocked: None,
+            guard: Guard::new(vault_path, policy, prompt),
             listed: None,
-            last_denial: None,
         }
-    }
-
-    /// Forget the vault key once it has gone unused for `lock_after`.
-    fn expire(&mut self) {
-        if self
-            .unlocked
-            .as_ref()
-            .is_some_and(|(_, at)| at.elapsed() >= self.lock_after)
-        {
-            self.unlocked = None;
-        }
-    }
-
-    /// Unlock with a prompt saying `reason`.
-    fn unlock(&mut self, reason: &str) -> Result<(), String> {
-        let vault = self.gate.unlock(&self.vault_path, reason)?;
-        self.audit_log.pin(&vault);
-        self.unlocked = Some((vault, Instant::now()));
-        Ok(())
     }
 
     /// Re-read the key list from the unlocked vault, so keys added since
     /// the last unlock show up.
     fn refresh(&mut self) {
-        if let Some((vault, _)) = &self.unlocked {
-            match list(vault) {
-                Ok(keys) => self.listed = Some(keys),
-                Err(e) => eprintln!("stash ssh agent: could not list keys: {e}"),
-            }
+        if let Some(vault) = self.guard.peek() {
+            relist(&mut self.listed, vault);
         }
     }
 
     fn identities(&mut self, client: &str) -> Vec<Listed> {
-        self.expire();
-        if self.unlocked.is_none() && self.listed.is_none() {
+        if !self.guard.is_unlocked() && self.listed.is_none() {
             let reason = format!("unlock your vault to list SSH keys for {client}");
-            if let Err(why) = self.unlock(&reason) {
-                eprintln!("stash ssh agent: not listing keys: {why}");
+            match self.guard.open(&reason, Needs::default()) {
+                Ok(vault) => relist(&mut self.listed, &vault),
+                Err(why) => eprintln!("stash ssh agent: not listing keys: {}", describe(&why)),
             }
-            // Listing needs only public keys.
-            if let Some((vault, _)) = self.unlocked.as_mut() {
-                vault.lock_sensitive();
-            }
+        } else {
+            self.refresh();
         }
-        self.refresh();
         self.listed.clone().unwrap_or_default()
     }
 
-    fn name_of(&self, blob: &[u8]) -> Option<String> {
-        self.listed
-            .as_ref()?
-            .iter()
-            .find(|k| k.blob == blob)
-            .map(|k| k.name.clone())
-    }
-
     fn sign(&mut self, blob: &[u8], data: &[u8], client: &str) -> Option<Vec<u8>> {
-        self.expire();
         let purpose = SignPurpose::of(data);
         let mut event = audit::Event {
             time: audit::now_rfc3339(),
@@ -229,10 +146,6 @@ impl<G: Gate> Agent<G> {
             detail: None,
         };
         let result = self.approve_and_sign(blob, data, &purpose, client, &mut event);
-        // On every path, signed or not: the sensitive key is gone.
-        if let Some((vault, _)) = self.unlocked.as_mut() {
-            vault.lock_sensitive();
-        }
         if let Err(why) = &result {
             event.outcome = match why {
                 Refused::Denied => "denied",
@@ -241,8 +154,8 @@ impl<G: Gate> Agent<G> {
             }
             .into();
             let why = match why {
-                Refused::Denied => "declined".to_owned(),
-                Refused::Cooldown => "refused for a few seconds after a declined prompt".to_owned(),
+                Refused::Denied => describe(&Refusal::Declined),
+                Refused::Cooldown => describe(&Refusal::Paused),
                 Refused::UnknownKey => "not a stash key".to_owned(),
                 Refused::Failed(why) => why.clone(),
             };
@@ -251,24 +164,18 @@ impl<G: Gate> Agent<G> {
                 event.detail.take().unwrap_or_default()
             ));
         }
-        // Signing (or trying to) resets the idle clock.
-        if let Some((_, at)) = self.unlocked.as_mut() {
-            *at = Instant::now();
-        }
         // Unknown keys are routine (ssh tries keys from other agents too),
         // so only stash keys are logged.
         if !matches!(result, Err(Refused::UnknownKey))
-            && let Err(e) = audit::record(&self.audit_log, &event)
+            && let Err(e) = audit::record(self.guard.audit_log(), &event)
         {
             eprintln!("stash ssh agent: could not write the audit log: {e:#}");
         }
         result.ok()
     }
 
-    /// The approval rule: the prompt the user approves always names this
-    /// signature. A locked vault is unlocked with that prompt (one prompt,
-    /// not two); an unlocked one asks for a fingerprint. An unlock done
-    /// earlier for any other reason, like listing keys, never counts.
+    /// The prompt the user approves always names this signature: by key,
+    /// once the keys have been listed, or as "an SSH key" before that.
     fn approve_and_sign(
         &mut self,
         blob: &[u8],
@@ -277,52 +184,37 @@ impl<G: Gate> Agent<G> {
         client: &str,
         event: &mut audit::Event,
     ) -> Result<Vec<u8>, Refused> {
-        if self
-            .last_denial
-            .is_some_and(|at| at.elapsed() < DENIAL_COOLDOWN)
-        {
-            event.detail = Some(describe_purpose(purpose, self.name_of(blob).as_deref()));
-            event.secrets = self.name_of(blob).into_iter().collect();
-            return Err(Refused::Cooldown);
+        let unlocked = self.guard.is_unlocked();
+        if unlocked {
+            self.refresh();
         }
-        let mut approved = false;
-        if self.unlocked.is_none() {
-            // Only a key we've listed can be named; otherwise "an SSH key".
-            if self.listed.is_some() && self.name_of(blob).is_none() {
-                return Err(Refused::UnknownKey);
-            }
-            let reason = format!(
-                "{}, for {client}",
-                describe_purpose(purpose, self.name_of(blob).as_deref())
-            );
-            event.detail = Some(describe_purpose(purpose, self.name_of(blob).as_deref()));
-            self.unlock(&reason).map_err(|why| self.refusal(why))?;
-            approved = self.gate.unlock_approves();
+        // Only a key we've listed can be named; otherwise "an SSH key".
+        if self.listed.is_some() && name_of(&self.listed, blob).is_none() {
+            return Err(Refused::UnknownKey);
         }
-        self.refresh();
-        let name = self.name_of(blob).ok_or(Refused::UnknownKey)?;
-        let what = describe_purpose(purpose, Some(&name));
-        event.secrets = vec![name.clone()];
+        let what = describe_purpose(purpose, name_of(&self.listed, blob).as_deref());
+        event.secrets = name_of(&self.listed, blob).into_iter().collect();
         event.detail = Some(what.clone());
-        if !approved {
-            let key = self
-                .gate
-                .sensitive(&self.vault_path, &format!("{what}, for {client}"))
-                .map_err(|why| self.refusal(why))?;
-            if let Some((vault, _)) = self.unlocked.as_mut() {
-                vault
-                    .unlock_sensitive_with_key(&key)
-                    .map_err(|e| Refused::Failed(e.to_string()))?;
-            }
-        }
+        let needs = Needs {
+            approval: true,
+            sensitive: true,
+        };
+        let vault = self
+            .guard
+            .open(&format!("{what}, for {client}"), needs)
+            .map_err(|why| match why {
+                Refusal::Declined => Refused::Denied,
+                Refusal::Paused => Refused::Cooldown,
+                other => Refused::Failed(describe(&other)),
+            })?;
+        relist(&mut self.listed, &vault);
+        let name = name_of(&self.listed, blob).ok_or(Refused::UnknownKey)?;
+        event.secrets = vec![name.clone()];
+        event.detail = Some(describe_purpose(purpose, Some(&name)));
         // Read the private key, then forget the sensitive key at once: the
         // next signature needs a fresh fingerprint.
-        let (vault, _) = self
-            .unlocked
-            .as_mut()
-            .ok_or(Refused::Failed("locked".into()))?;
         let item = vault.item(&name);
-        vault.lock_sensitive();
+        drop(vault);
         let item = item.map_err(|e| Refused::Failed(e.to_string()))?;
         let pair = item
             .ssh_key_pair()
@@ -333,15 +225,6 @@ impl<G: Gate> Agent<G> {
             ));
         }
         Ok(pair.sign(data))
-    }
-
-    fn refusal(&mut self, why: String) -> Refused {
-        if why == "cancelled" {
-            self.last_denial = Some(Instant::now());
-            Refused::Denied
-        } else {
-            Refused::Failed(why)
-        }
     }
 
     /// Answer one agent message (its type byte and contents).
@@ -459,7 +342,7 @@ fn client_of(stream: &UnixStream) -> String {
 }
 
 /// Run the agent in the foreground.
-pub fn serve<G: Gate + 'static>(socket: &Path, agent: Agent<G>) -> Result<()> {
+pub fn serve<P: Prompt + 'static>(socket: &Path, agent: Agent<P>) -> Result<()> {
     if UnixStream::connect(socket).is_ok() {
         // Not an error: launchd, or a second shell, found one already
         // running. Exiting successfully keeps launchd from retrying.
@@ -507,7 +390,7 @@ fn bind(socket: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-fn connection<G: Gate>(mut stream: UnixStream, agent: &Mutex<Agent<G>>) -> Result<()> {
+fn connection<P: Prompt>(mut stream: UnixStream, agent: &Mutex<Agent<P>>) -> Result<()> {
     let client = client_of(&stream);
     loop {
         let mut len = [0u8; 4];
@@ -535,41 +418,12 @@ fn connection<G: Gate>(mut stream: UnixStream, agent: &Mutex<Agent<G>>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::unlock::testing::TestPrompt;
     use stash_core::ssh::KeyPair;
     use stash_core::{Item, KdfParams};
     use tempfile::TempDir;
 
-    struct TestGate {
-        unlocks: usize,
-        approvals: usize,
-        allow: bool,
-        /// Every prompt's text, in order.
-        reasons: Vec<String>,
-    }
-
-    impl Gate for &'static Mutex<TestGate> {
-        fn unlock(&mut self, vault: &Path, reason: &str) -> Result<Vault, String> {
-            let mut g = self.lock().unwrap();
-            g.unlocks += 1;
-            g.reasons.push(format!("unlock: {reason}"));
-            if !g.allow {
-                return Err("cancelled".into());
-            }
-            Vault::open(vault, b"pw").map_err(|e| e.to_string())
-        }
-        fn sensitive(&mut self, vault: &Path, reason: &str) -> Result<SecretKey, String> {
-            let mut g = self.lock().unwrap();
-            g.approvals += 1;
-            g.reasons.push(format!("approve: {reason}"));
-            if !g.allow {
-                return Err("cancelled".into());
-            }
-            let full = Vault::open(vault, b"pw").map_err(|e| e.to_string())?;
-            Ok(Zeroizing::new(*full.sensitive_key().unwrap()))
-        }
-    }
-
-    fn setup() -> (TempDir, PathBuf, KeyPair, &'static Mutex<TestGate>) {
+    fn setup() -> (TempDir, PathBuf, KeyPair, TestPrompt) {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("vault.db");
         let mut vault = Vault::create(
@@ -587,18 +441,16 @@ mod tests {
             .put("ssh/github", &Item::ssh_key(&pair), false)
             .unwrap();
         vault.put("token", &Item::secret("x"), false).unwrap();
-        let gate = Box::leak(Box::new(Mutex::new(TestGate {
-            unlocks: 0,
-            approvals: 0,
-            allow: true,
-            reasons: Vec::new(),
-        })));
-        (dir, path, pair, gate)
+        (dir, path, pair, TestPrompt::default())
     }
 
-    fn counts(gate: &Mutex<TestGate>) -> (usize, usize) {
-        let g = gate.lock().unwrap();
-        (g.unlocks, g.approvals)
+    fn agent(path: PathBuf, lock_after: Duration, prompt: &TestPrompt) -> Agent<TestPrompt> {
+        let policy = Policy {
+            idle: lock_after,
+            pause_after_decline: true,
+            password: Password::None,
+        };
+        Agent::new(path, policy, prompt.clone())
     }
 
     fn sign_request(blob: &[u8], data: &[u8]) -> Vec<u8> {
@@ -611,8 +463,8 @@ mod tests {
 
     #[test]
     fn lists_only_ssh_keys() {
-        let (_dir, path, pair, gate) = setup();
-        let mut agent = Agent::new(path, Duration::from_secs(60), gate);
+        let (_dir, path, pair, prompt) = setup();
+        let mut agent = agent(path, Duration::from_secs(60), &prompt);
         let reply = agent.respond(&[REQUEST_IDENTITIES], "test");
         assert_eq!(reply[0], IDENTITIES_ANSWER);
         let mut r = Reader::new(&reply[1..]);
@@ -624,15 +476,15 @@ mod tests {
 
     #[test]
     fn one_prompt_unlocks_and_signs_then_each_signature_asks() {
-        let (_dir, path, pair, gate) = setup();
-        let mut agent = Agent::new(path, Duration::from_secs(60), gate);
+        let (_dir, path, pair, prompt) = setup();
+        let mut agent = agent(path, Duration::from_secs(60), &prompt);
         let reply = agent.respond(&sign_request(&pair.public_blob(), b"data"), "test");
         assert_eq!(reply[0], SIGN_RESPONSE);
-        assert_eq!(counts(gate), (1, 0));
+        assert_eq!(prompt.reasons().len(), 1);
 
         let reply = agent.respond(&sign_request(&pair.public_blob(), b"more"), "test");
         assert_eq!(reply[0], SIGN_RESPONSE);
-        assert_eq!(counts(gate), (1, 1));
+        assert_eq!(prompt.reasons().len(), 2);
 
         // The signature verifies against the listed key.
         use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -650,10 +502,10 @@ mod tests {
 
     #[test]
     fn a_declined_prompt_signs_nothing_and_is_logged() {
-        let (dir, path, pair, gate) = setup();
-        let mut agent = Agent::new(path, Duration::from_secs(60), gate);
+        let (dir, path, pair, prompt) = setup();
+        let mut agent = agent(path, Duration::from_secs(60), &prompt);
         agent.respond(&[REQUEST_IDENTITIES], "test");
-        gate.lock().unwrap().allow = false;
+        prompt.decline(true);
         let reply = agent.respond(&sign_request(&pair.public_blob(), b"data"), "evil");
         assert_eq!(reply, vec![FAILURE]);
         let vault = Vault::open(&dir.path().join("vault.db"), b"pw").unwrap();
@@ -669,17 +521,17 @@ mod tests {
 
     #[test]
     fn locks_after_idle_but_keeps_listing() {
-        let (_dir, path, pair, gate) = setup();
-        let mut agent = Agent::new(path, Duration::ZERO, gate);
+        let (_dir, path, pair, prompt) = setup();
+        let mut agent = agent(path, Duration::ZERO, &prompt);
         agent.respond(&[REQUEST_IDENTITIES], "test");
         assert_eq!(
             agent.respond(&[REQUEST_IDENTITIES], "test")[0],
             IDENTITIES_ANSWER
         );
-        assert_eq!(counts(gate).0, 1, "listing again needs no prompt");
+        assert_eq!(prompt.reasons().len(), 1, "listing again needs no prompt");
         agent.respond(&sign_request(&pair.public_blob(), b"x"), "test");
         assert_eq!(
-            counts(gate).0,
+            prompt.reasons().len(),
             2,
             "signing after the idle lock unlocks again"
         );
@@ -687,8 +539,8 @@ mod tests {
 
     #[test]
     fn refuses_unknown_keys_and_key_management() {
-        let (_dir, path, _pair, gate) = setup();
-        let mut agent = Agent::new(path, Duration::from_secs(60), gate);
+        let (_dir, path, _pair, prompt) = setup();
+        let mut agent = agent(path, Duration::from_secs(60), &prompt);
         let stranger = KeyPair::generate("").unwrap();
         assert_eq!(
             agent.respond(&sign_request(&stranger.public_blob(), b"x"), "t"),
@@ -704,10 +556,6 @@ mod tests {
         );
     }
 
-    fn reasons(gate: &Mutex<TestGate>) -> Vec<String> {
-        gate.lock().unwrap().reasons.clone()
-    }
-
     fn login(user: &[u8]) -> Vec<u8> {
         let mut d = Vec::new();
         ssh::put_string(&mut d, b"session");
@@ -720,39 +568,36 @@ mod tests {
 
     #[test]
     fn a_listing_unlock_never_approves_a_signature() {
-        let (_dir, path, pair, gate) = setup();
-        let mut agent = Agent::new(path, Duration::from_secs(60), gate);
+        let (_dir, path, pair, prompt) = setup();
+        let mut agent = agent(path, Duration::from_secs(60), &prompt);
         agent.respond(&[REQUEST_IDENTITIES], "ssh");
         let reply = agent.respond(&sign_request(&pair.public_blob(), &login(b"git")), "ssh");
         assert_eq!(reply[0], SIGN_RESPONSE);
-        let r = reasons(gate);
+        let r = prompt.reasons();
         assert_eq!(r.len(), 2, "{r:?}");
         assert!(
-            r[0].starts_with("unlock: unlock your vault to list SSH keys"),
+            r[0].starts_with("unlock your vault to list SSH keys"),
             "{r:?}"
         );
-        assert_eq!(
-            r[1],
-            "approve: use SSH key “ssh/github” to log in as git, for ssh"
-        );
+        assert_eq!(r[1], "use SSH key “ssh/github” to log in as git, for ssh");
     }
 
     #[test]
     fn a_locked_agent_unlocks_with_a_prompt_naming_the_signature() {
-        let (_dir, path, pair, gate) = setup();
-        let mut agent = Agent::new(path, Duration::from_secs(60), gate);
+        let (_dir, path, pair, prompt) = setup();
+        let mut agent = agent(path, Duration::from_secs(60), &prompt);
         let reply = agent.respond(&sign_request(&pair.public_blob(), &login(b"git")), "ssh");
         assert_eq!(reply[0], SIGN_RESPONSE);
         assert_eq!(
-            reasons(gate),
-            vec!["unlock: use an SSH key to log in as git, for ssh".to_owned()]
+            prompt.reasons(),
+            vec!["use an SSH key to log in as git, for ssh".to_owned()]
         );
     }
 
     #[test]
     fn requester_text_cant_dress_up_the_prompt() {
-        let (_dir, path, pair, gate) = setup();
-        let mut agent = Agent::new(path, Duration::from_secs(60), gate);
+        let (_dir, path, pair, prompt) = setup();
+        let mut agent = agent(path, Duration::from_secs(60), &prompt);
         agent.respond(&[REQUEST_IDENTITIES], "evil");
         let mut sshsig = b"SSHSIG".to_vec();
         ssh::put_string(
@@ -764,45 +609,21 @@ mod tests {
             &sign_request(&pair.public_blob(), &login(b"root\nfor git")),
             "evil",
         );
-        let r = reasons(gate);
-        assert_eq!(
-            r[1],
-            "approve: sign data with SSH key “ssh/github”, for evil"
-        );
-        assert_eq!(
-            r[2],
-            "approve: use SSH key “ssh/github” to log in, for evil"
-        );
+        let r = prompt.reasons();
+        assert_eq!(r[1], "sign data with SSH key “ssh/github”, for evil");
+        assert_eq!(r[2], "use SSH key “ssh/github” to log in, for evil");
     }
 
     #[test]
     fn new_keys_are_offered_without_restarting() {
-        let (_dir, path, _pair, gate) = setup();
-        let mut agent = Agent::new(path.clone(), Duration::from_secs(60), gate);
+        let (_dir, path, _pair, prompt) = setup();
+        let mut agent = agent(path.clone(), Duration::from_secs(60), &prompt);
         agent.respond(&[REQUEST_IDENTITIES], "ssh");
         let mut vault = Vault::open(&path, b"pw").unwrap();
         let fresh = KeyPair::generate("new").unwrap();
         vault.put("ssh/new", &Item::ssh_key(&fresh), false).unwrap();
         let reply = agent.respond(&[REQUEST_IDENTITIES], "ssh");
         assert_eq!(Reader::new(&reply[1..]).u32().unwrap(), 2);
-        assert_eq!(counts(gate).0, 1, "no new prompt");
-    }
-
-    #[test]
-    fn a_declined_prompt_pauses_signing() {
-        let (_dir, path, pair, gate) = setup();
-        let mut agent = Agent::new(path, Duration::from_secs(60), gate);
-        agent.respond(&[REQUEST_IDENTITIES], "ssh");
-        gate.lock().unwrap().allow = false;
-        agent.respond(&sign_request(&pair.public_blob(), b"x"), "evil");
-        gate.lock().unwrap().allow = true;
-        let reply = agent.respond(&sign_request(&pair.public_blob(), b"x"), "evil");
-        assert_eq!(reply, vec![FAILURE], "refused during the cooldown");
-        assert_eq!(counts(gate).1, 1, "without another prompt");
-        agent.last_denial = Some(Instant::now() - DENIAL_COOLDOWN);
-        assert_eq!(
-            agent.respond(&sign_request(&pair.public_blob(), b"x"), "me")[0],
-            SIGN_RESPONSE
-        );
+        assert_eq!(prompt.reasons().len(), 1, "no new prompt");
     }
 }

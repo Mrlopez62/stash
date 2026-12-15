@@ -33,7 +33,8 @@ use stash_core::{Kind, Vault};
 use zeroize::Zeroizing;
 
 use crate::mask::Masker;
-use crate::{PASSWORD_ENV, audit, procinfo, touchid};
+use crate::unlock::{self, Guard, Needs, Password, Policy, Prompt, TouchId};
+use crate::{PASSWORD_ENV, audit, procinfo};
 
 /// Protocol revisions this server speaks, newest first.
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -56,14 +57,8 @@ pub struct Options {
 }
 
 pub fn serve(vault_path: PathBuf, opts: Options) -> Result<()> {
-    let mut server = Server {
-        audit_log: audit::path_for(&vault_path),
-        vault_path,
-        opts,
-        client: "unknown-client".into(),
-        launcher: crate::procinfo::requester_chain(2),
-        unlocked: None,
-    };
+    let password = Password::from_env(opts.no_approval);
+    let mut server = Server::new(vault_path, opts, password, TouchId);
     let stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     for line in stdin.lines() {
@@ -80,24 +75,14 @@ pub fn serve(vault_path: PathBuf, opts: Options) -> Result<()> {
     Ok(())
 }
 
-struct Unlocked {
-    vault: Vault,
-    last_used: Instant,
-    /// The sensitive key from the Touch ID unlock this request just did,
-    /// usable by this request only.
-    fresh_sensitive: Option<stash_core::crypto::SecretKey>,
-}
-
-struct Server {
-    vault_path: PathBuf,
-    audit_log: audit::Log,
+struct Server<P: Prompt> {
+    guard: Guard<P>,
     opts: Options,
     client: String,
     /// The process chain that started this server (e.g. "claude ← zsh"),
     /// from the kernel. The client's name is whatever it says it is; this
     /// isn't.
     launcher: String,
-    unlocked: Option<Unlocked>,
 }
 
 /// A tool failure the agent should see (as `isError: true`), plus what to
@@ -128,7 +113,24 @@ impl From<stash_core::Error> for Refusal {
     }
 }
 
-impl Server {
+impl<P: Prompt> Server<P> {
+    /// The server unlocks with Touch ID, or `STASH_PASSWORD` for headless
+    /// use (which approves too with `--no-approval`). An agent can make it
+    /// prompt, so a declined prompt pauses prompts.
+    fn new(vault_path: PathBuf, opts: Options, password: Password, prompt: P) -> Self {
+        let policy = Policy {
+            idle: opts.idle_timeout,
+            pause_after_decline: true,
+            password,
+        };
+        Self {
+            guard: Guard::new(vault_path, policy, prompt),
+            opts,
+            client: "unknown-client".into(),
+            launcher: crate::procinfo::requester_chain(2),
+        }
+    }
+
     fn handle_line(&mut self, line: &str) -> Option<Value> {
         let message: Value = match serde_json::from_str(line) {
             Ok(v) => v,
@@ -155,12 +157,9 @@ impl Server {
             "initialize" => Ok(self.initialize(&params)),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": self.tool_definitions() })),
-            "tools/call" => {
-                let result = self.call_tool(&params);
-                // Whatever happened, no sensitive key outlives the request.
-                self.forget_sensitive();
-                Ok(result)
-            }
+            // No sensitive key outlives the request: the vault's `Open`
+            // drops it whatever happened.
+            "tools/call" => Ok(self.call_tool(&params)),
             _ => Err((-32601, format!("method not found: {method}"))),
         };
         Some(match result {
@@ -282,7 +281,7 @@ impl Server {
                 json!({ "content": [{ "type": "text", "text": refusal.message }], "isError": true })
             }
         };
-        if let Err(e) = audit::record(&self.audit_log, &event) {
+        if let Err(e) = audit::record(self.guard.audit_log(), &event) {
             eprintln!("stash mcp: {e:#}");
         }
         result
@@ -307,145 +306,6 @@ impl Server {
         ))
     }
 
-    /// The unlocked vault, unlocking with Touch ID if needed. Returns whether
-    /// that unlock just happened: its prompt described this request, so it
-    /// counts as the user's approval.
-    fn vault(&mut self, purpose: &str) -> Result<(&Vault, bool), Refusal> {
-        let idle = self.opts.idle_timeout;
-        if self
-            .unlocked
-            .as_ref()
-            .is_some_and(|u| u.last_used.elapsed() < idle)
-        {
-            let unlocked = self.unlocked.as_mut().expect("checked above");
-            unlocked.last_used = Instant::now();
-            return Ok((&unlocked.vault, false));
-        }
-        self.unlocked = None;
-
-        let (vault, approved, fresh_sensitive) = if let Ok(password) = std::env::var(PASSWORD_ENV) {
-            let password = Zeroizing::new(password);
-            let mut vault = Vault::open(&self.vault_path, password.as_bytes())?;
-            crate::after_password_unlock(&self.vault_path, &vault);
-            // Kept only for the moment of use (see `sensitive_for`).
-            vault.lock_sensitive();
-            (vault, false, None)
-        } else {
-            let helper = self.touch_id_helper()?;
-            if !touchid::is_enrolled(&self.vault_path) {
-                return Err(Refusal::new(
-                    "error",
-                    "stash mcp needs Touch ID unlock. Ask the user to run `stash touchid enable`.",
-                ));
-            }
-            let keys = touchid::unlock(&helper, &self.vault_path, &self.reason(purpose))
-                .map_err(touch_id_refusal)?;
-            (
-                Vault::open_with_key(&self.vault_path, &keys.main)?,
-                true,
-                keys.sensitive,
-            )
-        };
-        self.audit_log.pin(&vault);
-        let unlocked = self.unlocked.insert(Unlocked {
-            vault,
-            last_used: Instant::now(),
-            fresh_sensitive,
-        });
-        Ok((&unlocked.vault, approved))
-    }
-
-    /// The vault right after an approval. Uses the key that was just checked
-    /// even if the idle timeout passed while the dialog was open, so a slow
-    /// approval never causes a second prompt.
-    fn after_approval(&mut self, purpose: &str) -> Result<&Vault, Refusal> {
-        if self.unlocked.is_none() {
-            return Ok(self.vault(purpose)?.0);
-        }
-        let unlocked = self.unlocked.as_mut().expect("checked above");
-        unlocked.last_used = Instant::now();
-        Ok(&unlocked.vault)
-    }
-
-    /// Ask the user to approve `purpose` with Touch ID, unless the unlock
-    /// that just happened already asked.
-    fn approve(&self, purpose: &str, already_approved: bool) -> Result<(), Refusal> {
-        if already_approved || self.opts.no_approval {
-            return Ok(());
-        }
-        let helper = self.touch_id_helper()?;
-        touchid::confirm(&helper, &self.reason(purpose)).map_err(touch_id_refusal)
-    }
-
-    /// Approve a request that uses a card or bank account, and unlock the
-    /// sensitive key for it, in one step: the fingerprint that unlocks the
-    /// key is the approval. (The server never keeps that key between
-    /// requests; see `forget_sensitive`.)
-    fn sensitive_for(&mut self, purpose: &str, approved: bool) -> Result<(), Refusal> {
-        let reason = self.reason(purpose);
-        let no_approval = self.opts.no_approval;
-        let path = self.vault_path.clone();
-        let helper = if no_approval {
-            None
-        } else {
-            Some(self.touch_id_helper()?)
-        };
-        let unlocked = self
-            .unlocked
-            .as_mut()
-            .ok_or_else(|| Refusal::new("error", "stash is locked"))?;
-        let fresh = unlocked.fresh_sensitive.take();
-        if !unlocked.vault.is_current() || unlocked.vault.has_sensitive() {
-            return Ok(());
-        }
-        if approved && let Some(key) = fresh {
-            unlocked.vault.unlock_sensitive_with_key(&key)?;
-            return Ok(());
-        }
-        if no_approval {
-            let password = Zeroizing::new(std::env::var(PASSWORD_ENV).unwrap_or_default());
-            unlocked.vault.unlock_sensitive(password.as_bytes())?;
-            return Ok(());
-        }
-        let keys = touchid::unlock(&helper.expect("set unless no_approval"), &path, &reason)
-            .map_err(touch_id_refusal)?;
-        let key = keys.sensitive.ok_or_else(|| {
-            Refusal::new(
-                "error",
-                "Touch ID needs updating for this vault. Ask the user to run `stash touchid enable`.",
-            )
-        })?;
-        unlocked.vault.unlock_sensitive_with_key(&key)?;
-        Ok(())
-    }
-
-    /// After every request: the sensitive key (and any unused fresh one)
-    /// is dropped.
-    fn forget_sensitive(&mut self) {
-        if let Some(unlocked) = self.unlocked.as_mut() {
-            unlocked.vault.lock_sensitive();
-            unlocked.fresh_sensitive = None;
-        }
-    }
-
-    /// Do any of these items need the sensitive key?
-    fn uses_sensitive(&self, names: &[&str]) -> bool {
-        let Some(unlocked) = &self.unlocked else {
-            return false;
-        };
-        crate::needs_sensitive(&unlocked.vault, names.iter().copied()).unwrap_or(false)
-    }
-
-    fn touch_id_helper(&self) -> Result<PathBuf, Refusal> {
-        touchid::helper().ok_or_else(|| {
-            Refusal::new(
-                "error",
-                "the stash-touchid helper was not found, so requests can't be approved. \
-                 Ask the user to install it (see the stash README).",
-            )
-        })
-    }
-
     /// Finishes the Touch ID dialog's sentence "stash-touchid is trying to …".
     fn reason(&self, purpose: &str) -> String {
         let mut risky = Vec::new();
@@ -465,8 +325,12 @@ impl Server {
 
     fn list_secrets(&mut self) -> Result<Value, Refusal> {
         let allow_payments = self.opts.allow_payments;
-        let (vault, _) = self.vault("list your secret names")?;
-        let summaries = vault.summaries()?;
+        let reason = self.reason("list your secret names");
+        let summaries = self
+            .guard
+            .open(&reason, Needs::default())
+            .map_err(refusal)?
+            .summaries()?;
         let names: Vec<String> = summaries
             .into_iter()
             .filter(|s| s.kind != Kind::Ssh && (allow_payments || !s.kind.is_payment()))
@@ -517,36 +381,34 @@ impl Server {
             // values only after approval, so a 2FA code is fresh when the
             // command starts.
             let allow_payments = self.opts.allow_payments;
-            let approved = {
-                let (vault, approved) = self.vault(&purpose)?;
-                for (_, r) in &request.references {
-                    check_exists(vault, &r.as_ref(), allow_payments)?;
-                }
-                approved
-            };
-            let sensitive = self.uses_sensitive(&names);
-            if sensitive {
-                self.sensitive_for(&purpose, approved)?;
-            } else {
-                self.approve(&purpose, approved)?;
+            let reason = self.reason(&purpose);
+            // A locked vault unlocks on a prompt naming this request, which
+            // approves it.
+            let mut vault = self
+                .guard
+                .open(&reason, Needs::default())
+                .map_err(refusal)?;
+            for (_, r) in &request.references {
+                check_exists(&vault, &r.as_ref(), allow_payments)?;
             }
-            let result = (|| {
-                let vault = self.after_approval(&purpose)?;
-                let now = crate::unix_now();
-                for (key, r) in &request.references {
-                    let value = vault.resolve(&r.as_ref(), now)?;
-                    if value.contains(&0) {
-                        return Err(Refusal::new(
-                            "error",
-                            format!("{} contains a NUL byte", r.describe()),
-                        ));
-                    }
-                    resolved.push((key.clone(), value));
+            let sensitive = crate::needs_sensitive(&vault, names.iter().copied()).unwrap_or(false);
+            vault
+                .require(Needs {
+                    approval: true,
+                    sensitive,
+                })
+                .map_err(refusal)?;
+            let now = crate::unix_now();
+            for (key, r) in &request.references {
+                let value = vault.resolve(&r.as_ref(), now)?;
+                if value.contains(&0) {
+                    return Err(Refusal::new(
+                        "error",
+                        format!("{} contains a NUL byte", r.describe()),
+                    ));
                 }
-                Ok(())
-            })();
-            self.forget_sensitive();
-            result?;
+                resolved.push((key.clone(), value));
+            }
         }
 
         let output = execute(&request, &resolved).map_err(Refusal::from)?;
@@ -603,21 +465,21 @@ impl Server {
 
         let purpose = format!("see the value of {shown}");
         let allow_payments = self.opts.allow_payments;
-        let approved = {
-            let (vault, approved) = self.vault(&purpose)?;
-            check_exists(vault, &r.as_ref(), allow_payments)?;
-            approved
-        };
-        if self.uses_sensitive(&[&r.name]) {
-            self.sensitive_for(&purpose, approved)?;
-        } else {
-            self.approve(&purpose, approved)?;
-        }
-        let value = self
-            .after_approval(&purpose)
-            .and_then(|vault| Ok(vault.resolve(&r.as_ref(), crate::unix_now())?));
-        self.forget_sensitive();
-        let value = value?;
+        let reason = self.reason(&purpose);
+        let mut vault = self
+            .guard
+            .open(&reason, Needs::default())
+            .map_err(refusal)?;
+        check_exists(&vault, &r.as_ref(), allow_payments)?;
+        let sensitive = crate::needs_sensitive(&vault, [r.name.as_str()]).unwrap_or(false);
+        vault
+            .require(Needs {
+                approval: true,
+                sensitive,
+            })
+            .map_err(refusal)?;
+        let value = vault.resolve(&r.as_ref(), crate::unix_now())?;
+        drop(vault);
         let text = String::from_utf8(value.to_vec())
             .map_err(|_| Refusal::new("error", format!("{shown} isn't text")))?;
         Ok(json!({ "content": [{ "type": "text", "text": text }] }))
@@ -669,19 +531,35 @@ fn check_exists(
     Ok(())
 }
 
-fn touch_id_refusal(e: touchid::UnlockError) -> Refusal {
-    match e {
-        touchid::UnlockError::Cancelled => Refusal::new(
+/// What the agent is told, and what the audit log records, when the vault
+/// wasn't made ready for its request.
+fn refusal(why: unlock::Refusal) -> Refusal {
+    match why {
+        unlock::Refusal::Declined => Refusal::new(
             "denied",
             "The user declined this request in the Touch ID prompt.",
         ),
-        touchid::UnlockError::Unavailable(why) => Refusal::new(
+        unlock::Refusal::Paused => Refusal::new(
+            "blocked",
+            "The user declined a request moments ago, so stash won't ask again for a few seconds. \
+             Don't retry on your own: ask the user whether they want this.",
+        ),
+        unlock::Refusal::NotSetUp => Refusal::new(
+            "error",
+            "stash mcp needs Touch ID unlock. Ask the user to run `stash touchid enable`.",
+        ),
+        unlock::Refusal::Unavailable(why) => Refusal::new(
             "error",
             format!("Touch ID is unavailable ({why}), so the request can't be approved."),
         ),
-        touchid::UnlockError::Failed(why) => {
-            Refusal::new("error", format!("Touch ID failed: {why}"))
+        unlock::Refusal::OutOfDate => Refusal::new(
+            "error",
+            "Touch ID needs updating for this vault. Ask the user to run `stash touchid enable`.",
+        ),
+        unlock::Refusal::WrongPassword => {
+            Refusal::new("error", stash_core::Error::WrongPassword.to_string())
         }
+        unlock::Refusal::Failed(why) => Refusal::new("error", why),
     }
 }
 
@@ -1037,6 +915,8 @@ mod tests {
         assert!(tail.buf.ends_with(b"END"));
     }
 
+    use crate::unlock::testing::TestPrompt;
+
     #[test]
     fn sanitizes_agent_text() {
         assert_eq!(sanitize("a\nb\x1b[31m", 40), "a b [31m");
@@ -1044,23 +924,22 @@ mod tests {
         assert_eq!(sanitize("abcdef", 4), "abc…");
     }
 
-    fn server() -> Server {
-        Server {
-            vault_path: PathBuf::from("/nonexistent/vault.db"),
-            audit_log: audit::path_for(
-                &std::env::temp_dir().join(format!("stash-test-audit-{}.db", std::process::id())),
-            ),
-            opts: Options {
-                allow: vec!["github/*".into()],
-                allow_reveal: false,
-                allow_payments: false,
-                no_approval: false,
-                idle_timeout: Duration::from_secs(60),
-            },
-            client: "test".into(),
-            launcher: "test".into(),
-            unlocked: None,
+    fn options() -> Options {
+        Options {
+            allow: vec!["github/*".into()],
+            allow_reveal: false,
+            allow_payments: false,
+            no_approval: false,
+            idle_timeout: Duration::from_secs(60),
         }
+    }
+
+    fn server() -> Server<TestPrompt> {
+        let path = PathBuf::from("/nonexistent/vault.db");
+        let mut s = Server::new(path, options(), Password::None, TestPrompt::default());
+        s.client = "test".into();
+        s.launcher = "test".into();
+        s
     }
 
     #[test]
@@ -1109,11 +988,10 @@ mod tests {
             text.contains("not allowed for AI agents: stripe/secret"),
             "{text}"
         );
-        let _ = std::fs::remove_file(s.audit_log.file());
     }
 
     #[test]
-    fn a_slow_approval_reuses_the_approved_key_instead_of_prompting_again() {
+    fn a_declined_prompt_pauses_prompts() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("vault.db");
         let fast = stash_core::KdfParams {
@@ -1121,23 +999,26 @@ mod tests {
             t_cost: 1,
             p_cost: 1,
         };
-        let vault = Vault::create(&path, b"pw", fast).unwrap();
-        let mut s = server();
-        s.vault_path = path;
-        s.opts.idle_timeout = Duration::from_secs(1);
-        // As if the Touch ID dialog stayed open well past the idle timeout.
-        let long_ago = Instant::now()
-            .checked_sub(Duration::from_secs(3600))
+        let mut vault = Vault::create(&path, b"pw", fast).unwrap();
+        vault
+            .put("github/token", &stash_core::Item::secret("x"), false)
             .unwrap();
-        s.unlocked = Some(Unlocked {
-            vault,
-            last_used: long_ago,
-            fresh_sensitive: None,
-        });
-        // Calling `vault()` here would re-unlock (a second prompt);
-        // `after_approval` must hand back the key that was just approved.
-        assert!(s.after_approval("test").is_ok());
-        assert!(s.unlocked.as_ref().unwrap().last_used > long_ago);
-        let _ = std::fs::remove_file(s.audit_log.file());
+        let prompt = TestPrompt::default();
+        let mut s = Server::new(path, options(), Password::None, prompt.clone());
+        let list = json!({ "name": "list_secrets", "arguments": {} });
+
+        prompt.decline(true);
+        let r = s.call_tool(&list);
+        assert_eq!(r["isError"], true, "{r}");
+        prompt.decline(false);
+        let r = s.call_tool(&list);
+        assert!(
+            r["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("moments ago"),
+            "{r}"
+        );
+        assert_eq!(prompt.reasons().len(), 1, "no prompt while paused");
     }
 }
