@@ -16,6 +16,11 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 ### Fixed
 - **Mac app errors no longer vanish.** A failed reveal, copy, or 2FA code in the main window now shows a dismissable message, and Quick Access shows its own. Before, nothing appeared.
 
+### Fixed
+- **`stash export --phone` keeps a card's color.** Before, the phone vault left it out and counted the card as having custom fields left behind.
+- **A card or bank field is recognized however its label is written.** A CVV added as `CVV` or a PIN as `Pin` is now always stored hidden, as `cvv` and `pin` were. Before, `stash show` could print it.
+- **Field aliases only work in their kind of item.** `#pan`, `#cvc`, and `#zip` name card fields, and `#routing`, `#account`, and `#bic` bank fields. Before, `#pan` could also find a login's field called `number`.
+
 ### Security
 - **Post-quantum protection where stash uses public-key encryption**, so copies taken today can't be read by a future quantum computer. Each uses a hybrid that keeps the classical algorithm, so breaking it needs both broken. See `docs/design/post-quantum.md`.
   - **The audit log** is sealed with X-Wing (X25519 + ML-KEM-768). Older entries still open, and `stash audit` reseals them.

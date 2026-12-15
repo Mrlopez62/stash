@@ -9,10 +9,9 @@ use std::io::{self, Write};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
+use stash_core::field::{self, Shown};
 use stash_core::generate::{self, Rules};
-use stash_core::item::{
-    ACCOUNT_NUMBER, CARD_NUMBER, FieldValue, IBAN, ONE_TIME_PASSWORD, USERNAME, WEBSITE,
-};
+use stash_core::item::{CARD_NUMBER, FieldValue, ONE_TIME_PASSWORD, USERNAME, WEBSITE};
 use stash_core::otp::Totp;
 use stash_core::{Change, Edit, FieldKind, Item, Kind, Vault};
 use zeroize::Zeroizing;
@@ -512,14 +511,15 @@ pub fn show(vault: &Vault, name: &str, reveal: bool) -> Result<()> {
             }
             // Card and account numbers show their last four, like a statement.
             (FieldKind::Concealed, false)
-                if item.kind.is_payment()
-                    && matches!(field.label.as_str(), CARD_NUMBER | ACCOUNT_NUMBER | IBAN) =>
+                if field::standard(item.kind, &field.label)
+                    .is_some_and(|s| s.shown == Shown::LastFour) =>
             {
                 format!("•••• {}", stash_core::payment::last4(&field.value))
             }
             (FieldKind::Concealed, false) => HIDDEN.into(),
             (FieldKind::Concealed, true)
-                if item.kind == Kind::Card && field.label == CARD_NUMBER =>
+                if field::standard(item.kind, &field.label)
+                    .is_some_and(|s| s.label == CARD_NUMBER) =>
             {
                 group_card_number(&field.value)
             }
