@@ -10,10 +10,8 @@ Thanks for helping out! stash is a secrets manager, so we care about correctness
 
 ## Branches
 
-- `main` is the stable branch. Never commit to it directly.
-- `dev` is where development happens. Branch from `dev` and open your pull request against `dev`.
-- Maintainers move `dev` into `main` with a pull request when it's ready to release.
-- You don't need to sign your commits. Maintainers **squash-merge** contributions into `dev`: `main` requires signed commits, and GitHub signs the squashed commit, so an unsigned commit can't block a release.
+- `main` is the only long-lived branch. Never commit to it directly: branch from `main` and open your pull request against `main`.
+- You don't need to sign your commits. Maintainers **squash-merge** contributions: `main` requires signed commits, and GitHub signs the squashed commit.
 
 ## Setup
 
@@ -22,7 +20,6 @@ You need [Rust](https://rustup.rs) 1.89 or newer.
 ```sh
 git clone https://github.com/Mrlopez62/stash.git
 cd stash
-git checkout dev
 cargo test
 ```
 
