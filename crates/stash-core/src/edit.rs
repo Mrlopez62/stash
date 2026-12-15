@@ -8,9 +8,8 @@
 use serde::Deserialize;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::item::{
-    ACCOUNT_NUMBER, CARD_COLOR, CARD_COLORS, CARD_NUMBER, IBAN, PASSWORD, RECOVERY_CODES, normalize,
-};
+use crate::field::{self, label_key};
+use crate::item::{ACCOUNT_NUMBER, CARD_NUMBER, IBAN, PASSWORD, RECOVERY_CODES};
 use crate::otp::Totp;
 use crate::{Error, Field, FieldKind, Item, Kind, Result};
 
@@ -96,20 +95,20 @@ fn invalid(why: impl Into<String>) -> Error {
 /// Where a label's field is. Items saved before labels had to differ can
 /// hold two that match, so an exact match comes first.
 fn position(item: &Item, label: &str) -> Option<usize> {
-    let wanted = normalize(label);
+    let wanted = label_key(label);
     item.fields
         .iter()
         .position(|f| f.label == label)
         .or_else(|| {
             item.fields
                 .iter()
-                .position(|f| normalize(&f.label) == wanted)
+                .position(|f| label_key(&f.label) == wanted)
         })
 }
 
 fn new_label(label: &str) -> Result<&str> {
     let label = label.trim();
-    if normalize(label).is_empty() {
+    if label_key(label).is_empty() {
         return Err(invalid("a field needs a label"));
     }
     Ok(label)
@@ -223,12 +222,12 @@ fn make_login(name: &str, item: &mut Item) -> Result<()> {
 
 /// No field but the one at `at` may already be called `label`.
 fn check_free(item: &Item, at: usize, label: &str) -> Result<()> {
-    let wanted = normalize(label);
+    let wanted = label_key(label);
     let taken = item
         .fields
         .iter()
         .enumerate()
-        .any(|(i, f)| i != at && normalize(&f.label) == wanted);
+        .any(|(i, f)| i != at && label_key(&f.label) == wanted);
     if taken {
         return Err(invalid(format!("there's already a field called `{label}`")));
     }
@@ -241,11 +240,10 @@ fn check(kind: Kind, field: &Field) -> Result<()> {
     if field.kind == FieldKind::Otp {
         Totp::parse_new(&field.value)?;
     }
-    if kind == Kind::Card
-        && normalize(&field.label) == normalize(CARD_COLOR)
-        && !CARD_COLORS.contains(&field.value.as_str())
+    if let Some(standard) = field::standard(kind, &field.label)
+        && !standard.allows(&field.value)
     {
-        return Err(invalid("unknown card color"));
+        return Err(invalid(format!("unknown {}", standard.label)));
     }
     Ok(())
 }
@@ -260,7 +258,9 @@ fn check_secret(item: &Item) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::item::{CARDHOLDER, CVV, CardDetails, ONE_TIME_PASSWORD, USERNAME, WEBSITE};
+    use crate::item::{
+        CARD_COLOR, CARDHOLDER, CVV, CardDetails, ONE_TIME_PASSWORD, USERNAME, WEBSITE,
+    };
 
     const OTP: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
 

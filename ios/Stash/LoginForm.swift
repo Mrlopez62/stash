@@ -11,35 +11,36 @@ struct LoginFormView: View {
     var onSaved: (String) -> Void = { _ in }
 
     @State private var loaded = false
-    @State private var website = ""
-    @State private var username = ""
-    @State private var password = ""
+    @State private var draft = ItemDraft(new: .login)
     @State private var showPassword = false
     /// The generator's settings, shown once you've used it.
     @State private var generated = false
     @State private var length = 24
     @State private var symbols = true
-    @State private var setupKey = ""
-    /// It has 2FA already. The secret isn't read back: it stays or goes.
-    @State private var hasOTP = false
-    @State private var removeOTP = false
     @State private var scanning = false
     @State private var scannedKey = false
-    @State private var recoveryCodes = ""
-    /// It has recovery codes already: only their count shows until you edit
-    /// them, and they're kept unless changed.
-    @State private var hasRecovery = false
+    /// Saved recovery codes show only their count until you edit them.
     @State private var editingRecovery = false
     @State private var nickname = ""
     @State private var error: String?
+    /// Set once Save is pressed with something to fix: each problem shows
+    /// under its field from then on.
+    @State private var showErrors = false
+    /// Each press of Save with something to fix scrolls to the first one.
+    @State private var tries = 0
+
+    /// It has 2FA already, and keeps it. The secret isn't read back.
+    private var keepsOTP: Bool { draft.otp.stored && !draft.otp.removed }
+    private var hasRecovery: Bool { draft.recoveryCodes.stored && !draft.recoveryCodes.removed }
 
     var body: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
             Form {
                 Section {
-                    TextField("Website", text: $website)
+                    TextField("Website", text: $draft.website)
                         .keyboardType(.URL)
-                    TextField("Username or email", text: $username)
+                    TextField("Username or email", text: $draft.username)
                         .keyboardType(.emailAddress)
                 }
                 .listRowBackground(Color.surface)
@@ -48,9 +49,9 @@ struct LoginFormView: View {
                     HStack {
                         Group {
                             if showPassword {
-                                TextField("Password", text: $password)
+                                TextField("Password", text: $draft.secret.text)
                             } else {
-                                SecureField("Password", text: $password)
+                                SecureField("Password", text: $draft.secret.text)
                             }
                         }
                         .font(.mono(16))
@@ -74,20 +75,23 @@ struct LoginFormView: View {
                             .onChange(of: symbols) { generate() }
                     }
                 } footer: {
-                    if generated {
+                    if let message = error(.secret) {
+                        Text(message).foregroundStyle(Color.danger)
+                    } else if generated {
                         Text("Letters and numbers\(symbols ? ", plus symbols like ! ? = ( ) ; : and -" : ""). If a site refuses it, try fewer characters or turn off symbols.")
                     }
                 }
                 .listRowBackground(Color.surface)
+                .id(DraftField.secret)
 
                 Section {
-                    if hasOTP && !removeOTP {
+                    if keepsOTP {
                         LabeledContent("2FA", value: "On")
-                        Button("Remove 2FA", role: .destructive) { removeOTP = true }
+                        Button("Remove 2FA", role: .destructive) { draft.otp.remove() }
                     } else if scannedKey {
                         CheckLine(ok: true, text: "QR code scanned. Save to turn on 2FA.")
                         Button("Clear", role: .destructive) {
-                            setupKey = ""
+                            draft.otp.text = ""
                             scannedKey = false
                         }
                     } else {
@@ -97,12 +101,12 @@ struct LoginFormView: View {
                             Label("Scan QR Code", systemImage: "qrcode.viewfinder")
                                 .foregroundStyle(Color.ink)
                         }
-                        SecureField("Or paste the setup key", text: $setupKey)
+                        SecureField("Or paste the setup key", text: $draft.otp.text)
                     }
                 } header: {
                     Text("Two-Factor Code")
                 } footer: {
-                    if (!hasOTP || removeOTP) && !scannedKey {
+                    if !keepsOTP && !scannedKey {
                         Text("Optional. Turn on 2FA with an authenticator app on the site, then scan the QR code it shows. stash then shows the codes.")
                     }
                 }
@@ -110,15 +114,15 @@ struct LoginFormView: View {
 
                 Section {
                     if hasRecovery && !editingRecovery {
-                        LabeledContent("Saved", value: ItemText.codeCount(recoveryCodes))
+                        LabeledContent("Saved", value: ItemText.codeCount(draft.recoveryCodes.text))
                         Button("Edit Codes") { editingRecovery = true }
                             .foregroundStyle(Color.ink)
                         Button("Remove Codes", role: .destructive) {
-                            recoveryCodes = ""
+                            draft.recoveryCodes.remove()
                             editingRecovery = true
                         }
                     } else {
-                        TextField("One code per line", text: $recoveryCodes, axis: .vertical)
+                        TextField("One code per line", text: $draft.recoveryCodes.text, axis: .vertical)
                             .font(.mono(16))
                             .lineLimit(2...10)
                             .keyboardType(.asciiCapable)
@@ -145,6 +149,10 @@ struct LoginFormView: View {
                     Text("Nickname")
                 }
                 .listRowBackground(Color.surface)
+            }
+            .onChange(of: tries) {
+                if let first = issues.first { withAnimation { proxy.scrollTo(first.field, anchor: .center) } }
+            }
             }
             .font(.plex(16))
             .tint(.keyholeAmber) // the cursor
@@ -182,50 +190,58 @@ struct LoginFormView: View {
                     Button("Cancel") { dismiss() }.tint(.inkSecondary)
                 }
                 ToolbarItem(placement: .confirmationAction) {
+                    // Not disabled when something's missing: pressing it
+                    // shows what to fix.
                     Button("Save", action: save)
                         .fontWeight(.semibold)
                         .tint(.keyholeAmber)
-                        .disabled(password.isEmpty)
                 }
             }
         }
     }
 
     /// "https://www.github.com/login" → "github".
-    private var suggestedName: String { ItemText.site(fromWebsite: website) ?? "login" }
+    private var suggestedName: String { ItemText.site(fromWebsite: draft.website) ?? "login" }
+
+    /// The draft under the name it will be saved as.
+    private var named: ItemDraft {
+        var named = draft
+        named.name = model.itemName(folder: "logins", nickname: nickname, suggested: suggestedName, editing: editing)
+        return named
+    }
+
+    private var issues: [DraftIssue] { named.issues }
+
+    private func error(_ field: DraftField) -> String? {
+        showErrors ? issues.first { $0.field == field }?.message : nil
+    }
 
     private func fill() {
         guard let editing, !loaded else { return }
         loaded = true
-        let saved = model.editableValues(editing.name)
         nickname = editing.title
-        website = saved["website"] ?? ""
-        username = saved["username"] ?? ""
-        password = saved["password"] ?? ""
-        recoveryCodes = saved.first { ItemText.isRecoveryCodes($0.key) }?.value ?? ""
-        hasRecovery = !recoveryCodes.isEmpty
-        hasOTP = model.detail(editing.name)?.hasOTP ?? false
+        if let saved = model.draft(editing: editing) { draft = saved }
     }
 
     /// Keep a checked code. Its label can name the site and account, so fill
     /// those in if they're still empty, as suggestions you can change.
     private func scanned(_ code: String) {
-        setupKey = code
+        draft.otp.text = code
         scannedKey = true
         let label = ItemText.otpLabel(code)
         if nickname.isEmpty, let issuer = label.issuer { nickname = ItemText.slug(issuer) }
-        if username.isEmpty, let account = label.account { username = account }
+        if draft.username.isEmpty, let account = label.account { draft.username = account }
     }
 
     /// Pasted codes go after any already there.
     private func addCodes(_ pasted: [String]) {
-        let codes = ([recoveryCodes] + pasted).flatMap(ItemText.codes(in:))
-        recoveryCodes = codes.joined(separator: "\n")
+        let codes = ([draft.recoveryCodes.text] + pasted).flatMap(ItemText.codes(in:))
+        draft.recoveryCodes.text = codes.joined(separator: "\n")
     }
 
     private func generate() {
         do {
-            password = try VaultCore.generatePassword(length: length, symbols: symbols)
+            draft.secret.text = try VaultCore.generatePassword(length: length, symbols: symbols)
             showPassword = true
             generated = true
         } catch {
@@ -234,20 +250,13 @@ struct LoginFormView: View {
     }
 
     private func save() {
-        var fields = ["kind": "login", "username": username, "password": password, "website": website]
-        if !setupKey.isEmpty {
-            fields["otp"] = setupKey
-        } else if removeOTP {
-            fields["otp"] = ""
+        guard issues.isEmpty else {
+            showErrors = true
+            tries += 1
+            return
         }
-        // Left out, saved ones are kept; empty removes them.
-        if !hasRecovery || editingRecovery { fields["recovery_codes"] = recoveryCodes }
         do {
-            if let editing {
-                onSaved(try model.updateItem(editing, fields: fields, folder: "logins", nickname: nickname))
-            } else {
-                try model.addItem(fields: fields, folder: "logins", nickname: nickname, suggested: suggestedName)
-            }
+            onSaved(try model.save(named))
             dismiss()
         } catch {
             self.error = error.localizedDescription

@@ -82,6 +82,9 @@ struct ItemDetail: Decodable {
     var kind: ItemKind
     var subtitle: String?
     var card: CardFace?
+    /// The last four digits of each hidden card or account number, by
+    /// field label: `["account number": "6789", "iban": "5432"]`.
+    var last4: [String: String]? = nil
     var fields: [FieldInfo]
     var hasNotes: Bool
     var binary: Bool
@@ -104,7 +107,7 @@ struct OTPCode: Decodable {
 
 /// A field in the item editor's form. `value == nil` keeps the stored value,
 /// so editing never requires loading secrets into the app.
-struct SaveField {
+struct SaveField: Equatable {
     var label: String
     var kind: FieldKind
     var value: String?

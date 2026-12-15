@@ -342,82 +342,66 @@ final class PhoneModel: ObservableObject {
         return name
     }
 
-    /// Every value of an item, to fill in its edit form. Not its 2FA secret,
-    /// which stays put unless replaced.
-    func editableValues(_ name: String) -> [String: String] {
-        guard madeHere, let core, let detail = try? core.item(name) else { return [:] }
-        var values: [String: String] = [:]
-        for field in detail.fields {
-            values[field.label] = field.value ?? (try? core.reveal(name, field: field.label))
-        }
-        return values
+    /// A draft of an item in a vault made here, to fill in its edit form,
+    /// with its hidden values loaded. Not its 2FA secret, which stays put
+    /// unless replaced, nor its notes, which this app doesn't show.
+    func draft(editing item: PhoneItem) -> ItemDraft? {
+        guard madeHere, let core, let detail = try? core.item(item.name) else { return nil }
+        // The color comes apart from the fields; the draft keeps it unless changed.
+        let color = detail.cardColor.map { FieldInfo(label: CardFinish.fieldLabel, kind: .text, value: $0) }
+        var draft = ItemDraft(editing: item.name, kind: detail.kind, fields: detail.fields + [color].compactMap { $0 },
+                              hasNotes: detail.hasNotes, cardBrand: detail.card?.brand)
+        draft.loadHidden { try? core.reveal(item.name, field: $0) }
+        return draft
     }
 
-    /// Save changes to an item in a vault made here, and return its name,
-    /// which changes if the nickname did. `form` uses the add form's keys
-    /// ("username", "billing_zip", …): a key left out keeps that value, an
-    /// empty one removes it. Only what changed is sent, in one edit, so a
-    /// rename never leaves two copies.
-    func updateItem(_ item: PhoneItem, fields form: [String: String], folder: String, nickname: String) throws -> String {
-        guard madeHere, let core else { throw VaultError(message: "This vault can only be changed on your Mac.") }
-        let stored = try core.item(item.name)
-        // Hidden values too, so an unchanged one isn't sent again.
-        let original = stored.fields.map { f in
-            FieldInfo(label: f.label, kind: f.kind,
-                      value: f.value ?? (f.kind == .otp ? nil : try? core.reveal(item.name, field: f.label)))
-        }
+    /// An item's name from its nickname, in `folder`: `suggested` without
+    /// one, made unique. An item being edited keeps its name unless the
+    /// nickname changed.
+    func itemName(folder: String, nickname: String, suggested: String, editing: PhoneItem?) -> String {
         let slug = ItemText.slug(nickname)
-        let name = slug.isEmpty || slug == ItemText.slug(item.title)
-            ? item.name : unusedName(folder: folder, nickname: nickname, suggested: slug)
-        let request = EditRequest(name: item.name, rename: name == item.name ? nil : name,
-                                  changes: EditRequest.changes(from: original, to: Self.formFields(form, stored: original)))
+        if let editing, slug.isEmpty || slug == ItemText.slug(editing.title) { return editing.name }
+        return unusedName(folder: folder, nickname: nickname, suggested: suggested)
+    }
+
+    /// Save a draft to a vault made here, and return the item's name. An
+    /// edit sends only what changed, in one edit, so a rename never leaves
+    /// two copies. Throws why it was refused.
+    func save(_ draft: ItemDraft) throws -> String {
+        guard madeHere, let core else { throw VaultError(message: "This vault can only be changed on your Mac.") }
         defer { if let listed = try? core.list() { items = listed } }
-        if !request.isEmpty { try core.edit(request) }
-        flash("Saved \(name.split(separator: "/").last ?? "")")
+        let name: String
+        switch draft.request {
+        case .new(let request):
+            try core.addItem(name: request.name, fields: try Self.phoneFields(request))
+            name = request.name
+            flash("Added \(name.split(separator: "/").last ?? "")")
+        case .edit(let request):
+            if !request.isEmpty { try core.edit(request) }
+            name = request.newName
+            flash("Saved \(name.split(separator: "/").last ?? "")")
+        }
         return name
     }
 
-    /// The fields an add/edit form's values stand for. Stored fields the form
-    /// doesn't cover are kept as they are.
-    static func formFields(_ form: [String: String], stored: [FieldInfo]) -> [SaveField] {
-        // Saved ones keep their labels.
-        let otpLabel = stored.first { $0.kind == .otp }?.label ?? "one-time password"
-        let recoveryLabel = stored.first { ItemText.isRecoveryCodes($0.label) && $0.kind != .otp }?.label
-            ?? ItemText.recoveryCodes
-        let keys: [String: (label: String, kind: FieldKind)] = [
-            "username": ("username", (form["username"] ?? "").contains("@") ? .email : .text),
-            "password": ("password", .concealed),
-            "website": ("website", .url),
-            "otp": (otpLabel, .otp),
-            "recovery_codes": (recoveryLabel, .concealed),
-            "cardholder": ("cardholder", .text),
-            "number": ("number", .concealed),
-            "expiry": ("expiry", .text),
-            "cvv": ("cvv", .concealed),
-            "pin": ("pin", .concealed),
-            "billing_zip": ("billing zip", .text),
-            "card_color": (CardFinish.fieldLabel, .text),
-            "bank": ("bank", .text),
-            "holder": ("account holder", .text),
-            "account_type": ("account type", .text),
-            "routing": ("routing number", .text),
-            "account_number": ("account number", .concealed),
-            "iban": ("iban", .concealed),
-            "swift": ("swift", .text),
+    /// A new item as `stash_add_item` takes it ("billing_zip", "holder", …).
+    static func phoneFields(_ request: SaveRequest) throws -> [String: String] {
+        let keys = [
+            "cardholder": "cardholder", "number": "number", "expiry": "expiry", "cvv": "cvv", "pin": "pin",
+            "billing zip": "billing_zip", CardFinish.fieldLabel: "card_color",
+            "bank": "bank", "account holder": "holder", "account type": "account_type", "routing number": "routing",
+            "account number": "account_number", "iban": "iban", "swift": "swift",
+            "username": "username", "password": "password", "website": "website",
         ]
-        var fields: [SaveField] = []
-        var covered = Set<String>()
-        for (key, value) in form.sorted(by: { $0.key < $1.key }) {
-            guard let (label, kind) = keys[key] else { continue }
-            covered.insert(EditRequest.normalize(label))
-            // Spaces can be part of a password.
-            let value = kind == .concealed && key != "recovery_codes" ? value : value.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !value.isEmpty { fields.append(.init(label: label, kind: kind, value: value)) }
+        var form = ["kind": request.kind.rawValue]
+        for field in request.fields {
+            let key = field.kind == .otp ? "otp"
+                : ItemText.isRecoveryCodes(field.label) ? "recovery_codes"
+                : keys[field.label]
+            guard let key else { throw VaultError(message: "\(field.label) can't be added on this iPhone.") }
+            form[key] = field.value ?? ""
         }
-        for field in stored where !covered.contains(EditRequest.normalize(field.label)) {
-            fields.append(.init(label: field.label, kind: field.kind, value: nil))
-        }
-        return fields
+        return form
     }
 
     /// A card's color only changes how it looks, so any vault allows it.
