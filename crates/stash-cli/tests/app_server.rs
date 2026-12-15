@@ -200,18 +200,21 @@ fn the_app_backend_keeps_a_cards_color() {
     // ...but still not the number.
     assert!(!item.to_string().contains("4242424242424242"));
 
-    // Editing keeps the number and changes the color.
+    // An edit that lists only the color keeps the number.
     let edited = call(
-        "save",
-        json!({ "name": "cards/visa", "original_name": "cards/visa", "kind": "card",
-                "password": "correct horse", "fields": [
-            { "label": "number", "kind": "concealed" },
-            { "label": "card color", "kind": "text", "value": "midnight" },
-        ]}),
+        "edit",
+        json!({ "name": "cards/visa", "password": "correct horse", "edit": { "changes": [
+            { "op": "set", "label": "card color", "kind": "text", "value": "midnight" },
+        ]}}),
     );
     assert!(edited["error"].is_null(), "{edited}");
     let item = call("item", json!({ "name": "cards/visa" }));
     assert_eq!(color(&item), Some(json!("midnight")), "{item}");
+    let number = call(
+        "reveal",
+        json!({ "name": "cards/visa", "field": "number", "password": "correct horse" }),
+    );
+    assert_eq!(number["result"]["value"], "4242424242424242", "{number}");
 
     drop(stdin);
     assert!(child.wait().unwrap().success());

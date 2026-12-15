@@ -14,6 +14,11 @@ let package = Package(
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("Vision"),
             ]
-        )
+        ),
+        .testTarget(
+            name: "StashTests",
+            dependencies: ["Stash"],
+            path: "Tests/StashTests"
+        ),
     ]
 )

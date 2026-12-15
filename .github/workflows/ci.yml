@@ -52,6 +52,9 @@ jobs:
       - name: Build the Mac app
         if: runner.os == 'macOS'
         run: swift build -c release --package-path macos/StashApp
+      - name: Test the Mac app
+        if: runner.os == 'macOS'
+        run: swift test --package-path macos/StashApp
       - name: Build the iPhone app (simulator)
         if: runner.os == 'macOS'
         run: |

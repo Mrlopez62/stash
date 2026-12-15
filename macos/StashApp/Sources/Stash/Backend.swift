@@ -34,7 +34,10 @@ protocol VaultBackend: AnyObject {
     func reveal(_ name: String, field: String) async throws -> String
     func otp(_ name: String) async throws -> OTPCode
     func otpLink(_ name: String) async throws -> OTPLink
+    /// Create an item.
     func save(_ request: SaveRequest) async throws
+    /// Change an existing one.
+    func edit(_ request: EditRequest) async throws
     func delete(_ name: String) async throws
     func generate(length: Int, symbols: Bool) async throws -> String
     func enableTouchID(password: String) async throws
@@ -189,6 +192,7 @@ final class RPCBackend: VaultBackend, @unchecked Sendable {
     func otp(_ name: String) async throws -> OTPCode { try await call("otp", ["name": name], as: OTPCode.self) }
     func otpLink(_ name: String) async throws -> OTPLink { try await call("otp_uri", ["name": name], as: OTPLink.self) }
     func save(_ request: SaveRequest) async throws { _ = try await call("save", request.params) }
+    func edit(_ request: EditRequest) async throws { _ = try await call("edit", request.params) }
     func importPreview(path: String) async throws -> ImportPreview {
         try await call("import_preview", ["path": path], as: ImportPreview.self)
     }

@@ -16,8 +16,9 @@ enum EditorTarget: Identifiable {
     }
 }
 
-/// Create or edit an item. Secret fields you don't touch are sent as "keep",
-/// so editing never loads passwords or 2FA secrets into the app.
+/// Create or edit an item. An edit sends only what changed, so secret fields
+/// you don't touch are never loaded into the app, and a field another app
+/// changed meanwhile is kept.
 struct ItemEditorView: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -32,6 +33,8 @@ struct ItemEditorView: View {
     @ViewState private var secret = ""
     @ViewState private var otp = ""
     @ViewState private var hadOTP = false
+    /// The saved 2FA field's label.
+    @ViewState private var otpLabel = "one-time password"
     @ViewState private var removeOTP = false
     @ViewState private var recoveryCodes = ""
     /// The saved recovery codes' label; nil if there are none (or they were
@@ -40,6 +43,8 @@ struct ItemEditorView: View {
     @ViewState private var recoveryLoaded = false
     @ViewState private var notes = ""
     @ViewState private var notesLoaded = false
+    /// The notes as loaded to edit, to tell whether they changed.
+    @ViewState private var loadedNotes: String?
     @ViewState private var hadNotes = false
     /// Visible custom fields (editable) and hidden ones (kept as they are).
     @ViewState private var custom: [CustomField] = []
@@ -142,6 +147,7 @@ struct ItemEditorView: View {
                                 Button {
                                     Task {
                                         notes = await model.reveal("notes") ?? ""
+                                        loadedNotes = notes
                                         notesLoaded = true
                                     }
                                 } label: {
@@ -578,6 +584,17 @@ struct ItemEditorView: View {
         return true
     }
 
+    /// The labels this kind's form fills in itself.
+    private var formLabels: [String] {
+        switch kind {
+        case .login: ["username", "password", "website", otpLabel] + [storedRecovery ?? ItemText.recoveryCodes]
+        case .secret: [secretLabel]
+        case .card: ["cardholder", "number", "expiry", "cvv", "pin", "billing zip", CardFinish.fieldLabel]
+        case .bank: ["bank", "account holder", "account type", "routing number", "account number", "iban", "swift", "pin"]
+        case .note, .ssh: []
+        }
+    }
+
     /// Everything that stops a save, in the order the fields appear.
     private var issues: [FormIssue] {
         var found: [FormIssue] = []
@@ -617,6 +634,16 @@ struct ItemEditorView: View {
         }
         if custom.contains(where: { $0.label.trimmingCharacters(in: .whitespaces).isEmpty }) {
             add(.customLabels, "Every field needs a label.")
+        } else if kind != .note && kind != .ssh {
+            // Labels that differ only in case, spaces, - or _ are one field.
+            // Ones saved before that rule are left as they are.
+            let saved = Set(original?.fields.map(\.label) ?? [])
+            var taken = Set((formLabels + keptHidden.map(\.label) + custom.map(\.label).filter(saved.contains))
+                .map(EditRequest.normalize))
+            let added = custom.map { $0.label.trimmingCharacters(in: .whitespaces) }.filter { !saved.contains($0) }
+            if added.contains(where: { !taken.insert(EditRequest.normalize($0)).inserted }) {
+                add(.customLabels, "Each field needs its own label.")
+            }
         }
         return found
     }
@@ -655,7 +682,9 @@ struct ItemEditorView: View {
                 switch (d.kind, f.label) {
                 case (.login, "username"): username = f.value ?? ""
                 case (.login, "website"): website = f.value ?? ""
-                case (.login, _) where f.kind == .otp && !hadOTP: hadOTP = true
+                case (.login, _) where f.kind == .otp && !hadOTP:
+                    hadOTP = true
+                    otpLabel = f.label
                 case (.login, "password"): break
                 case (.login, _) where ItemText.isRecoveryCodes(f.label) && f.kind != .otp && storedRecovery == nil:
                     storedRecovery = f.label
@@ -701,9 +730,9 @@ struct ItemEditorView: View {
             fields.append(.init(label: "password", kind: .concealed, value: isNew ? secret : keepOrNew(secret)))
             if !website.isEmpty { fields.append(.init(label: "website", kind: .url, value: website)) }
             if !otp.isEmpty {
-                fields.append(.init(label: "one-time password", kind: .otp, value: otp))
+                fields.append(.init(label: otpLabel, kind: .otp, value: otp))
             } else if hadOTP && !removeOTP {
-                fields.append(.init(label: "one-time password", kind: .otp, value: nil))
+                fields.append(.init(label: otpLabel, kind: .otp, value: nil))
             }
             if let stored = storedRecovery, !recoveryLoaded {
                 fields.append(.init(label: stored, kind: .concealed, value: nil))
@@ -733,19 +762,20 @@ struct ItemEditorView: View {
         case .note, .ssh:
             break
         }
-        if kind == .ssh {
-            fields += keptHidden.map { .init(label: $0.label, kind: $0.kind, value: nil) }
-        } else if kind != .note {
+        // A note's and an SSH key's other fields aren't shown, so they're
+        // sent unchanged and kept.
+        if kind != .ssh {
             fields += custom.map { .init(label: $0.label.trimmingCharacters(in: .whitespaces), kind: $0.kind, value: $0.value) }
-            fields += keptHidden.map { .init(label: $0.label, kind: $0.kind, value: nil) }
         }
-        let request = SaveRequest(
-            name: name.trimmingCharacters(in: .whitespaces),
-            originalName: original?.name,
-            kind: kind,
-            fields: fields,
-            notes: (notesLoaded || !hadNotes) ? notes : nil)
-        if await model.save(request) {
+        fields += keptHidden.map { .init(label: $0.label, kind: $0.kind, value: nil) }
+        let trimmedName = name.trimmingCharacters(in: .whitespaces)
+        let saved = if let original {
+            await model.edit(EditRequest(original: original, name: trimmedName, fields: fields,
+                                         loadedNotes: loadedNotes, notes: notes))
+        } else {
+            await model.save(SaveRequest(name: trimmedName, kind: kind, fields: fields, notes: notes))
+        }
+        if saved {
             secret = ""
             otp = ""
             recoveryCodes = ""
