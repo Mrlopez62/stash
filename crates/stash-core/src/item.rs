@@ -19,6 +19,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::field::{self, Shown, Value, label_key};
 use crate::{Error, payment, ssh};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +178,8 @@ pub const ONE_TIME_PASSWORD: &str = "one-time password";
 /// A login's recovery (or backup) codes, for getting in without its 2FA: one
 /// per line, always concealed.
 pub const RECOVERY_CODES: &str = "recovery codes";
+/// A login's password from before the browser saved a new one.
+pub const PREVIOUS_PASSWORD: &str = "previous password";
 pub const CARDHOLDER: &str = "cardholder";
 pub const CARD_NUMBER: &str = "number";
 pub const EXPIRY: &str = "expiry";
@@ -348,85 +351,32 @@ impl Item {
         ssh::KeyPair::from_openssh(&text.value, None)
     }
 
-    /// Put payment fields in their canonical form (digits-only card and
-    /// routing numbers, MM/YY expiry, compact uppercase IBAN). Done on every
-    /// save, so edits from any client end up the same as new items.
+    /// Put standard fields in their canonical form (see [`field::STANDARD`]):
+    /// the kind each is stored as (a card's number is always concealed,
+    /// whatever kind a client sent), digits-only card and routing numbers,
+    /// MM/YY expiry, compact uppercase IBAN, one recovery code per line.
+    /// Done on every save, so edits from any client end up the same as new
+    /// items. Custom fields are left as they are.
     pub fn normalize(&mut self) {
-        // The secret parts of cards, bank accounts, and SSH keys are always
-        // concealed, whatever kind a client sent them as.
-        let secret_labels: &[&str] = match self.kind {
-            Kind::Card => &[CARD_NUMBER, CVV, PIN],
-            Kind::Bank => &[ACCOUNT_NUMBER, IBAN, PIN],
-            Kind::Ssh => &[PRIVATE_KEY],
-            _ => &[],
-        };
-        for field in &mut self.fields {
-            if secret_labels.contains(&field.label.as_str()) {
-                field.kind = FieldKind::Concealed;
+        for f in &mut self.fields {
+            let Some(standard) = field::standard(self.kind, &f.label) else {
+                continue;
+            };
+            // A 2FA secret labelled as recovery codes is left alone.
+            if standard.value == Value::Lines && f.kind == FieldKind::Otp {
+                continue;
             }
-        }
-        if self.kind == Kind::Login {
-            self.normalize_recovery_codes();
+            if let Some(kind) = standard.stored_as {
+                f.kind = kind;
+            }
+            if let Some(clean) = standard.clean(&f.value) {
+                // Wipe the old value before it's freed.
+                f.value.zeroize();
+                f.value = clean.to_string();
+            }
         }
         if self.kind == Kind::Ssh {
             self.derive_ssh_fields();
-            return;
-        }
-        if !self.kind.is_payment() {
-            return;
-        }
-        for field in &mut self.fields {
-            let normalized = match field.label.as_str() {
-                CARD_NUMBER | ROUTING_NUMBER => Some(payment::digits(&field.value).to_string()),
-                EXPIRY => payment::parse_expiry(&field.value)
-                    .ok()
-                    .map(|(m, y)| payment::format_expiry(m, y)),
-                IBAN => Some(
-                    field
-                        .value
-                        .chars()
-                        .filter(|c| !c.is_whitespace())
-                        .collect::<String>()
-                        .to_uppercase(),
-                ),
-                SWIFT => Some(field.value.trim().to_uppercase()),
-                _ => None,
-            };
-            match normalized {
-                Some(v) if v != field.value => {
-                    field.value.zeroize();
-                    field.value = v;
-                }
-                // Unchanged: wipe the copy before it's freed.
-                Some(mut v) => v.zeroize(),
-                None => {}
-            }
-        }
-    }
-
-    /// Recovery codes are concealed however they were added, one per line with
-    /// no stray spaces or blank lines. Spaces inside a code are kept.
-    fn normalize_recovery_codes(&mut self) {
-        let wanted = normalize(RECOVERY_CODES);
-        for field in &mut self.fields {
-            if normalize(&field.label) != wanted || field.kind == FieldKind::Otp {
-                continue;
-            }
-            field.kind = FieldKind::Concealed;
-            // Never longer than the original, so it's not reallocated (which
-            // would leave an unwiped copy behind).
-            let mut clean = String::with_capacity(field.value.len());
-            for line in field.value.lines().map(str::trim) {
-                if line.is_empty() {
-                    continue;
-                }
-                if !clean.is_empty() {
-                    clean.push('\n');
-                }
-                clean.push_str(line);
-            }
-            field.value.zeroize();
-            field.value = clean;
         }
     }
 
@@ -439,7 +389,11 @@ impl Item {
             (FINGERPRINT, pair.fingerprint()),
         ];
         for (label, value) in derived {
-            match self.fields.iter_mut().find(|f| f.label == label) {
+            match self
+                .fields
+                .iter_mut()
+                .find(|f| label_key(&f.label) == label_key(label))
+            {
                 Some(f) => {
                     f.kind = FieldKind::Text;
                     f.value = value;
@@ -572,24 +526,13 @@ impl Item {
     /// text or email field), `url`/`website` (first URL), `otp`/`totp`/`2fa`/
     /// `code` (first one-time password), and `notes`.
     pub fn field(&self, selector: &str) -> Option<FieldValue<'_>> {
-        let wanted = normalize(selector);
-        if let Some(f) = self.fields.iter().find(|f| normalize(&f.label) == wanted) {
+        let wanted = label_key(selector);
+        if let Some(f) = self.fields.iter().find(|f| label_key(&f.label) == wanted) {
             return Some(value_of(f));
         }
         let by_kind = |pred: fn(&Field) -> bool| self.fields.iter().find(|f| pred(f)).map(value_of);
-        // Common names for payment fields.
-        let alias = match wanted.as_str() {
-            "cardnumber" | "card" | "pan" => Some(CARD_NUMBER),
-            "cvc" | "csc" | "securitycode" | "cvv2" => Some(CVV),
-            "exp" | "expiration" | "expirationdate" | "expires" => Some(EXPIRY),
-            "name" | "nameoncard" | "holder" if self.kind == Kind::Card => Some(CARDHOLDER),
-            "zip" | "postcode" | "postalcode" => Some(BILLING_ZIP),
-            "account" | "accountno" => Some(ACCOUNT_NUMBER),
-            "routing" | "aba" | "routingno" => Some(ROUTING_NUMBER),
-            "bic" | "swiftcode" => Some(SWIFT),
-            "recoverycode" | "backupcode" | "backupcodes" => Some(RECOVERY_CODES),
-            _ => None,
-        };
+        // Other names for standard fields: `#pan`, `#cvc`, `#bic`.
+        let alias = field::aliased(self.kind, &wanted).map(|f| f.label);
         if let Some(f) = alias.and_then(|label| self.labeled(label)) {
             return Some(value_of(f));
         }
@@ -608,17 +551,17 @@ impl Item {
     }
 
     pub fn labeled(&self, label: &str) -> Option<&Field> {
-        let wanted = normalize(label);
-        self.fields.iter().find(|f| normalize(&f.label) == wanted)
+        let wanted = label_key(label);
+        self.fields.iter().find(|f| label_key(&f.label) == wanted)
     }
 
     /// Set a field's value and kind, adding the field if it doesn't exist.
     pub fn set(&mut self, label: &str, kind: FieldKind, value: impl Into<String>) {
-        let wanted = normalize(label);
+        let wanted = label_key(label);
         match self
             .fields
             .iter_mut()
-            .find(|f| normalize(&f.label) == wanted)
+            .find(|f| label_key(&f.label) == wanted)
         {
             Some(field) => {
                 // Wipe the old value before it's freed.
@@ -650,33 +593,22 @@ impl Item {
     pub fn redacted(&self) -> Item {
         let mut copy = self.clone();
         copy.summary = self.subtitle();
-        // An allowlist, not the field's kind: a kind can be changed by
-        // whoever edits the item, but a value is only shown here if it's
-        // one of these known non-secret details.
-        let public: &[&str] = match self.kind {
-            Kind::Card => &[CARDHOLDER, EXPIRY, BILLING_ZIP],
-            Kind::Bank => &[
-                BANK_NAME,
-                ACCOUNT_HOLDER,
-                ACCOUNT_TYPE,
-                ROUTING_NUMBER,
-                SWIFT,
-            ],
-            Kind::Ssh => &[PUBLIC_KEY, FINGERPRINT],
-            _ => &[],
-        };
-        for field in &mut copy.fields {
-            // A card's color is how the apps draw it, so it's shown without
-            // the sensitive key, but only as one of the known color names.
-            let color = self.kind == Kind::Card
-                && field.label == CARD_COLOR
-                && CARD_COLORS.contains(&field.value.as_str());
-            if color {
-                field.kind = FieldKind::Text;
-            } else if !public.contains(&field.label.as_str()) {
-                field.value.zeroize();
-                field.value.clear();
-                field.kind = FieldKind::Concealed;
+        // An allowlist of standard fields, not the field's kind: a kind can
+        // be changed by whoever edits the item, but a value is only shown
+        // here if it's a known non-secret detail (cardholder, expiry, SSH
+        // public key, a card's color if it's one of the known ones).
+        for f in &mut copy.fields {
+            match field::standard(self.kind, &f.label) {
+                Some(standard) if standard.shows_redacted(&f.value) => {
+                    if standard.shown == Shown::Appearance {
+                        f.kind = FieldKind::Text;
+                    }
+                }
+                _ => {
+                    f.value.zeroize();
+                    f.value.clear();
+                    f.kind = FieldKind::Concealed;
+                }
             }
         }
         copy.notes.zeroize();
@@ -706,15 +638,6 @@ fn value_of(f: &Field) -> FieldValue<'_> {
     } else {
         FieldValue::Plain(&f.value)
     }
-}
-
-/// What a label is, for matching: case, spaces, dashes, and underscores aside.
-pub(crate) fn normalize(label: &str) -> String {
-    label
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '-' | '_'))
-        .flat_map(char::to_lowercase)
-        .collect()
 }
 
 #[cfg(test)]
@@ -999,5 +922,60 @@ mod tests {
         assert_eq!(redacted.labeled(CARDHOLDER).unwrap().value, "J");
         card.normalize();
         assert_eq!(card.labeled(CVV).unwrap().kind, FieldKind::Concealed);
+    }
+
+    #[test]
+    fn standard_fields_match_however_their_label_is_written() {
+        let mut card = visa();
+        card.fields.retain(|f| f.label != CVV);
+        // Added through an edit as typed, and as text.
+        card.fields.push(Field::new("CVV", FieldKind::Text, "123"));
+        card.fields
+            .push(Field::new("Billing-Zip", FieldKind::Text, "94110"));
+        card.normalize();
+        assert_eq!(card.labeled(CVV).unwrap().kind, FieldKind::Concealed);
+        let redacted = card.redacted();
+        assert_eq!(redacted.labeled(CVV).unwrap().value, "");
+        assert_eq!(redacted.labeled(BILLING_ZIP).unwrap().value, "94110");
+    }
+
+    #[test]
+    fn aliases_only_name_fields_in_their_kind_of_item() {
+        assert!(matches!(visa().field("pan"), Some(FieldValue::Plain(n)) if n.len() == 16));
+        let mut login = github();
+        login.set("number", FieldKind::Text, "42");
+        assert!(login.field("pan").is_none());
+    }
+
+    /// Every standard field, in an item of each kind it belongs to: the
+    /// redacted copy shows the public ones and blanks the secret ones, and a
+    /// custom field is blanked whatever its kind.
+    #[test]
+    fn redaction_follows_every_standard_field() {
+        for kind in [Kind::Card, Kind::Bank, Kind::Ssh] {
+            let mut item = Item::with(kind, Vec::new());
+            for f in field::STANDARD.iter().filter(|f| f.kinds.contains(&kind)) {
+                let value = match f.value {
+                    Value::OneOf(allowed) => allowed[0],
+                    _ => "value",
+                };
+                item.fields
+                    .push(Field::new(f.label, FieldKind::Text, value));
+            }
+            item.fields
+                .push(Field::new("security answer", FieldKind::Text, "ridley"));
+            let redacted = item.redacted();
+            for (f, original) in redacted.fields.iter().zip(&item.fields) {
+                match field::standard(kind, &f.label) {
+                    Some(s) if s.secrecy == field::Secrecy::Public => {
+                        assert_eq!(f.value, original.value, "{kind} {}", f.label);
+                    }
+                    _ => {
+                        assert_eq!(f.value, "", "{kind} {}", f.label);
+                        assert_eq!(f.kind, FieldKind::Concealed);
+                    }
+                }
+            }
+        }
     }
 }

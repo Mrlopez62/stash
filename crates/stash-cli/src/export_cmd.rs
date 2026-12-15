@@ -11,11 +11,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use stash_core::item::{
-    ACCOUNT_HOLDER, ACCOUNT_NUMBER, ACCOUNT_TYPE, BANK_NAME, BILLING_ZIP, CARD_COLOR, CARD_NUMBER,
-    CARDHOLDER, CVV, EXPIRY, IBAN, ONE_TIME_PASSWORD, PASSWORD, PIN, ROUTING_NUMBER, SWIFT,
-    USERNAME, WEBSITE,
-};
+use stash_core::field;
 use stash_core::{FieldKind, Item, KdfParams, Kind, Vault};
 use zeroize::Zeroizing;
 
@@ -31,53 +27,21 @@ pub struct Options {
     pub logins: bool,
 }
 
-/// Only the standard fields go to the phone. Notes and custom fields can hold
-/// anything (security answers), recovery codes get someone past a login's 2FA,
-/// and a login's saved previous
-/// password is of no use there. Labels match the way `Item::labeled` matches
-/// them ("Password", "one_time password"), and a login keeps its 2FA whatever
-/// it's called, so nothing standard is lost to how it was written.
+/// Only standard fields marked for the phone go there (see
+/// [`stash_core::field::STANDARD`]). Notes and custom fields can hold anything
+/// (security answers), recovery codes get someone past a login's 2FA, and a
+/// login's saved previous password is of no use there. Labels match however
+/// they're written ("Password", "one_time password"), and a login keeps its
+/// 2FA whatever it's called, so nothing standard is lost to how it was
+/// written.
 fn for_phone(item: &Item) -> Item {
-    let keep: &[&str] = match item.kind {
-        Kind::Login => &[USERNAME, PASSWORD, WEBSITE, ONE_TIME_PASSWORD],
-        Kind::Card => &[
-            CARDHOLDER,
-            CARD_NUMBER,
-            EXPIRY,
-            CVV,
-            PIN,
-            BILLING_ZIP,
-            CARD_COLOR,
-        ],
-        Kind::Bank => &[
-            BANK_NAME,
-            ACCOUNT_HOLDER,
-            ACCOUNT_TYPE,
-            ROUTING_NUMBER,
-            ACCOUNT_NUMBER,
-            IBAN,
-            SWIFT,
-            PIN,
-        ],
-        _ => &[],
-    };
-    let keep: Vec<String> = keep.iter().map(|l| label_key(l)).collect();
     let mut copy = item.clone();
     copy.notes.clear();
     copy.fields.retain(|f| {
         (item.kind == Kind::Login && f.kind == FieldKind::Otp)
-            || keep.contains(&label_key(&f.label))
+            || field::standard(item.kind, &f.label).is_some_and(|s| s.to_phone)
     });
     copy
-}
-
-/// What a label is, for matching: case, spaces, dashes, and underscores aside.
-fn label_key(label: &str) -> String {
-    label
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '-' | '_'))
-        .flat_map(char::to_lowercase)
-        .collect()
 }
 
 pub fn export_phone(
@@ -210,7 +174,10 @@ fn phone_password() -> Result<Zeroizing<String>> {
 
 #[cfg(test)]
 mod tests {
-    use stash_core::item::RECOVERY_CODES;
+    use stash_core::item::{
+        CARD_COLOR, CardDetails, ONE_TIME_PASSWORD, PASSWORD, PREVIOUS_PASSWORD, RECOVERY_CODES,
+        USERNAME, WEBSITE,
+    };
 
     use super::*;
 
@@ -218,7 +185,7 @@ mod tests {
     fn only_standard_fields_go_to_the_phone() {
         let mut login = Item::login(Some("samus"), "secret", Some("https://example.com"));
         login.notes = "recovery codes".to_owned();
-        login.set("previous password", FieldKind::Concealed, "old");
+        login.set(PREVIOUS_PASSWORD, FieldKind::Concealed, "old");
         login.set(RECOVERY_CODES, FieldKind::Concealed, "aaaa-1111");
         login.set("security answer", FieldKind::Concealed, "ridley");
         login.set(ONE_TIME_PASSWORD, FieldKind::Otp, "JBSWY3DPEHPK3PXP");
@@ -230,18 +197,15 @@ mod tests {
 
     #[test]
     fn a_cards_color_goes_to_the_phone() {
-        let mut card = Item::card(&stash_core::item::CardDetails {
+        let mut card = Item::card(&CardDetails {
             number: "4242 4242 4242 4242",
             ..Default::default()
         })
         .unwrap();
-        card.set(stash_core::item::CARD_COLOR, FieldKind::Text, "plum");
+        card.set(CARD_COLOR, FieldKind::Text, "plum");
         let phone = for_phone(&card);
         assert_eq!(phone.fields.len(), card.fields.len());
-        assert_eq!(
-            phone.labeled(stash_core::item::CARD_COLOR).unwrap().value,
-            "plum"
-        );
+        assert_eq!(phone.labeled(CARD_COLOR).unwrap().value, "plum");
     }
 
     #[test]
