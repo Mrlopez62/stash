@@ -143,7 +143,7 @@ pub fn add_login(vault: &mut Vault, name: &str, login: &LoginArgs, force: bool) 
     if login.otp {
         item.set(ONE_TIME_PASSWORD, FieldKind::Otp, read_otp()?.as_str());
     }
-    vault.put(name, &item, force)?;
+    vault.add_item(name, &item, force)?;
     eprintln!("Saved login {name}");
     Ok(())
 }
@@ -263,7 +263,7 @@ pub fn add_card(vault: &mut Vault, name: &str, p: &PaymentArgs, force: bool) -> 
         pin: pin.as_deref().map(String::as_str),
         billing_zip: zip.as_deref(),
     })?;
-    vault.put(name, &card, force)?;
+    vault.add_item(name, &card, force)?;
     eprintln!(
         "Saved card {name} ({})",
         card.subtitle().unwrap_or_default()
@@ -295,7 +295,7 @@ pub fn add_bank(vault: &mut Vault, name: &str, p: &PaymentArgs, force: bool) -> 
         swift: p.swift.as_deref(),
         pin: pin.as_deref().map(String::as_str),
     })?;
-    vault.put(name, &bank, force)?;
+    vault.add_item(name, &bank, force)?;
     eprintln!(
         "Saved bank account {name} ({})",
         bank.subtitle().unwrap_or_default()
@@ -306,7 +306,7 @@ pub fn add_bank(vault: &mut Vault, name: &str, p: &PaymentArgs, force: bool) -> 
 pub fn add_note(vault: &mut Vault, name: &str, force: bool) -> Result<()> {
     check_can_add(vault, name, force, true)?;
     let text = read_text("Note: ")?;
-    vault.put(name, &Item::note(text.as_str()), force)?;
+    vault.add_item(name, &Item::note(text.as_str()), force)?;
     eprintln!("Saved note {name}");
     Ok(())
 }

@@ -564,7 +564,9 @@ impl<P: Prompt> Host<P> {
                     free_name(&vault, &base, username.as_deref()).map_err(|e| e.to_string())?;
                 let website = site::origin(&url).ok_or("this page can't be saved")?;
                 let item = Item::login(username.as_deref(), &password, Some(&website));
-                vault.put(&name, &item, false).map_err(|e| e.to_string())?;
+                vault
+                    .add_item(&name, &item, false)
+                    .map_err(|e| e.to_string())?;
                 (name, "created")
             }
         };
@@ -639,7 +641,9 @@ impl<P: Prompt> Host<P> {
             .join("-");
         let base = format!("cards/{brand}-{}", stash_core::payment::last4(&card.number));
         let name = free_name(&vault, &base, None).map_err(|e| e.to_string())?;
-        vault.put(&name, &item, false).map_err(|e| e.to_string())?;
+        vault
+            .add_item(&name, &item, false)
+            .map_err(|e| e.to_string())?;
         drop(vault);
         let event = audit::Event {
             time: audit::now_rfc3339(),

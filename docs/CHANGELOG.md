@@ -15,8 +15,8 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 - **Mac app errors no longer vanish.** A failed reveal, copy, or 2FA code in the main window now shows a dismissable message, and Quick Access shows its own. Before, nothing appeared.
-
-### Fixed
+- **A new item follows the same rules as an edit,** from the Mac and iPhone apps, the CLI, and the browser. One with two fields of the same name (`password` and `Password`), or a card color stash doesn't have, is refused, as an edit already refused it. Blank fields are left out. Imports and `stash export --phone` still copy items as they are.
+- **The iPhone app adds items the way the Mac app does,** so a field the Mac app allows is no longer refused with "can't be added on this iPhone".
 - **A bank account's IBAN row in the Mac app showed the account number's last four digits** when the account has both. Each hidden number now shows its own last four, or only dots when an account saved by an older version doesn't say. Card faces, lists, and the browser's "already saved" check for cards now use the summary's facts (brand, last four, expiry) instead of reading them back out of its text.
 - **`stash export --phone` keeps a card's color.** Before, the phone vault left it out and counted the card as having custom fields left behind.
 - **A card or bank field is recognized however its label is written.** A CVV added as `CVV` or a PIN as `Pin` is now always stored hidden, as `cvv` and `pin` were. Before, `stash show` could print it.

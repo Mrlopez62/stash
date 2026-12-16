@@ -25,8 +25,8 @@ use stash_core::generate::{self, Rules};
 use stash_core::import;
 use stash_core::item::{FieldValue, Summary};
 use stash_core::otp::Totp;
-use stash_core::{Edit, Error, Field, FieldKind, Item, KdfParams, Kind, Vault};
-use zeroize::{Zeroize, Zeroizing};
+use stash_core::{Edit, Error, FieldKind, Item, KdfParams, Kind, NewItem, Vault};
+use zeroize::Zeroizing;
 
 use crate::unlock::{Guard, Needs, Open, Password, Policy, Prompt, Refusal, TouchId};
 use crate::{text, touchid};
@@ -71,7 +71,7 @@ impl From<Error> for Failure {
     fn from(e: Error) -> Self {
         let code = match &e {
             Error::NotFound(_) | Error::NoSuchField(..) => code::NOT_FOUND,
-            Error::InvalidEdit(_) | Error::InvalidOtp(_) => code::INVALID_PARAMS,
+            Error::InvalidItem(_) | Error::InvalidOtp(_) => code::INVALID_PARAMS,
             Error::WrongPassword => code::WRONG_PASSWORD,
             Error::NeedsUpgrade | Error::UpgradeBlocked => code::NEEDS_UPGRADE,
             Error::AlreadyExists(_) => code::ALREADY_EXISTS,
@@ -455,13 +455,13 @@ impl<P: Prompt> Server<P> {
         }
         let request: SaveRequest = serde_json::from_value(params.clone())
             .map_err(|e| Failure::params(format!("invalid item: {e}")))?;
-        if request.kind.is_sensitive() {
+        if request.item.kind.is_sensitive() {
             let reason = format!("save “{}” in the stash app", request.name);
             let mut vault = self.sensitive_vault(params, &reason)?;
-            return save_item(&mut vault, &request);
+            return save_item(&mut vault, request);
         }
         let mut vault = self.vault()?;
-        save_item(&mut vault, &request)
+        save_item(&mut vault, request)
     }
 
     /// Change an existing item: `{"name": …, "edit": {"rename", "notes",
@@ -520,7 +520,7 @@ impl<P: Prompt> Server<P> {
         if vault.contains(name)? {
             return Err(Error::AlreadyExists(name.to_owned()).into());
         }
-        vault.put(name, &Item::ssh_key(pair), false)?;
+        vault.add_item(name, &Item::ssh_key(pair), false)?;
         Ok(json!({ "public_key": pair.public_line(), "fingerprint": pair.fingerprint() }))
     }
 
@@ -636,33 +636,12 @@ fn import_preview(params: &Value) -> Reply {
     Ok(json!({ "format": found.format, "entries": entries, "skipped": skipped }))
 }
 
-#[derive(Deserialize)]
-struct SaveField {
-    label: String,
-    kind: FieldKind,
-    value: String,
-}
-
-impl Drop for SaveField {
-    fn drop(&mut self) {
-        self.value.zeroize();
-    }
-}
-
+/// `{"name": …}` alongside the item as [`NewItem`] decodes it.
 #[derive(Deserialize)]
 struct SaveRequest {
     name: String,
-    kind: Kind,
-    #[serde(default)]
-    fields: Vec<SaveField>,
-    #[serde(default)]
-    notes: String,
-}
-
-impl Drop for SaveRequest {
-    fn drop(&mut self) {
-        self.notes.zeroize();
-    }
+    #[serde(flatten)]
+    item: NewItem,
 }
 
 fn generate_password(params: &Value) -> Reply {
@@ -752,30 +731,10 @@ fn reveal_value(vault: &Vault, name: &str, field: &str) -> Reply {
     Ok(json!({ "value": value.as_str() }))
 }
 
-/// Create an item from what the app sent.
-fn save_item(vault: &mut Vault, request: &SaveRequest) -> Reply {
-    let mut fields = Vec::with_capacity(request.fields.len());
-    for f in &request.fields {
-        if f.kind == FieldKind::Otp {
-            Totp::parse_new(&f.value).map_err(|e| Failure::params(format!("{}: {e}", f.label)))?;
-        }
-        fields.push(Field::new(&f.label, f.kind, &f.value));
-    }
-    if request.kind == Kind::Secret && fields.first().is_none_or(|f| f.value.is_empty()) {
-        return Err(Failure::params("a secret needs a value"));
-    }
-    let mut item = Item {
-        kind: request.kind,
-        fields,
-        notes: request.notes.clone(),
-        created: 0,
-        updated: 0,
-        masked: None,
-        summary_text: None,
-    };
-    let result = vault.put(&request.name, &item, false);
-    item.notes.zeroize();
-    result?;
+/// Create an item from what the app sent, checked as new input.
+fn save_item(vault: &mut Vault, request: SaveRequest) -> Reply {
+    let item = request.item.into_item();
+    vault.add_item(&request.name, &item, false)?;
     Ok(json!({}))
 }
 
@@ -1004,6 +963,32 @@ mod tests {
             json!({ "name": "work/github", "edit": { "rename": "other" } }),
         );
         assert_eq!(c, code::ALREADY_EXISTS);
+    }
+
+    #[test]
+    fn save_refuses_what_an_edit_would() {
+        let mut f = Fixture::new();
+        let (c, m) = f.err(
+            "save",
+            json!({ "name": "github", "kind": "login", "fields": [
+                { "label": "password", "kind": "concealed", "value": "a" },
+                { "label": "Password", "kind": "concealed", "value": "b" },
+                { "label": "pass_word", "kind": "concealed", "value": "c" },
+            ] }),
+        );
+        assert_eq!(c, code::INVALID_PARAMS);
+        assert_eq!(m, "there's already a field called `Password`");
+        f.prompt.not_set_up(false);
+        let (c, m) = f.err(
+            "save",
+            json!({ "name": "cards/visa", "kind": "card", "fields": [
+                { "label": "number", "kind": "concealed", "value": "4242424242424242" },
+                { "label": "card color", "kind": "text", "value": "pin is 1234" },
+            ] }),
+        );
+        assert_eq!(c, code::INVALID_PARAMS);
+        assert_eq!(m, "unknown card color");
+        assert_eq!(f.ok("list", json!({}))["items"], json!([]));
     }
 
     #[test]

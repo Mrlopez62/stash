@@ -410,6 +410,14 @@ impl Item {
         }
     }
 
+    /// A secret's value is its first field, so it must have one.
+    pub(crate) fn check_secret(&self) -> Result<(), Error> {
+        if self.kind == Kind::Secret && self.fields.first().is_none_or(|f| f.value.is_empty()) {
+            return Err(Error::InvalidItem("a secret needs a value".into()));
+        }
+        Ok(())
+    }
+
     /// Check a card's, bank account's, or SSH key's fields. Other kinds
     /// always pass.
     pub fn validate(&self) -> Result<(), Error> {

@@ -119,19 +119,33 @@ struct WelcomeView: View {
             if SimHooks.shows("create") { creating = true }
             if let pw = SimHooks.createPassword {
                 await model.createVault(password: pw)
-                try? model.addItem(fields: ["kind": "login", "username": "samus@example.com", "password": "Sample-Only-Password1",
-                                            "website": "https://github.com", "otp": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
-                                            "recovery_codes": "4f9c2-81bd7\na03e6-5c1f8\n77d2b-e940a"],
-                                   folder: "logins", nickname: "", suggested: "github")
-                try? model.addItem(fields: ["kind": "card", "cardholder": "Samus Aran", "number": "4242424242424242",
-                                               "expiry": "08/27", "cvv": "123", "billing_zip": "12345"],
-                                      folder: "cards", nickname: "", suggested: "visa-4242")
-                try? model.addItem(fields: ["kind": "card", "cardholder": "Samus Aran", "number": "5555555555554444",
-                                               "expiry": "11/28", "cvv": "456"],
-                                      folder: "cards", nickname: "", suggested: "mastercard-4444")
-                try? model.addItem(fields: ["kind": "bank", "bank": "Chase", "holder": "Samus Aran", "account_type": "checking",
-                                               "routing": "021000021", "account_number": "000123456789"],
-                                      folder: "banks", nickname: "", suggested: "chase-6789")
+                try? model.addItem(.login, fields: [
+                    SaveField(label: "username", kind: .text, value: "samus@example.com"),
+                    SaveField(label: "password", kind: .concealed, value: "Sample-Only-Password1"),
+                    SaveField(label: "website", kind: .url, value: "https://github.com"),
+                    SaveField(label: "one-time password", kind: .otp, value: "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"),
+                    SaveField(label: "recovery codes", kind: .concealed, value: "4f9c2-81bd7\na03e6-5c1f8\n77d2b-e940a"),
+                ], folder: "logins", nickname: "", suggested: "github")
+                try? model.addItem(.card, fields: [
+                    SaveField(label: "cardholder", kind: .text, value: "Samus Aran"),
+                    SaveField(label: "number", kind: .concealed, value: "4242424242424242"),
+                    SaveField(label: "expiry", kind: .text, value: "08/27"),
+                    SaveField(label: "cvv", kind: .concealed, value: "123"),
+                    SaveField(label: "billing zip", kind: .text, value: "12345"),
+                ], folder: "cards", nickname: "", suggested: "visa-4242")
+                try? model.addItem(.card, fields: [
+                    SaveField(label: "cardholder", kind: .text, value: "Samus Aran"),
+                    SaveField(label: "number", kind: .concealed, value: "5555555555554444"),
+                    SaveField(label: "expiry", kind: .text, value: "11/28"),
+                    SaveField(label: "cvv", kind: .concealed, value: "456"),
+                ], folder: "cards", nickname: "", suggested: "mastercard-4444")
+                try? model.addItem(.bank, fields: [
+                    SaveField(label: "bank", kind: .text, value: "Chase"),
+                    SaveField(label: "account holder", kind: .text, value: "Samus Aran"),
+                    SaveField(label: "account type", kind: .text, value: "checking"),
+                    SaveField(label: "routing number", kind: .text, value: "021000021"),
+                    SaveField(label: "account number", kind: .concealed, value: "000123456789"),
+                ], folder: "banks", nickname: "", suggested: "chase-6789")
             }
         }
         #endif

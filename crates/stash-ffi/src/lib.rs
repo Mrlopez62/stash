@@ -21,11 +21,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use stash_core::field::{self, Shown};
-use stash_core::item::{
-    BankDetails, CARD_COLOR, CardDetails, FieldValue, ONE_TIME_PASSWORD, RECOVERY_CODES, Summary,
-};
+use stash_core::item::{CARD_COLOR, FieldValue, Summary};
 use stash_core::otp::Totp;
-use stash_core::{Edit, FieldKind, Item, KdfParams, Kind, Vault, generate};
+use stash_core::{Edit, FieldKind, KdfParams, Kind, NewItem, Vault, generate};
 use zeroize::{Zeroize, Zeroizing};
 
 /// An open vault (opaque to C).
@@ -124,69 +122,10 @@ pub unsafe extern "C" fn stash_create(
     }
 }
 
-/// A login, card, or bank account from JSON (`{"kind": "card", "number", ...}`),
-/// checked the same way as on the Mac.
-fn phone_item(json: &str) -> Result<Item, String> {
-    let v: Value = serde_json::from_str(json).map_err(|_| "invalid item".to_owned())?;
-    let text = |key: &str| {
-        v.get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    };
-    match text("kind") {
-        Some("login") => {
-            // Spaces can be part of a password.
-            let password = v
-                .get("password")
-                .and_then(Value::as_str)
-                .filter(|p| !p.is_empty())
-                .ok_or("Enter a password.")?;
-            let mut item = Item::login(text("username"), password, text("website"));
-            if let Some(otp) = text("otp") {
-                Totp::parse_new(otp).map_err(|e| e.to_string())?;
-                item.set(ONE_TIME_PASSWORD, FieldKind::Otp, otp);
-            }
-            if let Some(codes) = text("recovery_codes") {
-                item.set(RECOVERY_CODES, FieldKind::Concealed, codes);
-            }
-            Ok(item)
-        }
-        Some("card") => {
-            let mut item = Item::card(&CardDetails {
-                cardholder: text("cardholder"),
-                number: text("number").ok_or("Enter the card number.")?,
-                expiry: text("expiry"),
-                cvv: text("cvv"),
-                pin: text("pin"),
-                billing_zip: text("billing_zip"),
-            })
-            .map_err(|e| e.to_string())?;
-            if let Some(color) = text("card_color") {
-                if !field::standard(Kind::Card, CARD_COLOR).is_some_and(|s| s.allows(color)) {
-                    return Err("unknown card color".to_owned());
-                }
-                item.set(CARD_COLOR, FieldKind::Text, color);
-            }
-            Ok(item)
-        }
-        Some("bank") => Item::bank(&BankDetails {
-            bank: text("bank"),
-            holder: text("holder"),
-            account_type: text("account_type"),
-            routing: text("routing"),
-            account_number: text("account_number"),
-            iban: text("iban"),
-            swift: text("swift"),
-            pin: text("pin"),
-        })
-        .map_err(|e| e.to_string()),
-        _ => Err("only logins, cards, and bank accounts can be added here".to_owned()),
-    }
-}
-
-/// Add a login, card, or bank account under `name`, never replacing an item. `json`
-/// describes it (see `phone_item`). False sets `*error`.
+/// Add an item under `name`, never replacing one. `json` is the new item
+/// as the Mac app sends it (`{"kind", "fields": [{"label", "kind",
+/// "value"}], "notes"}`), checked by the core as new input. False sets
+/// `*error`.
 ///
 /// # Safety
 /// `vault` came from a `stash_open_*` or `stash_create` call and holds no
@@ -206,8 +145,13 @@ pub unsafe extern "C" fn stash_add_item(
         set_error(error, "invalid arguments");
         return false;
     };
-    let result = phone_item(json)
-        .and_then(|item| v.vault.put(name, &item, false).map_err(|e| e.to_string()));
+    let result = serde_json::from_str::<NewItem>(json)
+        .map_err(|e| format!("invalid item: {e}"))
+        .and_then(|new| {
+            v.vault
+                .add_item(name, &new.into_item(), false)
+                .map_err(|e| e.to_string())
+        });
     match result {
         Ok(()) => true,
         Err(why) => {
@@ -645,6 +589,7 @@ pub unsafe extern "C" fn stash_string_free(s: *mut c_char) {
 
 #[cfg(test)]
 mod tests {
+    use stash_core::Item;
     use stash_core::KdfParams;
     use stash_core::item::CardDetails;
 
@@ -655,6 +600,15 @@ mod tests {
         let out = unsafe { CStr::from_ptr(s) }.to_str().unwrap().to_owned();
         unsafe { stash_string_free(s) };
         out
+    }
+
+    /// A new item as the apps send it.
+    fn new_item(kind: &str, fields: &[(&str, &str, &str)]) -> CString {
+        let fields: Vec<Value> = fields
+            .iter()
+            .map(|(label, kind, value)| json!({"label": label, "kind": kind, "value": value}))
+            .collect();
+        CString::new(json!({"kind": kind, "fields": fields}).to_string()).unwrap()
     }
 
     #[test]
@@ -678,10 +632,16 @@ mod tests {
         assert!(unsafe { stash_check_vault(c_path.as_ptr(), ptr::null_mut()) });
 
         let name = CString::new("cards/visa-4242").unwrap();
-        let card = CString::new(
-            r#"{"kind":"card","cardholder":"Samus Aran","number":"4242 4242 4242 4242","expiry":"08/27","cvv":"123","pin":""}"#,
-        )
-        .unwrap();
+        let card = new_item(
+            "card",
+            &[
+                ("cardholder", "text", "Samus Aran"),
+                ("number", "concealed", "4242 4242 4242 4242"),
+                ("expiry", "text", "08/27"),
+                ("cvv", "concealed", "123"),
+                ("pin", "concealed", ""),
+            ],
+        );
         assert!(unsafe { stash_add_item(v, name.as_ptr(), card.as_ptr(), &mut error) });
         let field = CString::new("number").unwrap();
         assert_eq!(
@@ -728,21 +688,51 @@ mod tests {
 
         // A mistyped card is refused, as on the Mac.
         let typo_name = CString::new("cards/typo").unwrap();
-        let typo = CString::new(r#"{"kind":"card","number":"4242424242424241"}"#).unwrap();
+        let typo = new_item("card", &[("number", "concealed", "4242424242424241")]);
         assert!(!unsafe { stash_add_item(v, typo_name.as_ptr(), typo.as_ptr(), &mut error) });
         assert!(take(error).contains("typo"));
 
-        // Nothing else can be added this way.
-        let note = CString::new(r#"{"kind":"note","notes":"x"}"#).unwrap();
-        assert!(!unsafe { stash_add_item(v, typo_name.as_ptr(), note.as_ptr(), &mut error) });
+        // The same rules as an edit: one field per label, however it's
+        // written, and only the card colors there are.
+        let twice = new_item(
+            "login",
+            &[
+                ("password", "concealed", "a"),
+                ("Password", "concealed", "b"),
+            ],
+        );
+        assert!(!unsafe { stash_add_item(v, typo_name.as_ptr(), twice.as_ptr(), &mut error) });
+        assert_eq!(take(error), "there's already a field called `Password`");
+        let neon = new_item(
+            "card",
+            &[
+                ("number", "concealed", "4242424242424242"),
+                ("card color", "text", "neon"),
+            ],
+        );
+        assert!(!unsafe { stash_add_item(v, typo_name.as_ptr(), neon.as_ptr(), &mut error) });
+        assert_eq!(take(error), "unknown card color");
+        assert!(!unsafe { stash_add_item(v, typo_name.as_ptr(), ptr::null(), &mut error) });
         take(error);
+        let garbled = CString::new(r#"{"number":"4242"}"#).unwrap();
+        assert!(!unsafe { stash_add_item(v, typo_name.as_ptr(), garbled.as_ptr(), &mut error) });
+        assert!(take(error).starts_with("invalid item"));
 
         // Logins: the password stays out of the item, and is revealed on request.
         let login_name = CString::new("logins/github").unwrap();
-        let login = CString::new(
-            r#"{"kind":"login","username":"samus@example.com","password":" s3cret ","website":"https://github.com","otp":"JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"}"#,
-        )
-        .unwrap();
+        let login = new_item(
+            "login",
+            &[
+                ("username", "text", "samus@example.com"),
+                ("password", "concealed", " s3cret "),
+                ("website", "url", "https://github.com"),
+                (
+                    "one-time password",
+                    "otp",
+                    "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+                ),
+            ],
+        );
         assert!(unsafe { stash_add_item(v, login_name.as_ptr(), login.as_ptr(), &mut error) });
         let shown = take(unsafe { stash_item(v, login_name.as_ptr(), ptr::null_mut()) });
         assert!(!shown.contains("s3cret") && !shown.contains("JBSWY3"));
@@ -788,8 +778,13 @@ mod tests {
             assert!(!unsafe { stash_check_otp(bad.as_ptr(), &mut error) });
             take(error);
         }
-        let from_qr = json!({"kind": "login", "password": "x", "otp": scanned.to_str().unwrap()});
-        let from_qr = CString::new(from_qr.to_string()).unwrap();
+        let from_qr = new_item(
+            "login",
+            &[
+                ("password", "concealed", "x"),
+                ("one-time password", "otp", scanned.to_str().unwrap()),
+            ],
+        );
         let qr_name = CString::new("logins/from-qr").unwrap();
         assert!(unsafe { stash_add_item(v, qr_name.as_ptr(), from_qr.as_ptr(), &mut error) });
         let code = take(unsafe { stash_otp(v, qr_name.as_ptr(), ptr::null_mut()) });
@@ -797,7 +792,13 @@ mod tests {
         assert!(unsafe { stash_remove(v, qr_name.as_ptr(), &mut error) });
 
         // A mistyped 2FA secret is refused.
-        let bad_otp = CString::new(r#"{"kind":"login","password":"x","otp":"short"}"#).unwrap();
+        let bad_otp = new_item(
+            "login",
+            &[
+                ("password", "concealed", "x"),
+                ("one-time password", "otp", "short"),
+            ],
+        );
         let bad_name = CString::new("logins/bad").unwrap();
         assert!(!unsafe { stash_add_item(v, bad_name.as_ptr(), bad_otp.as_ptr(), &mut error) });
         take(error);
@@ -836,10 +837,15 @@ mod tests {
         take(error);
 
         let bank_name = CString::new("banks/chase-6789").unwrap();
-        let bank = CString::new(
-            r#"{"kind":"bank","bank":"Chase","routing":"021000021","account_number":"000123456789","account_type":"checking"}"#,
-        )
-        .unwrap();
+        let bank = new_item(
+            "bank",
+            &[
+                ("bank", "text", "Chase"),
+                ("routing number", "text", "021000021"),
+                ("account number", "concealed", "000123456789"),
+                ("account type", "text", "checking"),
+            ],
+        );
         assert!(unsafe { stash_add_item(v, bank_name.as_ptr(), bank.as_ptr(), &mut error) });
         let list = take(unsafe { stash_list(v, ptr::null_mut()) });
         assert!(list.contains("cards/visa-4242") && list.contains("banks/chase-6789"));

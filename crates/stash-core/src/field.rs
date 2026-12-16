@@ -18,7 +18,8 @@ use crate::item::{
     PREVIOUS_PASSWORD, PRIVATE_KEY, PUBLIC_KEY, RECOVERY_CODES, ROUTING_NUMBER, SWIFT, USERNAME,
     WEBSITE,
 };
-use crate::{FieldKind, Kind, payment};
+use crate::otp::Totp;
+use crate::{Error, Field, FieldKind, Kind, Result, payment};
 
 /// Whether a field's value is safe to show without the sensitive key, in an
 /// item's redacted copy.
@@ -272,6 +273,32 @@ pub(crate) fn aliased(kind: Kind, key: &str) -> Option<&'static StandardField> {
     STANDARD
         .iter()
         .find(|f| f.kinds.contains(&kind) && f.aliases.contains(&key))
+}
+
+/// Check a typed field against the rules for its item's kind: a 2FA secret
+/// must be real, and a standard field's value one it allows. Edits check the
+/// fields they change, and new items every field, so both mean the same by
+/// "allowed". Values saved long ago aren't checked again.
+pub(crate) fn check(kind: Kind, field: &Field) -> Result<()> {
+    if field.kind == FieldKind::Otp {
+        Totp::parse_new(&field.value)?;
+    }
+    if let Some(standard) = standard(kind, &field.label)
+        && !standard.allows(&field.value)
+    {
+        return Err(Error::InvalidItem(format!("unknown {}", standard.label)));
+    }
+    Ok(())
+}
+
+/// Whether a field other than the one at `except` is already called
+/// `label`.
+pub(crate) fn taken(fields: &[Field], except: Option<usize>, label: &str) -> bool {
+    let wanted = label_key(label);
+    fields
+        .iter()
+        .enumerate()
+        .any(|(i, f)| Some(i) != except && label_key(&f.label) == wanted)
 }
 
 /// What a label is, for matching: case, spaces, dashes, and underscores

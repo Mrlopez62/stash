@@ -320,12 +320,12 @@ final class PhoneModel: ObservableObject {
         }
     }
 
-    /// Add a login, card, or bank account to a vault made here. The name comes
-    /// from the nickname or `suggested`, made unique. Throws why it was refused.
-    func addItem(fields: [String: String], folder: String, nickname: String, suggested: String) throws {
+    /// Add an item to a vault made here. The name comes from the nickname or
+    /// `suggested`, made unique. Throws why it was refused.
+    func addItem(_ kind: ItemKind, fields: [SaveField], folder: String, nickname: String, suggested: String) throws {
         guard madeHere, let core else { throw VaultError(message: "This vault can only be changed on your Mac.") }
         let name = unusedName(folder: folder, nickname: nickname, suggested: suggested)
-        try core.addItem(name: name, fields: fields)
+        try core.addItem(SaveRequest(name: name, kind: kind, fields: fields, notes: ""))
         items = try core.list()
         flash("Added \(name.split(separator: "/").last ?? "")")
     }
@@ -373,7 +373,7 @@ final class PhoneModel: ObservableObject {
         let name: String
         switch draft.request {
         case .new(let request):
-            try core.addItem(name: request.name, fields: try Self.phoneFields(request))
+            try core.addItem(request)
             name = request.name
             flash("Added \(name.split(separator: "/").last ?? "")")
         case .edit(let request):
@@ -382,26 +382,6 @@ final class PhoneModel: ObservableObject {
             flash("Saved \(name.split(separator: "/").last ?? "")")
         }
         return name
-    }
-
-    /// A new item as `stash_add_item` takes it ("billing_zip", "holder", …).
-    static func phoneFields(_ request: SaveRequest) throws -> [String: String] {
-        let keys = [
-            "cardholder": "cardholder", "number": "number", "expiry": "expiry", "cvv": "cvv", "pin": "pin",
-            "billing zip": "billing_zip", CardFinish.fieldLabel: "card_color",
-            "bank": "bank", "account holder": "holder", "account type": "account_type", "routing number": "routing",
-            "account number": "account_number", "iban": "iban", "swift": "swift",
-            "username": "username", "password": "password", "website": "website",
-        ]
-        var form = ["kind": request.kind.rawValue]
-        for field in request.fields {
-            let key = field.kind == .otp ? "otp"
-                : ItemText.isRecoveryCodes(field.label) ? "recovery_codes"
-                : keys[field.label]
-            guard let key else { throw VaultError(message: "\(field.label) can't be added on this iPhone.") }
-            form[key] = field.value ?? ""
-        }
-        return form
     }
 
     /// A card's color only changes how it looks, so any vault allows it.

@@ -10,7 +10,6 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::field::{self, label_key};
 use crate::item::{ACCOUNT_NUMBER, CARD_NUMBER, IBAN, PASSWORD, RECOVERY_CODES};
-use crate::otp::Totp;
 use crate::{Error, Field, FieldKind, Item, Kind, Result};
 
 /// Changes to one existing item. Clients send it as JSON:
@@ -89,7 +88,7 @@ impl Edit {
 }
 
 fn invalid(why: impl Into<String>) -> Error {
-    Error::InvalidEdit(why.into())
+    Error::InvalidItem(why.into())
 }
 
 /// Where a label's field is. Items saved before labels had to differ can
@@ -117,14 +116,14 @@ fn new_label(label: &str) -> Result<&str> {
 fn set(item: &mut Item, label: &str, kind: Option<FieldKind>, value: &str) -> Result<()> {
     let Some(at) = position(item, label) else {
         let field = Field::new(new_label(label)?, kind.unwrap_or(FieldKind::Text), value);
-        check(item.kind, &field)?;
+        field::check(item.kind, &field)?;
         // 2FA goes before recovery codes, however they were added.
         let codes = (field.kind == FieldKind::Otp)
             .then(|| position(item, RECOVERY_CODES))
             .flatten();
         item.fields
             .insert(codes.unwrap_or(item.fields.len()), field);
-        return check_secret(item);
+        return item.check_secret();
     };
     let field = &mut item.fields[at];
     if let Some(kind) = kind
@@ -134,8 +133,8 @@ fn set(item: &mut Item, label: &str, kind: Option<FieldKind>, value: &str) -> Re
     }
     field.value.zeroize();
     field.value = value.to_owned();
-    check(item.kind, &item.fields[at])?;
-    check_secret(item)
+    field::check(item.kind, &item.fields[at])?;
+    item.check_secret()
 }
 
 fn set_main(name: &str, item: &mut Item, value: &str) -> Result<()> {
@@ -160,7 +159,7 @@ fn set_main(name: &str, item: &mut Item, value: &str) -> Result<()> {
                     .fields
                     .push(Field::new("value", FieldKind::Concealed, value)),
             }
-            return check_secret(item);
+            return item.check_secret();
         }
         Kind::Note | Kind::Ssh => {
             return Err(invalid(format!(
@@ -197,7 +196,7 @@ fn relabel(name: &str, item: &mut Item, from: &str, to: &str) -> Result<()> {
     }
     check_free(item, at, to)?;
     item.fields[at].label = to.to_owned();
-    check(item.kind, &item.fields[at])
+    field::check(item.kind, &item.fields[at])
 }
 
 fn make_login(name: &str, item: &mut Item) -> Result<()> {
@@ -222,35 +221,8 @@ fn make_login(name: &str, item: &mut Item) -> Result<()> {
 
 /// No field but the one at `at` may already be called `label`.
 fn check_free(item: &Item, at: usize, label: &str) -> Result<()> {
-    let wanted = label_key(label);
-    let taken = item
-        .fields
-        .iter()
-        .enumerate()
-        .any(|(i, f)| i != at && label_key(&f.label) == wanted);
-    if taken {
+    if field::taken(&item.fields, Some(at), label) {
         return Err(invalid(format!("there's already a field called `{label}`")));
-    }
-    Ok(())
-}
-
-/// Check a field that was just changed. Only those: a bad value saved long
-/// ago shouldn't block every other edit.
-fn check(kind: Kind, field: &Field) -> Result<()> {
-    if field.kind == FieldKind::Otp {
-        Totp::parse_new(&field.value)?;
-    }
-    if let Some(standard) = field::standard(kind, &field.label)
-        && !standard.allows(&field.value)
-    {
-        return Err(invalid(format!("unknown {}", standard.label)));
-    }
-    Ok(())
-}
-
-fn check_secret(item: &Item) -> Result<()> {
-    if item.kind == Kind::Secret && item.fields.first().is_none_or(|f| f.value.is_empty()) {
-        return Err(invalid("a secret needs a value"));
     }
     Ok(())
 }

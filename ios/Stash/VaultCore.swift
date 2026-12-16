@@ -120,12 +120,12 @@ final class VaultCore: @unchecked Sendable {
         return String(cString: value)
     }
 
-    /// Add a login, card, or bank account, never replacing one. `fields` holds
-    /// "kind" and its details; the core checks them.
-    func addItem(name: String, fields: [String: String]) throws {
-        let data = try JSONSerialization.data(withJSONObject: fields)
+    /// Add an item, never replacing one. The same request the Mac app
+    /// sends; the core checks it.
+    func addItem(_ request: SaveRequest) throws {
+        let data = try JSONSerialization.data(withJSONObject: request.params)
         var error: UnsafeMutablePointer<CChar>?
-        let ok = name.withCString { n in
+        let ok = request.name.withCString { n in
             String(decoding: data, as: UTF8.self).withCString { stash_add_item(handle, n, $0, &error) }
         }
         if !ok { throw Self.take(error) }

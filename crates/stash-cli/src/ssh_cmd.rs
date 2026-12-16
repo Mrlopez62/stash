@@ -20,7 +20,7 @@ const LAUNCH_AGENT_LABEL: &str = "dev.stash.ssh-agent";
 pub fn generate(vault: &mut Vault, name: &str, comment: Option<&str>, force: bool) -> Result<()> {
     check_can_add(vault, name, force)?;
     let pair = KeyPair::generate(comment.unwrap_or(name))?;
-    vault.put(name, &Item::ssh_key(&pair), force)?;
+    vault.add_item(name, &Item::ssh_key(&pair), force)?;
     eprintln!("Saved SSH key {name} ({})", pair.fingerprint());
     eprintln!(
         "Add this public key to GitHub (Settings → SSH and GPG keys) or a server's authorized_keys:"
@@ -44,7 +44,7 @@ pub fn import(vault: &mut Vault, name: &str, file: &Path, force: bool) -> Result
         }
         other => other?,
     };
-    vault.put(name, &Item::ssh_key(&pair), force)?;
+    vault.add_item(name, &Item::ssh_key(&pair), force)?;
     eprintln!("Imported SSH key {name} ({})", pair.fingerprint());
     eprintln!(
         "The key is now in your vault. Once the stash agent works for you, you can delete {} \

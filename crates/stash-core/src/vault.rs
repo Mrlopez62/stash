@@ -49,6 +49,7 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{self, KdfParams, SALT_LEN, SecretKey};
 use crate::item::{FieldValue, Item, Kind, Summary};
+use crate::new_item;
 use crate::reference::Reference;
 use crate::{Edit, Error, Result, validate_name};
 
@@ -596,6 +597,17 @@ impl Vault {
         }
         let row = seal_item(&self.keys, self.sensitive.as_ref(), name, item)?;
         self.write(name, &row, overwrite)
+    }
+
+    /// Store an item a person just typed, new or (with `replace`) in place
+    /// of one. It's checked as new input first (see [`crate::NewItem`]):
+    /// blank fields are left out, and two fields with the same label, a
+    /// value a field doesn't allow, a 2FA secret too short to be real, or a
+    /// secret with no value are refused. Then as [`Vault::put`].
+    pub fn add_item(&mut self, name: &str, item: &Item, replace: bool) -> Result<()> {
+        let mut item = item.clone();
+        new_item::check(&mut item)?;
+        self.put(name, &item, replace)
     }
 
     /// Change an existing item, keeping whatever the edit doesn't mention
