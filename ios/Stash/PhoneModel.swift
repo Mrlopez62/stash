@@ -320,26 +320,14 @@ final class PhoneModel: ObservableObject {
         }
     }
 
-    /// Add an item to a vault made here. The name comes from the nickname or
-    /// `suggested`, made unique. Throws why it was refused.
-    func addItem(_ kind: ItemKind, fields: [SaveField], folder: String, nickname: String, suggested: String) throws {
+    /// Add an item to a vault made here, named by the core from `hint`
+    /// ("visa 4242") or its website. Throws why it was refused.
+    func addItem(_ kind: ItemKind, fields: [SaveField], hint: String = "", website: String? = nil) throws {
         guard madeHere, let core else { throw VaultError(message: "This vault can only be changed on your Mac.") }
-        let name = unusedName(folder: folder, nickname: nickname, suggested: suggested)
+        let name = try core.suggestName(NameRequest(kind: kind, text: hint, website: website))
         try core.addItem(SaveRequest(name: name, kind: kind, fields: fields, notes: ""))
         items = try core.list()
         flash("Added \(name.split(separator: "/").last ?? "")")
-    }
-
-    private func unusedName(folder: String, nickname: String, suggested: String) -> String {
-        let slug = ItemText.slug(nickname).isEmpty ? ItemText.slug(suggested) : ItemText.slug(nickname)
-        let base = "\(folder)/\(slug)"
-        var name = base
-        var n = 2
-        while items.contains(where: { $0.name == name }) {
-            name = "\(base)-\(n)"
-            n += 1
-        }
-        return name
     }
 
     /// A draft of an item in a vault made here, to fill in its edit form,
@@ -352,13 +340,15 @@ final class PhoneModel: ObservableObject {
         return draft
     }
 
-    /// An item's name from its nickname, in `folder`: `suggested` without
-    /// one, made unique. An item being edited keeps its name unless the
-    /// nickname changed.
-    func itemName(folder: String, nickname: String, suggested: String, editing: ItemSummary?) -> String {
-        let slug = ItemText.slug(nickname)
-        if let editing, slug.isEmpty || slug == ItemText.slug(editing.title) { return editing.name }
-        return unusedName(folder: folder, nickname: nickname, suggested: suggested)
+    /// An item's name, from the core: its nickname, else `hint` ("visa
+    /// 4242"), else its website, made unique. An item being edited keeps its
+    /// name unless the nickname changed. Empty if the core couldn't say.
+    func itemName(_ kind: ItemKind, nickname: String, hint: String = "", website: String? = nil,
+                  editing: ItemSummary?) -> String {
+        let nickname = nickname.trimmingCharacters(in: .whitespaces)
+        let text = editing != nil || !nickname.isEmpty ? nickname : hint
+        let request = NameRequest(kind: kind, text: text, website: website, editing: editing?.name)
+        return (try? core?.suggestName(request)) ?? editing?.name ?? ""
     }
 
     /// Save a draft to a vault made here, and return the item's name. An

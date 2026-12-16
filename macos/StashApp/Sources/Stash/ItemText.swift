@@ -1,25 +1,9 @@
-// Text rules for naming items, shared by the Mac and iPhone apps so both
-// agree, and so the Mac's `--modeltest` checks them.
+// Text rules for items, shared by the Mac and iPhone apps so both agree,
+// and so the Mac's `--modeltest` checks them. Names come from the core.
 
 import Foundation
 
 enum ItemText {
-    /// "Chase Checking!" → "chase-checking": what item names allow.
-    static func slug(_ text: String) -> String {
-        let mapped = text.lowercased().map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "-" }
-        return String(mapped).split(separator: "-").joined(separator: "-").prefix(60).description
-    }
-
-    /// "https://www.github.com/login" → "github": a login's name from its website.
-    static func site(fromWebsite website: String) -> String? {
-        var host = website.lowercased()
-        if let range = host.range(of: "://") { host = String(host[range.upperBound...]) }
-        host = String(host.prefix { $0 != "/" && $0 != ":" })
-        if host.hasPrefix("www.") { host = String(host.dropFirst(4)) }
-        let site = slug(String(host.prefix { $0 != "." }))
-        return site.isEmpty ? nil : site
-    }
-
     /// The field that holds a login's recovery codes, one per line. The same
     /// label as the core's `RECOVERY_CODES`.
     static let recoveryCodes = "recovery codes"

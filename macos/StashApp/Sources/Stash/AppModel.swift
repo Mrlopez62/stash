@@ -294,6 +294,11 @@ final class AppModel: ObservableObject {
         return await call { b, _ in try await b.otp(name) }
     }
 
+    /// A free name for a new item, from the core. Nil if it couldn't say.
+    func suggestName(_ request: NameRequest) async -> String? {
+        await call { b, _ in try await b.suggestName(request) }
+    }
+
     func otpLink() async -> OTPLink? {
         guard let name = detail?.name else { return nil }
         return await call { b, _ in try await b.otpLink(name) }
@@ -588,6 +593,10 @@ final class MockBackend: VaultBackend {
     func otp(_ name: String) async throws -> OTPCode { .init(code: "482913", remaining: 18, period: 30) }
     func otpLink(_ name: String) async throws -> OTPLink {
         .init(uri: "otpauth://totp/\(name):octocat?secret=JBSWY3DPEHPK3PXP&issuer=\(name)", issuer: name, account: "octocat")
+    }
+    func suggestName(_ request: NameRequest) async throws -> String {
+        // Sample data only: the real rule is the core's.
+        request.text.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: "-")
     }
     func save(_ request: SaveRequest, password: String?) async throws {
         // Enough for the app's flows to work on sample data.

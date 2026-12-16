@@ -25,6 +25,7 @@ StashVault *stash_open_keys(const char *path, const uint8_t *keys /* 64 bytes */
 bool stash_copy_keys(const StashVault *vault, uint8_t *out /* 64 bytes */);
 char *stash_list(const StashVault *vault, char **error);
 char *stash_item(const StashVault *vault, const char *name, char **error);
+char *stash_suggest_name(const StashVault *vault, const char *request /* JSON */, char **error);
 char *stash_reveal(const StashVault *vault, const char *name, const char *field, char **error);
 void stash_close(StashVault *vault);
 void stash_string_free(char *s);

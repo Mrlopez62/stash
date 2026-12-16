@@ -124,6 +124,24 @@ struct SaveField: Equatable {
 }
 
 /// A new item. Changing one that exists is an `EditRequest`.
+/// What the apps ask the core for a new item's name: its kind, and whatever
+/// names it (a nickname, a 2FA issuer, "visa 4242") or its website. The core
+/// slugs it, picks the folder, and numbers it if it's taken; an item being
+/// edited keeps its name unless the text now says something else.
+struct NameRequest {
+    var kind: ItemKind
+    var text = ""
+    var website: String?
+    var editing: String?
+
+    var params: [String: Any] {
+        var p: [String: Any] = ["kind": kind.rawValue, "text": text]
+        if let website, !website.isEmpty { p["website"] = website }
+        if let editing { p["editing"] = editing }
+        return p
+    }
+}
+
 struct SaveRequest {
     var name: String
     var kind: ItemKind

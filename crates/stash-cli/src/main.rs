@@ -1256,12 +1256,14 @@ pub(crate) fn needs_sensitive<'a>(
     if !vault.is_current() || vault.has_sensitive() {
         return Ok(false);
     }
-    let summaries = vault.summaries()?;
-    Ok(names.into_iter().any(|name| {
-        summaries
-            .iter()
-            .any(|s| s.name == name && s.kind.is_sensitive())
-    }))
+    for name in names {
+        match vault.kind(name) {
+            Ok(kind) if kind.is_sensitive() => return Ok(true),
+            Ok(_) | Err(stash_core::Error::NotFound(_) | stash_core::Error::InvalidName(..)) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(false)
 }
 
 /// Unlock the sensitive key for one command: a fresh Touch ID (naming the

@@ -279,10 +279,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         check(PaymentHints.cardStatus("4242 4242 4242")?.note == nil, "no verdict until the number is complete")
         check(PaymentHints.cardStatus("3782 822463 10005")?.brand == "American Express"
               && PaymentHints.cardStatus("3782 822463 10005")?.note == "looks right", "American Express is complete at 15 digits")
-        check(ItemText.slug("Chase Checking!") == "chase-checking" && ItemText.slug("  ") == "", "names are slugs")
-        check(ItemText.slug(String(repeating: "a", count: 90)).count == 60, "names are capped")
-        check(ItemText.site(fromWebsite: "https://www.github.com/login") == "github"
-              && ItemText.site(fromWebsite: "") == nil, "a login's name comes from its site")
         let label = ItemText.otpLabel("otpauth://totp/GitHub:samus%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=Git%20Hub")
         check(label.issuer == "Git Hub" && label.account == "samus@example.com", "a 2FA QR code names its site and account")
         check(ItemText.otpLabel("otpauth://totp/Stash:me?secret=X").issuer == "Stash", "the site can come from the label")
