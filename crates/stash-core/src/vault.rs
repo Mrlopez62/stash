@@ -51,6 +51,7 @@ use crate::crypto::{self, KdfParams, SALT_LEN, SecretKey};
 use crate::item::{FieldValue, Item, Kind, Summary};
 use crate::new_item;
 use crate::reference::Reference;
+use crate::view::ItemView;
 use crate::{Edit, Error, Result, validate_name};
 
 const FORMAT_VERSION: i64 = 3;
@@ -71,7 +72,8 @@ const MAX_KDF: KdfParams = KdfParams {
 
 /// One row of a listing: enough for `stash ls --long` or the app's sidebar,
 /// without any secret values.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The apps get it as JSON, without `summary`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Listing {
     pub name: String,
     pub kind: Kind,
@@ -81,6 +83,7 @@ pub struct Listing {
     pub updated: u64,
     /// For cards, bank accounts, and SSH keys: what can be shown without
     /// the sensitive key. Never more than the last four digits.
+    #[serde(skip)]
     pub summary: Option<Summary>,
     /// The summary's one line: "Visa •••• 4242 · 08/27". For people only.
     pub subtitle: Option<String>,
@@ -681,6 +684,16 @@ impl Vault {
     /// isn't held, instead of failing.
     pub fn item_redacted(&self, name: &str) -> Result<Item> {
         self.item_inner(name, false)
+    }
+
+    /// An item as the apps show it, every hidden value left out. Needs no
+    /// sensitive key; a secret that isn't text comes back marked `binary`.
+    pub fn item_view(&self, name: &str) -> Result<ItemView> {
+        match self.item_redacted(name) {
+            Ok(item) => Ok(ItemView::of(name, &item)),
+            Err(Error::NotText(_)) => Ok(ItemView::binary(name)),
+            Err(e) => Err(e),
+        }
     }
 
     fn item_inner(&self, name: &str, full: bool) -> Result<Item> {

@@ -55,6 +55,9 @@ struct ItemSummary: Decodable, Identifiable, Hashable {
     var subtitle: String? = nil
     var id: String { name }
 
+    /// The line under the name in a list: the summary, or a login's username.
+    var listLine: String? { subtitle ?? username }
+
     /// The last path segment, for display ("work/github" → "github").
     var title: String { name.split(separator: "/").last.map(String.init) ?? name }
     var folder: String? {
@@ -68,6 +71,8 @@ struct FieldInfo: Decodable, Identifiable, Hashable {
     var kind: FieldKind
     /// Present only for non-sensitive fields.
     var value: String?
+    /// A hidden card or account number's last four digits.
+    var last4: String? = nil
     var id: String { label }
 }
 
@@ -82,14 +87,19 @@ struct ItemDetail: Decodable {
     var kind: ItemKind
     var subtitle: String?
     var card: CardFace?
-    /// The last four digits of each hidden card or account number, by
-    /// field label: `["account number": "6789", "iban": "5432"]`.
-    var last4: [String: String]? = nil
     var fields: [FieldInfo]
     var hasNotes: Bool
     var binary: Bool
     var created: Int
     var updated: Int
+
+    /// A shown field's value, by label.
+    func value(_ label: String) -> String? { fields.first { $0.label == label }?.value }
+
+    /// The fields to list: a card's color is shown by the card itself.
+    var listedFields: [FieldInfo] {
+        kind == .card ? fields.filter { $0.label != CardFinish.fieldLabel } : fields
+    }
 }
 
 /// An otpauth:// link for an authenticator app. Shown only as a QR code.

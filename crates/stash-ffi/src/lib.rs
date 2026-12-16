@@ -19,11 +19,10 @@ use std::path::Path;
 use std::ptr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::{Value, json};
-use stash_core::field::{self, Shown};
-use stash_core::item::{CARD_COLOR, FieldValue, Summary};
+use serde_json::json;
+use stash_core::item::FieldValue;
 use stash_core::otp::Totp;
-use stash_core::{Edit, FieldKind, KdfParams, Kind, NewItem, Vault, generate};
+use stash_core::{Edit, FieldKind, KdfParams, NewItem, Vault, generate};
 use zeroize::{Zeroize, Zeroizing};
 
 /// An open vault (opaque to C).
@@ -398,18 +397,7 @@ pub unsafe extern "C" fn stash_copy_keys(vault: *const StashVault, out: *mut u8)
     true
 }
 
-fn kind_name(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Login => "login",
-        Kind::Secret => "secret",
-        Kind::Note => "note",
-        Kind::Card => "card",
-        Kind::Bank => "bank",
-        Kind::Ssh => "ssh",
-    }
-}
-
-/// The items, as JSON: `[{"name", "kind", "subtitle"}]`. No values.
+/// The items, as JSON: an array of `stash_core::Listing` rows. No values.
 ///
 /// # Safety
 /// `vault` came from a `stash_open_*` call.
@@ -423,17 +411,7 @@ pub unsafe extern "C" fn stash_list(
         return ptr::null_mut();
     };
     match v.vault.summaries() {
-        Ok(summaries) => {
-            let items: Vec<Value> = summaries
-                .iter()
-                .map(|s| {
-                    // A login has no summary line: its username stands in.
-                    let subtitle = s.subtitle.clone().or_else(|| s.username.clone());
-                    json!({ "name": s.name, "kind": kind_name(s.kind), "subtitle": subtitle })
-                })
-                .collect();
-            to_c(Value::Array(items).to_string())
-        }
+        Ok(rows) => to_c(json!(rows).to_string()),
         Err(e) => {
             set_error(error, e.to_string());
             ptr::null_mut()
@@ -441,29 +419,8 @@ pub unsafe extern "C" fn stash_list(
     }
 }
 
-/// For a card face: the brand and last four digits only.
-fn card_face(summary: &Summary) -> Option<Value> {
-    match summary {
-        Summary::Card { brand, last4, .. } => Some(json!({ "brand": brand, "last4": last4 })),
-        _ => None,
-    }
-}
-
-/// For a hidden card or account number: its last four digits, by field
-/// label.
-fn last4s(summary: &Summary) -> Value {
-    summary
-        .last4s()
-        .into_iter()
-        .map(|(label, last4)| (label.to_owned(), json!(last4)))
-        .collect::<serde_json::Map<_, _>>()
-        .into()
-}
-
-/// One item, as JSON, without secret values: `{"name", "kind",
-/// "subtitle", "card": {"brand", "last4"}?, "last4": {label: digits}?,
-/// "fields": [{"label", "kind",
-/// "value"?}], "has_notes"}`. Concealed fields have no `value`; reveal them
+/// One item, as JSON, without secret values: a
+/// `stash_core::view::ItemView`. Hidden fields have no `value`; reveal them
 /// with [`stash_reveal`].
 ///
 /// # Safety
@@ -478,42 +435,13 @@ pub unsafe extern "C" fn stash_item(
         set_error(error, "invalid arguments");
         return ptr::null_mut();
     };
-    let item = match v.vault.item(name) {
-        Ok(item) => item,
+    match v.vault.item_view(name) {
+        Ok(view) => to_c(json!(view).to_string()),
         Err(e) => {
             set_error(error, e.to_string());
-            return ptr::null_mut();
+            ptr::null_mut()
         }
-    };
-    let fields: Vec<Value> = item
-        .fields
-        .iter()
-        // A card's color is how it's drawn, sent as `card_color`.
-        .filter(|f| {
-            field::standard(item.kind, &f.label).is_none_or(|s| s.shown != Shown::Appearance)
-        })
-        .map(|f| {
-            let mut field = json!({ "label": f.label, "kind": f.kind });
-            if !f.kind.is_sensitive() && f.kind != FieldKind::Otp {
-                field["value"] = json!(f.value);
-            }
-            field
-        })
-        .collect();
-    let summary = item.summary();
-    to_c(
-        json!({
-            "name": name,
-            "kind": kind_name(item.kind),
-            "subtitle": item.subtitle(),
-            "card": summary.as_ref().and_then(card_face),
-            "last4": summary.as_ref().map(last4s),
-            "card_color": item.labeled(CARD_COLOR).map(|f| f.value.clone()),
-            "fields": fields,
-            "has_notes": !item.notes.is_empty(),
-        })
-        .to_string(),
-    )
+    }
 }
 
 /// One value, by field label (or `notes`). Free it with
@@ -589,6 +517,7 @@ pub unsafe extern "C" fn stash_string_free(s: *mut c_char) {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
     use stash_core::Item;
     use stash_core::KdfParams;
     use stash_core::item::CardDetails;
@@ -803,30 +732,28 @@ mod tests {
         assert!(!unsafe { stash_add_item(v, bad_name.as_ptr(), bad_otp.as_ptr(), &mut error) });
         take(error);
 
-        // Card colors: known ones only, kept across edits, not shown as a field.
+        // Card colors: known ones only, kept across edits, sent as a field.
         let color = |c: &str| json!({"changes": [{"op": "set", "label": "card color", "kind": "text", "value": c}]});
-        edit(&name, color("plum")).unwrap();
-        edit(&name, json!({"changes": [{"op": "set", "label": "expiry", "kind": "text", "value": "09/29"}]})).unwrap();
-        let shown = take(unsafe { stash_item(v, name.as_ptr(), ptr::null_mut()) });
-        let shown: Value = serde_json::from_str(&shown).unwrap();
-        assert_eq!(shown["card_color"], "plum");
-        assert!(
+        let shown_color = || {
+            let shown = take(unsafe { stash_item(v, name.as_ptr(), ptr::null_mut()) });
+            let shown: Value = serde_json::from_str(&shown).unwrap();
             shown["fields"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|f| f["label"] != "card color")
-        );
+                .find(|f| f["label"] == "card color")
+                .map(|f| f["value"].clone())
+        };
+        edit(&name, color("plum")).unwrap();
+        edit(&name, json!({"changes": [{"op": "set", "label": "expiry", "kind": "text", "value": "09/29"}]})).unwrap();
+        assert_eq!(shown_color(), Some(json!("plum")));
         assert!(edit(&name, color("neon")).is_err());
         edit(
             &name,
             json!({"changes": [{"op": "remove", "label": "card color"}]}),
         )
         .unwrap();
-        assert!(
-            take(unsafe { stash_item(v, name.as_ptr(), ptr::null_mut()) })
-                .contains(r#""card_color":null"#)
-        );
+        assert_eq!(shown_color(), None);
 
         let generated = take(stash_generate_password(24, true, ptr::null_mut()));
         assert_eq!(generated.chars().count(), 24);

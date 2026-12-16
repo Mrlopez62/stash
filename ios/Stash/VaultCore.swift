@@ -10,37 +10,6 @@ struct VaultError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-/// One item in the list: no values.
-struct PhoneItem: Decodable, Identifiable, Hashable {
-    let name: String
-    let kind: ItemKind
-    let subtitle: String?
-    var id: String { name }
-    /// "cards/visa" → "visa"
-    var title: String { name.split(separator: "/").last.map(String.init) ?? name }
-}
-
-/// One item's details: no secret values (reveal them one at a time).
-struct PhoneDetail: Decodable {
-    let name: String
-    let kind: ItemKind
-    let subtitle: String?
-    let card: CardFace?
-    let cardColor: String?
-    let fields: [FieldInfo]
-    let hasNotes: Bool
-
-    func value(_ label: String) -> String? { fields.first { $0.label == label }?.value }
-    var hasOTP: Bool { fields.contains { $0.kind == .otp } }
-}
-
-/// A login's current 2FA code.
-struct PhoneOTP: Decodable {
-    let code: String
-    let remaining: Int
-    let period: Int
-}
-
 /// An open vault. Opened off the main thread (Argon2 takes a moment), then
 /// used from one thread at a time: the core isn't thread-safe.
 final class VaultCore: @unchecked Sendable {
@@ -100,12 +69,12 @@ final class VaultCore: @unchecked Sendable {
         return ok ? out : nil
     }
 
-    func list() throws -> [PhoneItem] {
+    func list() throws -> [ItemSummary] {
         var error: UnsafeMutablePointer<CChar>?
         return try decode(stash_list(handle, &error), error)
     }
 
-    func item(_ name: String) throws -> PhoneDetail {
+    func item(_ name: String) throws -> ItemDetail {
         var error: UnsafeMutablePointer<CChar>?
         let json = name.withCString { stash_item(handle, $0, &error) }
         return try decode(json, error)
@@ -142,7 +111,7 @@ final class VaultCore: @unchecked Sendable {
         if !ok { throw Self.take(error) }
     }
 
-    func otp(_ name: String) throws -> PhoneOTP {
+    func otp(_ name: String) throws -> OTPCode {
         var error: UnsafeMutablePointer<CChar>?
         let json = name.withCString { stash_otp(handle, $0, &error) }
         return try decode(json, error)

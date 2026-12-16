@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use stash_core::generate::{self, Rules};
 use stash_core::import;
-use stash_core::item::{FieldValue, Summary};
+use stash_core::item::FieldValue;
 use stash_core::otp::Totp;
 use stash_core::{Edit, Error, FieldKind, Item, KdfParams, Kind, NewItem, Vault};
 use zeroize::Zeroizing;
@@ -333,58 +333,13 @@ impl<P: Prompt> Server<P> {
     }
 
     fn list(&mut self) -> Reply {
-        let summaries = self.vault()?.summaries()?;
-        let items: Vec<Value> = summaries
-            .into_iter()
-            .map(|s| {
-                json!({
-                    "name": s.name,
-                    "kind": s.kind,
-                    "username": s.username,
-                    "url": s.url,
-                    "has_otp": s.has_otp,
-                    "updated": s.updated,
-                    "subtitle": s.subtitle,
-                })
-            })
-            .collect();
-        Ok(json!({ "items": items }))
+        Ok(json!({ "items": self.vault()?.summaries()? }))
     }
 
     /// An item's shape, with every sensitive value left out.
     fn item(&mut self, params: &Value) -> Reply {
         let name = name_param(params, "name")?;
-        let vault = self.vault()?;
-        let (item, binary) = match vault.item_redacted(&name) {
-            Ok(item) => (item, false),
-            // Binary secrets can't be shown, but they can still be listed.
-            Err(Error::NotText(_)) => (Item::secret(""), true),
-            Err(e) => return Err(e.into()),
-        };
-        let fields: Vec<Value> = item
-            .fields
-            .iter()
-            .map(|f| {
-                let mut field = json!({ "label": f.label, "kind": f.kind });
-                if !f.kind.is_sensitive() {
-                    field["value"] = json!(f.value);
-                }
-                field
-            })
-            .collect();
-        let summary = item.summary();
-        Ok(json!({
-            "name": name,
-            "kind": item.kind,
-            "subtitle": item.subtitle(),
-            "card": summary.as_ref().and_then(card_face),
-            "last4": summary.as_ref().map(last4s),
-            "fields": fields,
-            "has_notes": !item.notes.is_empty(),
-            "binary": binary,
-            "created": item.created,
-            "updated": item.updated,
-        }))
+        Ok(json!(self.vault()?.item_view(&name)?))
     }
 
     /// One value, on demand: a field by label, or `notes`. A card's, bank
@@ -736,25 +691,6 @@ fn save_item(vault: &mut Vault, request: SaveRequest) -> Reply {
     let item = request.item.into_item();
     vault.add_item(&request.name, &item, false)?;
     Ok(json!({}))
-}
-
-/// For drawing a card face: the brand and last four digits only.
-fn card_face(summary: &Summary) -> Option<Value> {
-    match summary {
-        Summary::Card { brand, last4, .. } => Some(json!({ "brand": brand, "last4": last4 })),
-        _ => None,
-    }
-}
-
-/// For a hidden card or account number: its last four digits, by field
-/// label (`{"account number": "6789", "iban": "5432"}`).
-fn last4s(summary: &Summary) -> Value {
-    summary
-        .last4s()
-        .into_iter()
-        .map(|(label, last4)| (label.to_owned(), json!(last4)))
-        .collect::<serde_json::Map<_, _>>()
-        .into()
 }
 
 fn name_param(params: &Value, key: &str) -> std::result::Result<String, Failure> {
@@ -1133,7 +1069,7 @@ mod tests {
         let item = f.ok("item", json!({ "name": "visa" }));
         assert_eq!(item["card"]["brand"], "Visa");
         assert_eq!(item["card"]["last4"], "4242");
-        assert_eq!(item["last4"], json!({ "number": "4242" }));
+        assert_eq!(item["fields"][1]["last4"], "4242");
         let shown = format!("{list}{item}");
         assert!(
             !shown.contains("4242424242424242") && !shown.contains("\"123\""),

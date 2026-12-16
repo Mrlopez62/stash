@@ -562,12 +562,15 @@ final class MockBackend: VaultBackend {
         case _ where summary.kind == .card: CardFace(brand: "Visa", last4: "4242")
         default: nil
         }
-        let last4: [String: String]? = switch summary.kind {
-        case .card: ["number": card?.last4 ?? ""]
-        case .bank: ["account number": "6789"]
-        default: nil
+        // Hidden numbers show their last four, as the core sends them.
+        for i in fields.indices {
+            switch (summary.kind, fields[i].label) {
+            case (.card, "number"): fields[i].last4 = card?.last4
+            case (.bank, "account number"): fields[i].last4 = "6789"
+            default: break
+            }
         }
-        return .init(name: name, kind: summary.kind, subtitle: summary.subtitle, card: card, last4: last4, fields: fields,
+        return .init(name: name, kind: summary.kind, subtitle: summary.subtitle, card: card, fields: fields,
                      hasNotes: summary.kind == .login || summary.kind == .note, binary: false,
                      created: summary.updated, updated: summary.updated)
     }

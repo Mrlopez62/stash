@@ -4,8 +4,8 @@ import SwiftUI
 
 struct DetailView: View {
     @EnvironmentObject var model: PhoneModel
-    let item: PhoneItem
-    @State private var detail: PhoneDetail?
+    let item: ItemSummary
+    @State private var detail: ItemDetail?
     /// Revealed values, by label; hidden again after 30 seconds.
     @State private var shown: [String: String] = [:]
     @State private var confirmDelete = false
@@ -34,7 +34,7 @@ struct DetailView: View {
                     }
                 }
                 Section {
-                    ForEach(detail.fields) { field in
+                    ForEach(detail.listedFields) { field in
                         if field.kind == .otp {
                             OTPRow(name: item.name)
                         } else {
@@ -92,7 +92,7 @@ struct DetailView: View {
         }
         .onAppear {
             detail = model.detail(item.name)
-            finish = detail?.cardColor.flatMap(CardFinish.init(rawValue:))
+            finish = detail.flatMap { CardFinish.from($0.fields) }
             #if DEBUG
             if let label = SimHooks.reveal { toggle(label) }
             if let color = SimHooks.color { finish = CardFinish(rawValue: color) }
@@ -217,7 +217,7 @@ struct DetailView: View {
 struct OTPRow: View {
     @EnvironmentObject var model: PhoneModel
     let name: String
-    @State private var current: (otp: PhoneOTP, until: Date)?
+    @State private var current: (otp: OTPCode, until: Date)?
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -262,7 +262,7 @@ struct OTPRow: View {
     }
 
     /// The current code, asking the vault only when the last one has run out.
-    private func code(at date: Date) -> (otp: PhoneOTP, until: Date)? {
+    private func code(at date: Date) -> (otp: OTPCode, until: Date)? {
         if let current, date < current.until { return current }
         guard let otp = model.otp(name) else { return nil }
         let fresh = (otp: otp, until: date.addingTimeInterval(TimeInterval(otp.remaining)))
