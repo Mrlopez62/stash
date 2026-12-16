@@ -37,7 +37,7 @@ pub enum Error {
     #[error("{0}")]
     InvalidPayment(String),
     #[error("{0}")]
-    InvalidEdit(String),
+    InvalidItem(String),
     #[error("{0} isn't a stash vault")]
     NotAVault(PathBuf),
     #[error("can't import this file: {0}")]

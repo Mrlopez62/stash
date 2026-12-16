@@ -9,7 +9,7 @@ One named entry in the vault, of a single kind, made up of fields and optional n
 _Avoid_: Entry, record
 
 **Field**:
-One labelled value in an item. Labels that differ only in case, spaces, dashes, or underscores name the same field, and an item has at most one of each.
+One labelled value in an item. Labels that differ only in case, spaces, dashes, or underscores name the same field, and an item has at most one of each. A new item, or a replaced one, can't have two of the same field.
 _Avoid_: Attribute, property
 
 **Standard field**:
