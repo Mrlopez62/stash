@@ -262,6 +262,22 @@ struct CallPathTests {
         #expect(backend.sent.filter { $0.hasPrefix("import") } == ["import", "import(hunter2)"])
     }
 
+    @Test func quickAccessUnlocksWithThePasswordAndShowsAWrongOneThere() async {
+        backend.script["unlock"] = [ScriptedBackend.wrongPassword]
+
+        await model.unlock(password: "nope", from: .quickAccess)
+        #expect(model.failures[.quickAccess] == "wrong password")
+        #expect(model.error == nil)
+        #expect(model.passwordPrompt == nil)
+        if case .unlocked = model.screen { Issue.record("unlocked with a wrong password") }
+
+        await model.unlock(password: "right", from: .quickAccess)
+        #expect(model.failures.isEmpty)
+        guard case .unlocked = model.screen else { Issue.record("not unlocked: \(model.screen)"); return }
+        #expect(model.items.count == 2)
+        #expect(backend.sent.filter { $0 == "unlock" }.count == 2)
+    }
+
     @Test func aWrongPasswordForSettingsStaysInSettings() async {
         backend.script["enable_touch_id"] = [ScriptedBackend.wrongPassword]
 
