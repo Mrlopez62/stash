@@ -17,10 +17,8 @@
 use std::ffi::{CStr, CString, c_char};
 use std::path::Path;
 use std::ptr;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
-use stash_core::item::FieldValue;
 use stash_core::otp::Totp;
 use stash_core::{Edit, FieldKind, KdfParams, NewItem, Vault, generate};
 use zeroize::{Zeroize, Zeroizing};
@@ -210,21 +208,13 @@ pub unsafe extern "C" fn stash_otp(
         set_error(error, "invalid arguments");
         return ptr::null_mut();
     };
-    let result = (|| {
+    let result = (|| -> Result<serde_json::Value, String> {
         let item = v.vault.item(name).map_err(|e| e.to_string())?;
-        let Some(FieldValue::Otp(secret)) = item.field("otp") else {
-            return Err(format!("“{name}” has no 2FA"));
-        };
-        let totp = Totp::parse(secret).map_err(|e| e.to_string())?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        Ok(json!({
-            "code": totp.code_at(now),
-            "remaining": totp.remaining(now),
-            "period": totp.period,
-        }))
+        let totp = item
+            .totp()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| stash_core::Error::NoTwoFactor(name.to_owned()).to_string())?;
+        Ok(json!(totp.at(stash_core::unix_now())))
     })();
     match result {
         Ok(value) => to_c(value.to_string()),
@@ -754,6 +744,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(shown_color(), None);
+
+        // A card has no 2FA, and says so the way the Mac app does.
+        let mut error: *mut c_char = ptr::null_mut();
+        assert!(unsafe { stash_otp(v, name.as_ptr(), &mut error) }.is_null());
+        assert!(take(error).ends_with("has no 2FA"));
 
         let generated = take(stash_generate_password(24, true, ptr::null_mut()));
         assert_eq!(generated.chars().count(), 24);

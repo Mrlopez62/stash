@@ -50,6 +50,8 @@ pub enum Error {
     InvalidRules(String),
     #[error("not a valid 2FA (TOTP) secret: {0}")]
     InvalidOtp(String),
+    #[error("`{0}` has no 2FA")]
+    NoTwoFactor(String),
     #[error("this key does not unlock the vault")]
     WrongKey,
     #[error("no secret named `{0}`")]

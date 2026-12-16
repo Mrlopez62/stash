@@ -122,7 +122,7 @@ pub fn run(
         if crate::needs_sensitive(&vault, references.iter().map(|(_, r)| r.name.as_str()))? {
             crate::ensure_sensitive(&mut vault, &purpose)?;
         }
-        let now = crate::unix_now();
+        let now = stash_core::unix_now();
         for (key, r) in references {
             let bytes = vault
                 .resolve(&r.as_ref(), now)

@@ -29,3 +29,11 @@ pub use new_item::NewItem;
 pub use vault::{AuditPublicKey, Listing, Vault, audit_hybrid_seed};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Seconds since the Unix epoch, now. The one clock for 2FA codes and item
+/// times; code that takes a time takes it as an argument.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}

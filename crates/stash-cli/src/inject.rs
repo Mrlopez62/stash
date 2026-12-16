@@ -76,7 +76,7 @@ pub fn inject(
         if crate::needs_sensitive(&vault, placeholders.iter().map(|p| p.reference.name))? {
             crate::ensure_sensitive(&mut vault, &purpose)?;
         }
-        let now = crate::unix_now();
+        let now = stash_core::unix_now();
         let mut last = 0;
         for placeholder in &placeholders {
             let value = vault

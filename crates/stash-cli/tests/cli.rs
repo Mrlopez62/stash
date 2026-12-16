@@ -955,3 +955,20 @@ fn otp_explains_values_that_are_not_2fa_secrets() {
         .failure()
         .stderr(predicate::str::contains("db/url isn't a 2FA secret"));
 }
+
+#[test]
+fn otp_says_when_a_login_has_no_2fa() {
+    let dir = init();
+    stash(&dir)
+        .args(["add", "web/x", "--login", "--username", "me"])
+        .write_stdin("pw")
+        .assert()
+        .success();
+    stash(&dir)
+        .args(["otp", "web/x"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "`web/x` has no 2FA; add it with `stash edit web/x --otp`",
+        ));
+}

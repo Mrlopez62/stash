@@ -50,9 +50,10 @@ use zeroize::Zeroizing;
 use crate::crypto::{self, KdfParams, SALT_LEN, SecretKey};
 use crate::item::{FieldValue, Item, Kind, Summary};
 use crate::new_item;
+use crate::otp::Totp;
 use crate::reference::Reference;
 use crate::view::ItemView;
-use crate::{Edit, Error, Result, validate_name};
+use crate::{Edit, Error, Result, unix_now, validate_name};
 
 const FORMAT_VERSION: i64 = 3;
 const OLDEST_SUPPORTED_VERSION: i64 = 1;
@@ -716,7 +717,7 @@ impl Vault {
         match item.field(selector).ok_or_else(missing)? {
             FieldValue::Plain(v) => Ok(Zeroizing::new(v.as_bytes().to_vec())),
             FieldValue::Otp(secret) => {
-                let code = crate::otp::Totp::parse(secret)?.code_at(unix_time);
+                let code = Totp::parse(secret)?.at(unix_time).code;
                 Ok(Zeroizing::new(code.into_bytes()))
             }
         }
@@ -769,13 +770,17 @@ impl Vault {
             let blob: Vec<u8> = row.get(1)?;
             let payload = crypto::open(&self.keys.item, &self.keys.item_aad(&id), &blob)?;
             let (name, stored) = decode_item(&payload)?;
+            let link = match &stored {
+                Stored::Secret(value) => std::str::from_utf8(value).is_ok_and(Totp::is_link),
+                _ => false,
+            };
             out.push(match stored.structured() {
                 None => Listing {
                     name,
                     kind: Kind::Secret,
                     username: None,
                     url: None,
-                    has_otp: false,
+                    has_otp: link,
                     updated: 0,
                     summary: None,
                     subtitle: None,
@@ -1437,12 +1442,6 @@ fn connect_existing(path: &Path) -> Result<(Connection, i64)> {
     Ok((conn, version))
 }
 
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 fn meta<T: rusqlite::types::FromSql>(conn: &Connection, key: &str) -> Result<T> {
     conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
         .optional()?
@@ -1931,6 +1930,17 @@ mod tests {
         assert_eq!(s[1].url.as_deref(), Some("https://github.com"));
         assert!(s[1].has_otp);
         assert_eq!(vault.names().unwrap(), ["api/key", "github"]);
+    }
+
+    #[test]
+    fn listings_offer_2fa_for_links_but_not_bare_secrets() {
+        let (_dir, _path, mut vault) = new_vault();
+        vault.add("aws/2fa", b"JBSWY3DPEHPK3PXP", false).unwrap();
+        let link = b"otpauth://totp/AWS:me?secret=JBSWY3DPEHPK3PXP";
+        vault.add("aws/link", link, false).unwrap();
+        let rows = vault.summaries().unwrap();
+        let offered: Vec<_> = rows.iter().map(|r| (r.name.as_str(), r.has_otp)).collect();
+        assert_eq!(offered, [("aws/2fa", false), ("aws/link", true)]);
     }
 
     #[test]

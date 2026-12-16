@@ -538,7 +538,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if needs_sensitive(&vault, [r.name])? {
                 ensure_sensitive(&mut vault, &format!("get {shown}"))?;
             }
-            let value = vault.resolve(&r, unix_now())?;
+            let value = vault.resolve(&r, stash_core::unix_now())?;
             if copy {
                 copy_to_clipboard(&value, &shown)?;
             } else {
@@ -548,19 +548,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Otp { name, copy } => {
             let name = reference::parse_arg(&name)?.name;
             let vault = unlock(&path, &format!("get a 2FA code for {name}"))?;
-            let secret = items::otp_secret(&vault, name)?;
-            let totp = stash_core::otp::Totp::parse(&secret)
-                .with_context(|| format!("{name} isn't a 2FA secret"))?;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs();
-            let code = Zeroizing::new(totp.code_at(now));
+            let totp = items::totp(&vault, name)?;
+            let now = totp.at(stash_core::unix_now());
+            let code = Zeroizing::new(now.code);
             if copy {
                 copy_to_clipboard(code.as_bytes(), &format!("the code for {name}"))?;
             } else {
                 print_secret(code.as_bytes())?;
             }
-            ui::success(&format!("valid for {}s", totp.remaining(now)));
+            ui::success(&format!("valid for {}s", now.remaining));
         }
         Command::Ls { long } => {
             let vault = unlock(&path, "list secret names")?;
@@ -1351,12 +1347,6 @@ fn read_value(name: &str) -> Result<Zeroizing<Vec<u8>>> {
 
 pub(crate) fn stdin_is_terminal() -> bool {
     io::stdin().is_terminal()
-}
-
-pub(crate) fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// A hidden prompt on a terminal; otherwise all of stdin, minus one trailing
