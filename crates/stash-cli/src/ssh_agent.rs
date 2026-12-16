@@ -135,41 +135,12 @@ impl<P: Prompt> Agent<P> {
 
     fn sign(&mut self, blob: &[u8], data: &[u8], client: &str) -> Option<Vec<u8>> {
         let purpose = SignPurpose::of(data);
-        let mut event = audit::Event {
-            time: audit::now_rfc3339(),
-            client: client.to_owned(),
-            tool: "ssh-sign".into(),
-            secrets: Vec::new(),
-            command: None,
-            outcome: "approved".into(),
-            exit_code: None,
-            detail: None,
-        };
-        let result = self.approve_and_sign(blob, data, &purpose, client, &mut event);
-        if let Err(why) = &result {
-            event.outcome = match why {
-                Refused::Denied => "denied",
-                Refused::Cooldown | Refused::UnknownKey => "blocked",
-                Refused::Failed(_) => "error",
-            }
-            .into();
-            let why = match why {
-                Refused::Denied => describe(&Refusal::Declined),
-                Refused::Cooldown => describe(&Refusal::Paused),
-                Refused::UnknownKey => "not a stash key".to_owned(),
-                Refused::Failed(why) => why.clone(),
-            };
-            event.detail = Some(format!(
-                "{}: {why}",
-                event.detail.take().unwrap_or_default()
-            ));
-        }
+        let mut request = audit::Request::new(client, "ssh-sign");
+        let result = self.approve_and_sign(blob, data, &purpose, client, &mut request);
         // Unknown keys are routine (ssh tries keys from other agents too),
         // so only stash keys are logged.
-        if !matches!(result, Err(Refused::UnknownKey))
-            && let Err(e) = audit::record(self.guard.audit_log(), &event)
-        {
-            eprintln!("stash ssh agent: could not write the audit log: {e:#}");
+        if !matches!(result, Err(Refused::UnknownKey)) {
+            request.finish(self.guard.audit_log(), &result);
         }
         result.ok()
     }
@@ -182,7 +153,7 @@ impl<P: Prompt> Agent<P> {
         data: &[u8],
         purpose: &SignPurpose,
         client: &str,
-        event: &mut audit::Event,
+        request: &mut audit::Request,
     ) -> Result<Vec<u8>, Refused> {
         let unlocked = self.guard.is_unlocked();
         if unlocked {
@@ -193,8 +164,8 @@ impl<P: Prompt> Agent<P> {
             return Err(Refused::UnknownKey);
         }
         let what = describe_purpose(purpose, name_of(&self.listed, blob).as_deref());
-        event.secrets = name_of(&self.listed, blob).into_iter().collect();
-        event.detail = Some(what.clone());
+        request.secrets = name_of(&self.listed, blob).into_iter().collect();
+        request.detail = Some(what.clone());
         let needs = Needs {
             approval: true,
             sensitive: true,
@@ -202,15 +173,11 @@ impl<P: Prompt> Agent<P> {
         let vault = self
             .guard
             .open(&format!("{what}, for {client}"), needs)
-            .map_err(|why| match why {
-                Refusal::Declined => Refused::Denied,
-                Refusal::Paused => Refused::Cooldown,
-                other => Refused::Failed(describe(&other)),
-            })?;
+            .map_err(Refused::Unlock)?;
         relist(&mut self.listed, &vault);
         let name = name_of(&self.listed, blob).ok_or(Refused::UnknownKey)?;
-        event.secrets = vec![name.clone()];
-        event.detail = Some(describe_purpose(purpose, Some(&name)));
+        request.secrets = vec![name.clone()];
+        request.detail = Some(describe_purpose(purpose, Some(&name)));
         // Read the private key, then forget the sensitive key at once: the
         // next signature needs a fresh fingerprint.
         let item = vault.item(&name);
@@ -264,11 +231,30 @@ impl<P: Prompt> Agent<P> {
     }
 }
 
+/// Why a signature wasn't made.
 enum Refused {
-    Denied,
-    Cooldown,
+    /// The vault wasn't opened: declined, paused, or Touch ID failed.
+    Unlock(Refusal),
     UnknownKey,
     Failed(String),
+}
+
+impl audit::Refusal for Refused {
+    fn outcome(&self) -> audit::Outcome {
+        match self {
+            Refused::Unlock(why) => why.outcome(),
+            Refused::UnknownKey => audit::Outcome::Blocked,
+            Refused::Failed(_) => audit::Outcome::Error,
+        }
+    }
+
+    fn reason(&self) -> String {
+        match self {
+            Refused::Unlock(why) => describe(why),
+            Refused::UnknownKey => "not a stash key".to_owned(),
+            Refused::Failed(why) => why.clone(),
+        }
+    }
 }
 
 /// What a signature is for, in the prompt's words. The user name and

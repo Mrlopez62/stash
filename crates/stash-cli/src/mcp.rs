@@ -32,9 +32,10 @@ use stash_core::reference::{self, ReferenceBuf};
 use stash_core::{Kind, Vault};
 use zeroize::Zeroizing;
 
+use crate::audit::{self, Outcome};
 use crate::mask::Masker;
 use crate::unlock::{self, Guard, Needs, Password, Policy, Prompt, TouchId};
-use crate::{PASSWORD_ENV, audit, procinfo};
+use crate::{PASSWORD_ENV, procinfo};
 
 /// Protocol revisions this server speaks, newest first.
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -88,12 +89,21 @@ struct Server<P: Prompt> {
 /// A tool failure the agent should see (as `isError: true`), plus what to
 /// record in the audit log.
 struct Refusal {
-    outcome: &'static str,
+    outcome: Outcome,
     message: String,
 }
 
+impl audit::Refusal for Refusal {
+    fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+    fn reason(&self) -> String {
+        self.message.clone()
+    }
+}
+
 impl Refusal {
-    fn new(outcome: &'static str, message: impl Into<String>) -> Self {
+    fn new(outcome: Outcome, message: impl Into<String>) -> Self {
         Self {
             outcome,
             message: message.into(),
@@ -103,13 +113,13 @@ impl Refusal {
 
 impl From<anyhow::Error> for Refusal {
     fn from(e: anyhow::Error) -> Self {
-        Refusal::new("error", format!("{e:#}"))
+        Refusal::new(Outcome::Error, format!("{e:#}"))
     }
 }
 
 impl From<stash_core::Error> for Refusal {
     fn from(e: stash_core::Error) -> Self {
-        Refusal::new("error", e.to_string())
+        Refusal::new(Outcome::Error, e.to_string())
     }
 }
 
@@ -252,39 +262,28 @@ impl<P: Prompt> Server<P> {
     fn call_tool(&mut self, params: &Value) -> Value {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
-        let mut event = audit::Event {
-            time: audit::now_rfc3339(),
-            client: self.client.clone(),
-            tool: sanitize(name, 40),
-            secrets: Vec::new(),
-            command: None,
-            outcome: "approved".into(),
-            exit_code: None,
-            detail: None,
-        };
+        let mut request = audit::Request::new(self.client.clone(), sanitize(name, 40));
         let outcome = match name {
             "list_secrets" => self.list_secrets(),
-            "run_with_secrets" => self.run_with_secrets(&args, &mut event),
-            "request_secret" if self.opts.allow_reveal => self.request_secret(&args, &mut event),
+            "run_with_secrets" => self.run_with_secrets(&args, &mut request),
+            "request_secret" if self.opts.allow_reveal => self.request_secret(&args, &mut request),
             "request_secret" => Err(Refusal::new(
-                "blocked",
+                Outcome::Blocked,
                 "request_secret is turned off. Use run_with_secrets, or ask the user to start \
                  the server with `stash mcp --allow-reveal`.",
             )),
-            _ => Err(Refusal::new("error", format!("unknown tool: {name}"))),
+            _ => Err(Refusal::new(
+                Outcome::Error,
+                format!("unknown tool: {name}"),
+            )),
         };
-        let result = match outcome {
+        request.finish(self.guard.audit_log(), &outcome);
+        match outcome {
             Ok(result) => result,
             Err(refusal) => {
-                event.outcome = refusal.outcome.into();
-                event.detail = Some(refusal.message.clone());
                 json!({ "content": [{ "type": "text", "text": refusal.message }], "isError": true })
             }
-        };
-        if let Err(e) = audit::record(self.guard.audit_log(), &event) {
-            eprintln!("stash mcp: {e:#}");
         }
-        result
     }
 
     fn allowed(&self, name: &str) -> bool {
@@ -297,7 +296,7 @@ impl<P: Prompt> Server<P> {
             return Ok(());
         }
         Err(Refusal::new(
-            "blocked",
+            Outcome::Blocked,
             format!(
                 "not allowed for AI agents: {} (allowed: {})",
                 blocked.join(", "),
@@ -351,10 +350,10 @@ impl<P: Prompt> Server<P> {
     fn run_with_secrets(
         &mut self,
         args: &Value,
-        event: &mut audit::Event,
+        entry: &mut audit::Request,
     ) -> Result<Value, Refusal> {
         let request =
-            RunRequest::parse(args).map_err(|e| Refusal::new("error", format!("{e:#}")))?;
+            RunRequest::parse(args).map_err(|e| Refusal::new(Outcome::Error, format!("{e:#}")))?;
         let names: Vec<&str> = request
             .references
             .iter()
@@ -365,8 +364,8 @@ impl<P: Prompt> Server<P> {
             .iter()
             .map(|(_, r)| r.describe())
             .collect();
-        event.secrets = described.clone();
-        event.command = Some(request.display.clone());
+        entry.secrets = described.clone();
+        entry.command = Some(request.display.clone());
         self.check_allowed(&names)?;
 
         let mut resolved: Vec<(String, Zeroizing<Vec<u8>>)> = Vec::new();
@@ -403,7 +402,7 @@ impl<P: Prompt> Server<P> {
                 let value = vault.resolve(&r.as_ref(), now)?;
                 if value.contains(&0) {
                     return Err(Refusal::new(
-                        "error",
+                        Outcome::Error,
                         format!("{} contains a NUL byte", r.describe()),
                     ));
                 }
@@ -412,9 +411,9 @@ impl<P: Prompt> Server<P> {
         }
 
         let output = execute(&request, &resolved).map_err(Refusal::from)?;
-        event.exit_code = output.exit_code;
+        entry.exit_code = output.exit_code;
         if output.timed_out {
-            event.detail = Some("timed out".into());
+            entry.detail = Some("timed out".into());
         }
         let mut status = match (output.exit_code, output.timed_out) {
             (_, true) => format!(
@@ -429,7 +428,7 @@ impl<P: Prompt> Server<P> {
                 "; stopped {} background process(es) it left running with the secrets",
                 output.stopped
             ));
-            event.detail = Some(match event.detail.take() {
+            entry.detail = Some(match entry.detail.take() {
                 Some(d) => format!("{d}; stopped {} left running", output.stopped),
                 None => format!("stopped {} left running", output.stopped),
             });
@@ -451,16 +450,20 @@ impl<P: Prompt> Server<P> {
         }))
     }
 
-    fn request_secret(&mut self, args: &Value, event: &mut audit::Event) -> Result<Value, Refusal> {
+    fn request_secret(
+        &mut self,
+        args: &Value,
+        entry: &mut audit::Request,
+    ) -> Result<Value, Refusal> {
         let name = args
             .get("name")
             .and_then(Value::as_str)
-            .ok_or_else(|| Refusal::new("error", "missing `name`"))?;
+            .ok_or_else(|| Refusal::new(Outcome::Error, "missing `name`"))?;
         let r = reference::parse_arg(name)
-            .map_err(|e| Refusal::new("error", e.to_string()))?
+            .map_err(|e| Refusal::new(Outcome::Error, e.to_string()))?
             .to_owned();
         let shown = r.describe();
-        event.secrets = vec![shown.clone()];
+        entry.secrets = vec![shown.clone()];
         self.check_allowed(&[&r.name])?;
 
         let purpose = format!("see the value of {shown}");
@@ -481,7 +484,7 @@ impl<P: Prompt> Server<P> {
         let value = vault.resolve(&r.as_ref(), stash_core::unix_now())?;
         drop(vault);
         let text = String::from_utf8(value.to_vec())
-            .map_err(|_| Refusal::new("error", format!("{shown} isn't text")))?;
+            .map_err(|_| Refusal::new(Outcome::Error, format!("{shown} isn't text")))?;
         Ok(json!({ "content": [{ "type": "text", "text": text }] }))
     }
 }
@@ -498,7 +501,7 @@ fn check_exists(
     let kind = vault.kind(r.name)?;
     if kind == Kind::Ssh {
         return Err(Refusal::new(
-            "blocked",
+            Outcome::Blocked,
             format!(
                 "{} is an SSH key. Its private key never goes to AI agents; commands that need it \
                  (ssh, git push, signed commits) get it through the stash SSH agent, which asks the user.",
@@ -508,7 +511,7 @@ fn check_exists(
     }
     if !allow_payments && kind.is_payment() {
         return Err(Refusal::new(
-            "blocked",
+            Outcome::Blocked,
             format!(
                 "{} is a payment card or bank account, which AI agents can't use. \
                  Ask the user to start the server with `stash mcp --allow-payments` if this is intended.",
@@ -527,33 +530,30 @@ fn check_exists(
 /// What the agent is told, and what the audit log records, when the vault
 /// wasn't made ready for its request.
 fn refusal(why: unlock::Refusal) -> Refusal {
-    match why {
-        unlock::Refusal::Declined => Refusal::new(
-            "denied",
-            "The user declined this request in the Touch ID prompt.",
-        ),
-        unlock::Refusal::Paused => Refusal::new(
-            "blocked",
-            "The user declined a request moments ago, so stash won't ask again for a few seconds. \
-             Don't retry on your own: ask the user whether they want this.",
-        ),
-        unlock::Refusal::NotSetUp => Refusal::new(
-            "error",
-            "stash mcp needs Touch ID unlock. Ask the user to run `stash touchid enable`.",
-        ),
-        unlock::Refusal::Unavailable(why) => Refusal::new(
-            "error",
-            format!("Touch ID is unavailable ({why}), so the request can't be approved."),
-        ),
-        unlock::Refusal::OutOfDate => Refusal::new(
-            "error",
-            "Touch ID needs updating for this vault. Ask the user to run `stash touchid enable`.",
-        ),
-        unlock::Refusal::WrongPassword => {
-            Refusal::new("error", stash_core::Error::WrongPassword.to_string())
+    let message = match &why {
+        unlock::Refusal::Declined => {
+            "The user declined this request in the Touch ID prompt.".to_owned()
         }
-        unlock::Refusal::Failed(why) => Refusal::new("error", why),
-    }
+        unlock::Refusal::Paused => {
+            "The user declined a request moments ago, so stash won't ask again for a few seconds. \
+             Don't retry on your own: ask the user whether they want this."
+                .to_owned()
+        }
+        unlock::Refusal::NotSetUp => {
+            "stash mcp needs Touch ID unlock. Ask the user to run `stash touchid enable`."
+                .to_owned()
+        }
+        unlock::Refusal::Unavailable(why) => {
+            format!("Touch ID is unavailable ({why}), so the request can't be approved.")
+        }
+        unlock::Refusal::OutOfDate => {
+            "Touch ID needs updating for this vault. Ask the user to run `stash touchid enable`."
+                .to_owned()
+        }
+        unlock::Refusal::WrongPassword => stash_core::Error::WrongPassword.to_string(),
+        unlock::Refusal::Failed(why) => why.clone(),
+    };
+    Refusal::new(why.outcome(), message)
 }
 
 fn error_response(id: Value, code: i64, message: &str) -> Value {

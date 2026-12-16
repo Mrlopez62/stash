@@ -60,6 +60,18 @@ pub enum Refusal {
     Failed(String),
 }
 
+impl Refusal {
+    /// The audit log's outcome for it, the same for every frontend: a
+    /// declined prompt is denied, a paused one blocked, the rest errors.
+    pub fn outcome(&self) -> crate::audit::Outcome {
+        match self {
+            Refusal::Declined => crate::audit::Outcome::Denied,
+            Refusal::Paused => crate::audit::Outcome::Blocked,
+            _ => crate::audit::Outcome::Error,
+        }
+    }
+}
+
 impl From<stash_core::Error> for Refusal {
     fn from(e: stash_core::Error) -> Self {
         match e {

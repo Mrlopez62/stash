@@ -333,7 +333,7 @@ More safeguards:
 - **No shell session.** The MCP server never creates or reuses one, so the agent's own shell commands can't read your vault either. It keeps the key in its own memory and forgets it after 10 idle minutes.
 - **A clean environment for commands.** Commands get no stdin, and they're killed after a timeout (120 s by default, 900 s at most).
 - **Nothing keeps running with your secrets.** When a command ends, stash stops anything it left running, even processes it detached with `nohup` or `setsid`, and says so in the result.
-- **An encrypted audit log.** Every request (who, what, which secret names, approved/denied/blocked, exit code) goes to `~/.stash/audit.log`. It never holds values, and each entry is encrypted to the vault, so the names of your secrets and sites aren't readable without unlocking. View it with `stash audit` (`--json` for one JSON object per line).
+- **An encrypted audit log.** Every request from an AI agent, the browser, or an SSH client (who, what, which secret names, approved/denied/blocked, exit code) goes to `~/.stash/audit.log`. What you do yourself, in the apps or the terminal, isn't logged. It never holds values, and each entry is encrypted to the vault, so the names of your secrets and sites aren't readable without unlocking. View it with `stash audit` (`--json` for one JSON object per line).
 
 ## Security model
 

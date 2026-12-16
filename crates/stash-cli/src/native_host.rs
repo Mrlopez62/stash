@@ -245,14 +245,15 @@ const PAYMENT: Needs = Needs {
     sensitive: true,
 };
 
+/// What the extension is told while prompts are paused.
+const PAUSED: &str = "a Touch ID prompt was just declined; try again in a few seconds";
+
 /// The extension's words for why a prompt didn't open the vault. It knows
-/// "cancelled"; "blocked: " is logged as blocked and cut from the reply.
+/// "cancelled".
 fn words(refusal: Refusal) -> String {
     match refusal {
         Refusal::Declined => "cancelled".into(),
-        Refusal::Paused => {
-            "blocked: a Touch ID prompt was just declined; try again in a few seconds".into()
-        }
+        Refusal::Paused => format!("blocked: {PAUSED}"),
         Refusal::NotSetUp => "browser autofill needs Touch ID; run `stash touchid enable`".into(),
         Refusal::Unavailable(why) => format!("Touch ID unavailable: {why}"),
         Refusal::OutOfDate => {
@@ -260,6 +261,56 @@ fn words(refusal: Refusal) -> String {
         }
         Refusal::WrongPassword => stash_core::Error::WrongPassword.to_string(),
         Refusal::Failed(why) => why,
+    }
+}
+
+/// Why a fill didn't happen: its outcome for the audit log, and the
+/// extension's words for it.
+#[derive(Debug)]
+enum FillError {
+    /// The user declined the prompt: the extension says "cancelled".
+    Denied,
+    /// stash wouldn't: the wrong site, the wrong kind, or paused.
+    Blocked(String),
+    Failed(String),
+}
+
+impl From<Refusal> for FillError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Declined => FillError::Denied,
+            Refusal::Paused => FillError::Blocked(PAUSED.into()),
+            other => FillError::Failed(words(other)),
+        }
+    }
+}
+
+impl From<String> for FillError {
+    fn from(why: String) -> Self {
+        FillError::Failed(why)
+    }
+}
+
+impl From<&str> for FillError {
+    fn from(why: &str) -> Self {
+        FillError::Failed(why.into())
+    }
+}
+
+impl audit::Refusal for FillError {
+    fn outcome(&self) -> audit::Outcome {
+        match self {
+            FillError::Denied => audit::Outcome::Denied,
+            FillError::Blocked(_) => audit::Outcome::Blocked,
+            FillError::Failed(_) => audit::Outcome::Error,
+        }
+    }
+
+    fn reason(&self) -> String {
+        match self {
+            FillError::Denied => "cancelled".into(),
+            FillError::Blocked(why) | FillError::Failed(why) => why.clone(),
+        }
     }
 }
 
@@ -400,16 +451,9 @@ impl<P: Prompt> Host<P> {
             .and_then(Value::as_str)
             .ok_or("missing name")?
             .to_owned();
-        let mut event = audit::Event {
-            time: audit::now_rfc3339(),
-            client: self.browser.clone(),
-            tool: "autofill".into(),
-            secrets: vec![name.clone()],
-            command: None,
-            outcome: "approved".into(),
-            exit_code: None,
-            detail: Some(format!("fill on {host}")),
-        };
+        let entry = audit::Request::new(self.browser.clone(), "autofill")
+            .secrets([name.clone()])
+            .detail(format!("fill on {host}"));
         // What the extension believes it's filling: decides, while locked,
         // whether a fill may unlock (payments ask anyway; logins don't).
         let wants_payment = matches!(
@@ -417,21 +461,8 @@ impl<P: Prompt> Host<P> {
             Some("card" | "bank")
         );
         let result = self.fill_values(&url, &host, &name, wants_payment);
-        if let Err(why) = &result {
-            event.outcome = if why == "cancelled" {
-                "denied"
-            } else if why.starts_with("blocked:") {
-                "blocked"
-            } else {
-                "error"
-            }
-            .into();
-            event.detail = Some(format!("fill on {host}: {why}"));
-        }
-        if let Err(e) = audit::record(self.guard.audit_log(), &event) {
-            eprintln!("stash native-host: could not write the audit log: {e:#}");
-        }
-        result.map_err(|why| why.trim_start_matches("blocked: ").to_owned())
+        entry.finish(self.guard.audit_log(), &result);
+        result.map_err(|why| audit::Refusal::reason(&why))
     }
 
     fn fill_values(
@@ -440,7 +471,7 @@ impl<P: Prompt> Host<P> {
         host: &str,
         name: &str,
         wants_payment: bool,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, FillError> {
         // What kind of item it is decides the rule, so look before asking.
         let kind = match self.vault() {
             Some(vault) => Some(vault.kind(name).map_err(|e| match e {
@@ -461,23 +492,27 @@ impl<P: Prompt> Host<P> {
                     .unwrap_or_else(|| name.to_owned());
                 self.fill_payment(host, name, &what)
             }
-            Some(_) => Err(format!("blocked: {name} can't be filled into web pages")),
+            Some(_) => Err(FillError::Blocked(format!(
+                "{name} can't be filled into web pages"
+            ))),
         }
     }
 
     /// A payment fill while locked: its own Touch ID prompt, naming the
     /// payment and the site, unlocks too. (A login fill while locked just
     /// says so; the popup offers to unlock.)
-    fn unlock_and_fill_payment(&mut self, host: &str, name: &str) -> Result<Value, String> {
+    fn unlock_and_fill_payment(&mut self, host: &str, name: &str) -> Result<Value, FillError> {
         let reason = format!(
             "fill your payment details “{}” on {host} in {}",
             text::clean(name, 40),
             self.browser
         );
-        let vault = self.open(&reason, PAYMENT)?;
+        let vault = self.guard.open(&reason, PAYMENT)?;
         let item = vault.item(name).map_err(|e| e.to_string())?;
         if !item.kind.is_payment() {
-            return Err(format!("blocked: {name} isn't a card or bank account"));
+            return Err(FillError::Blocked(format!(
+                "{name} isn't a card or bank account"
+            )));
         }
         Ok(payment_values(&item))
     }
@@ -568,19 +603,10 @@ impl<P: Prompt> Host<P> {
             }
         };
         drop(vault);
-        let event = audit::Event {
-            time: audit::now_rfc3339(),
-            client: self.browser.clone(),
-            tool: "autofill-save".into(),
-            secrets: vec![name.clone()],
-            command: None,
-            outcome: "approved".into(),
-            exit_code: None,
-            detail: Some(format!("{action} from {host}")),
-        };
-        if let Err(e) = audit::record(self.guard.audit_log(), &event) {
-            eprintln!("stash native-host: could not write the audit log: {e:#}");
-        }
+        audit::Request::new(self.browser.clone(), "autofill-save")
+            .secrets([name.clone()])
+            .detail(format!("{action} from {host}"))
+            .finish(self.guard.audit_log(), &Ok::<_, FillError>(()));
         Ok(json!({ "name": name, "action": action }))
     }
 
@@ -642,27 +668,20 @@ impl<P: Prompt> Host<P> {
             .add_item(&name, &item, false)
             .map_err(|e| e.to_string())?;
         drop(vault);
-        let event = audit::Event {
-            time: audit::now_rfc3339(),
-            client: self.browser.clone(),
-            tool: "autofill-save".into(),
-            secrets: vec![name.clone()],
-            command: None,
-            outcome: "approved".into(),
-            exit_code: None,
-            detail: Some(format!("card from {host}")),
-        };
-        if let Err(e) = audit::record(self.guard.audit_log(), &event) {
-            eprintln!("stash native-host: could not write the audit log: {e:#}");
-        }
+        audit::Request::new(self.browser.clone(), "autofill-save")
+            .secrets([name.clone()])
+            .detail(format!("card from {host}"))
+            .finish(self.guard.audit_log(), &Ok::<_, FillError>(()));
         Ok(json!({ "name": name, "action": "created", "summary": summary.text() }))
     }
 
-    fn fill_login(&mut self, url: &str, name: &str) -> Result<Value, String> {
+    fn fill_login(&mut self, url: &str, name: &str) -> Result<Value, FillError> {
         let vault = self.vault().ok_or("stash is locked")?;
         let item = vault.item(name).map_err(|e| e.to_string())?;
         if !matches_page(&item, url) {
-            return Err(format!("blocked: {name} isn't saved for this site"));
+            return Err(FillError::Blocked(format!(
+                "{name} isn't saved for this site"
+            )));
         }
         let password = item
             .labeled(PASSWORD)
@@ -682,13 +701,13 @@ impl<P: Prompt> Host<P> {
 
     /// Cards and bank accounts: a fingerprint every time, on a prompt that
     /// names what's filled and where.
-    fn fill_payment(&mut self, host: &str, name: &str, what: &str) -> Result<Value, String> {
+    fn fill_payment(&mut self, host: &str, name: &str, what: &str) -> Result<Value, FillError> {
         let reason = format!(
             "fill {} on {host} in {}",
             text::clean(what, 48),
             self.browser
         );
-        let vault = self.open(&reason, PAYMENT)?;
+        let vault = self.guard.open(&reason, PAYMENT)?;
         let item = vault.item(name).map_err(|e| e.to_string())?;
         Ok(payment_values(&item))
     }
@@ -1112,10 +1131,22 @@ mod tests {
         );
         prompts.decline(true);
         let r = host.respond(&fill);
-        assert_eq!(r["ok"], false);
+        assert_eq!(
+            (r["ok"].as_bool(), r["error"].as_str()),
+            (Some(false), Some("cancelled"))
+        );
         assert!(r.get("number").is_none());
         let log = audit_text(&dir);
         assert!(log.contains(r#""outcome":"denied""#) && !log.contains("4242424242424242"));
+        // Right after, fills are paused: blocked, told without the prefix.
+        let r = host.respond(&fill);
+        assert_eq!(r["error"], PAUSED);
+        let last = audit_text(&dir).lines().last().unwrap().to_owned();
+        assert!(last.contains(r#""outcome":"blocked""#), "{last}");
+        assert!(
+            last.contains(&format!("fill on shop.example: {PAUSED}")),
+            "{last}"
+        );
         // Never on plain http.
         let r = host.respond(&json!({ "id": 1, "type": "fill", "url": "http://shop.example/", "name": "cards/visa" }));
         assert_eq!(r["ok"], false);
