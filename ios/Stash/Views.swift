@@ -273,16 +273,16 @@ struct LockView: View {
 struct VaultListView: View {
     @EnvironmentObject var model: PhoneModel
     @State private var showingSettings = false
-    @State private var deleting: PhoneItem?
-    @State private var path: [PhoneItem] = []
+    @State private var deleting: ItemSummary?
+    @State private var path: [ItemSummary] = []
     @State private var adding: AddKind?
     @State private var search = ""
 
-    private func matching(_ items: [PhoneItem]) -> [PhoneItem] {
+    private func matching(_ items: [ItemSummary]) -> [ItemSummary] {
         guard !search.isEmpty else { return items }
         return items.filter {
             $0.name.localizedCaseInsensitiveContains(search)
-                || ($0.subtitle?.localizedCaseInsensitiveContains(search) ?? false)
+                || ($0.listLine?.localizedCaseInsensitiveContains(search) ?? false)
         }
     }
 
@@ -306,7 +306,7 @@ struct VaultListView: View {
             .background(Color.canvas)
             .navigationTitle("stash")
             .navigationBarTitleDisplayMode(.inline)
-            .navigationDestination(for: PhoneItem.self) { DetailView(item: $0) }
+            .navigationDestination(for: ItemSummary.self) { DetailView(item: $0) }
             #if DEBUG
             .onAppear {
                 // Simulator screenshots only (never in release builds).
@@ -380,13 +380,13 @@ struct VaultListView: View {
     }
 
     @ViewBuilder
-    private func section(_ title: String, _ items: [PhoneItem]) -> some View {
+    private func section(_ title: String, _ items: [ItemSummary]) -> some View {
         if !items.isEmpty {
             Section(title) { ForEach(items) { row($0) } }
         }
     }
 
-    private func row(_ item: PhoneItem) -> some View {
+    private func row(_ item: ItemSummary) -> some View {
         NavigationLink(value: item) {
             HStack(spacing: 12) {
                 Image(systemName: item.kind.symbol)
@@ -396,7 +396,7 @@ struct VaultListView: View {
                     .background(Color.surfaceRaised, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.title).font(.mono(15, weight: .semibold)).foregroundStyle(Color.ink)
-                    if let subtitle = item.subtitle {
+                    if let subtitle = item.listLine {
                         Text(subtitle).font(.plex(13)).foregroundStyle(Color.inkSecondary)
                     }
                 }

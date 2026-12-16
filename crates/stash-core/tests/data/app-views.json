@@ -1,0 +1,239 @@
+{
+  "items": [
+    {
+      "binary": true,
+      "card": null,
+      "created": 0,
+      "fields": [
+        {
+          "kind": "concealed",
+          "label": "value"
+        }
+      ],
+      "has_notes": false,
+      "kind": "secret",
+      "name": "api/blob",
+      "subtitle": null,
+      "updated": 0
+    },
+    {
+      "binary": false,
+      "card": null,
+      "created": 0,
+      "fields": [
+        {
+          "kind": "concealed",
+          "label": "value"
+        }
+      ],
+      "has_notes": false,
+      "kind": "secret",
+      "name": "api/token",
+      "subtitle": null,
+      "updated": 0
+    },
+    {
+      "binary": false,
+      "card": null,
+      "created": 1700000000,
+      "fields": [
+        {
+          "kind": "text",
+          "label": "bank",
+          "value": "Chase"
+        },
+        {
+          "kind": "text",
+          "label": "account type",
+          "value": "checking"
+        },
+        {
+          "kind": "text",
+          "label": "routing number",
+          "value": "021000021"
+        },
+        {
+          "kind": "concealed",
+          "label": "account number",
+          "last4": "6789"
+        }
+      ],
+      "has_notes": false,
+      "kind": "bank",
+      "name": "banks/chase",
+      "subtitle": "Chase · Checking •••• 6789",
+      "updated": 1700000000
+    },
+    {
+      "binary": false,
+      "card": {
+        "brand": "Visa",
+        "last4": "4242"
+      },
+      "created": 1700000000,
+      "fields": [
+        {
+          "kind": "text",
+          "label": "cardholder",
+          "value": "Samus Aran"
+        },
+        {
+          "kind": "concealed",
+          "label": "number",
+          "last4": "4242"
+        },
+        {
+          "kind": "text",
+          "label": "expiry",
+          "value": "08/27"
+        },
+        {
+          "kind": "concealed",
+          "label": "cvv"
+        },
+        {
+          "kind": "text",
+          "label": "card color",
+          "value": "plum"
+        }
+      ],
+      "has_notes": false,
+      "kind": "card",
+      "name": "cards/visa",
+      "subtitle": "Visa •••• 4242 · 08/27",
+      "updated": 1700000000
+    },
+    {
+      "binary": false,
+      "card": null,
+      "created": 1700000000,
+      "fields": [
+        {
+          "kind": "text",
+          "label": "username",
+          "value": "samus@example.com"
+        },
+        {
+          "kind": "concealed",
+          "label": "password"
+        },
+        {
+          "kind": "url",
+          "label": "website",
+          "value": "https://github.com"
+        },
+        {
+          "kind": "otp",
+          "label": "one-time password"
+        }
+      ],
+      "has_notes": true,
+      "kind": "login",
+      "name": "logins/github",
+      "subtitle": null,
+      "updated": 1700000000
+    },
+    {
+      "binary": false,
+      "card": null,
+      "created": 1700000000,
+      "fields": [],
+      "has_notes": true,
+      "kind": "note",
+      "name": "notes/wifi",
+      "subtitle": null,
+      "updated": 1700000000
+    },
+    {
+      "binary": false,
+      "card": null,
+      "created": 1700000000,
+      "fields": [
+        {
+          "kind": "concealed",
+          "label": "private key"
+        },
+        {
+          "kind": "text",
+          "label": "public key",
+          "value": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN60LJvsOK6wU8M5e4U4+jtIUUGwsIcouEII+RFAXGDO test@stash"
+        },
+        {
+          "kind": "text",
+          "label": "fingerprint",
+          "value": "SHA256:INR0yPSk0yuhlMFFUbpGARWD5dtsh5XRCUnPX96BBCU"
+        }
+      ],
+      "has_notes": false,
+      "kind": "ssh",
+      "name": "ssh/laptop",
+      "subtitle": "Ed25519 · SHA256:INR0yPSk0yuh…",
+      "updated": 1700000000
+    }
+  ],
+  "list": [
+    {
+      "has_otp": false,
+      "kind": "secret",
+      "name": "api/blob",
+      "subtitle": null,
+      "updated": 0,
+      "url": null,
+      "username": null
+    },
+    {
+      "has_otp": false,
+      "kind": "secret",
+      "name": "api/token",
+      "subtitle": null,
+      "updated": 0,
+      "url": null,
+      "username": null
+    },
+    {
+      "has_otp": false,
+      "kind": "bank",
+      "name": "banks/chase",
+      "subtitle": "Chase · Checking •••• 6789",
+      "updated": 1700000000,
+      "url": null,
+      "username": null
+    },
+    {
+      "has_otp": false,
+      "kind": "card",
+      "name": "cards/visa",
+      "subtitle": "Visa •••• 4242 · 08/27",
+      "updated": 1700000000,
+      "url": null,
+      "username": null
+    },
+    {
+      "has_otp": true,
+      "kind": "login",
+      "name": "logins/github",
+      "subtitle": null,
+      "updated": 1700000000,
+      "url": "https://github.com",
+      "username": "samus@example.com"
+    },
+    {
+      "has_otp": false,
+      "kind": "note",
+      "name": "notes/wifi",
+      "subtitle": null,
+      "updated": 1700000000,
+      "url": null,
+      "username": null
+    },
+    {
+      "has_otp": false,
+      "kind": "ssh",
+      "name": "ssh/laptop",
+      "subtitle": "Ed25519 · SHA256:INR0yPSk0yuh…",
+      "updated": 1700000000,
+      "url": null,
+      "username": null
+    }
+  ]
+}

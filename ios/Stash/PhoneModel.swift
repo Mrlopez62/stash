@@ -15,7 +15,7 @@ final class PhoneModel: ObservableObject {
     enum Screen { case welcome, locked, unlocked }
 
     @Published var screen: Screen
-    @Published var items: [PhoneItem] = []
+    @Published var items: [ItemSummary] = []
     @Published var error: String?
     @Published var busy = false
     @Published var toast: String?
@@ -54,9 +54,9 @@ final class PhoneModel: ObservableObject {
         screen = FileManager.default.fileExists(atPath: Self.vaultURL.path) ? .locked : .welcome
     }
 
-    var cards: [PhoneItem] { items.filter { $0.kind == .card } }
-    var banks: [PhoneItem] { items.filter { $0.kind == .bank } }
-    var logins: [PhoneItem] { items.filter { $0.kind == .login } }
+    var cards: [ItemSummary] { items.filter { $0.kind == .card } }
+    var banks: [ItemSummary] { items.filter { $0.kind == .bank } }
+    var logins: [ItemSummary] { items.filter { $0.kind == .login } }
 
     // MARK: Getting the vault
 
@@ -302,7 +302,7 @@ final class PhoneModel: ObservableObject {
 
     // MARK: Items
 
-    func detail(_ name: String) -> PhoneDetail? {
+    func detail(_ name: String) -> ItemDetail? {
         do {
             return try core?.item(name)
         } catch {
@@ -345,12 +345,9 @@ final class PhoneModel: ObservableObject {
     /// A draft of an item in a vault made here, to fill in its edit form,
     /// with its hidden values loaded. Not its 2FA secret, which stays put
     /// unless replaced, nor its notes, which this app doesn't show.
-    func draft(editing item: PhoneItem) -> ItemDraft? {
+    func draft(editing item: ItemSummary) -> ItemDraft? {
         guard madeHere, let core, let detail = try? core.item(item.name) else { return nil }
-        // The color comes apart from the fields; the draft keeps it unless changed.
-        let color = detail.cardColor.map { FieldInfo(label: CardFinish.fieldLabel, kind: .text, value: $0) }
-        var draft = ItemDraft(editing: item.name, kind: detail.kind, fields: detail.fields + [color].compactMap { $0 },
-                              hasNotes: detail.hasNotes, cardBrand: detail.card?.brand)
+        var draft = ItemDraft(editing: detail)
         draft.loadHidden { try? core.reveal(item.name, field: $0) }
         return draft
     }
@@ -358,7 +355,7 @@ final class PhoneModel: ObservableObject {
     /// An item's name from its nickname, in `folder`: `suggested` without
     /// one, made unique. An item being edited keeps its name unless the
     /// nickname changed.
-    func itemName(folder: String, nickname: String, suggested: String, editing: PhoneItem?) -> String {
+    func itemName(folder: String, nickname: String, suggested: String, editing: ItemSummary?) -> String {
         let slug = ItemText.slug(nickname)
         if let editing, slug.isEmpty || slug == ItemText.slug(editing.title) { return editing.name }
         return unusedName(folder: folder, nickname: nickname, suggested: suggested)
@@ -399,7 +396,7 @@ final class PhoneModel: ObservableObject {
     }
 
     /// A login's current 2FA code.
-    func otp(_ name: String) -> PhoneOTP? { try? core?.otp(name) }
+    func otp(_ name: String) -> OTPCode? { try? core?.otp(name) }
 
     /// Delete an item from a vault made here.
     func removeItem(_ name: String) -> Bool {

@@ -10,10 +10,7 @@ struct InspectorView: View {
 
     private var title: String { detail.name.split(separator: "/").last.map(String.init) ?? detail.name }
 
-    /// The rows to list: a card's color is shown by the card itself.
-    private var rows: [FieldInfo] {
-        detail.kind == .card ? detail.fields.filter { $0.label != CardFinish.fieldLabel } : detail.fields
-    }
+    private var rows: [FieldInfo] { detail.listedFields }
 
     var body: some View {
         ScrollView {
@@ -147,7 +144,7 @@ struct InspectorView: View {
     /// Card and account numbers show their last four while hidden, the way
     /// a statement does.
     private func maskedPreview(for field: FieldInfo) -> String? {
-        guard detail.kind.isPayment, let last4 = detail.last4?[field.label] else { return nil }
+        guard detail.kind.isPayment, let last4 = field.last4 else { return nil }
         return field.label == "number" ? "•••• •••• •••• \(last4)" : "•••• \(last4)"
     }
 

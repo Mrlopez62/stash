@@ -6,7 +6,7 @@ struct LoginFormView: View {
     @EnvironmentObject var model: PhoneModel
     @Environment(\.dismiss) private var dismiss
     /// The login being changed; nil adds a new one.
-    var editing: PhoneItem?
+    var editing: ItemSummary?
     /// After saving, with the item's name.
     var onSaved: (String) -> Void = { _ in }
 

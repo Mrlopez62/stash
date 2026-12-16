@@ -110,7 +110,7 @@ struct AddPaymentView: View {
     @Environment(\.dismiss) private var dismiss
     let kind: PaymentKind
     /// The item being changed; nil adds a new one.
-    var editing: PhoneItem?
+    var editing: ItemSummary?
     /// After saving, with the item's name.
     var onSaved: (String) -> Void = { _ in }
     @State private var loaded = false
@@ -130,7 +130,7 @@ struct AddPaymentView: View {
     @State private var showBack = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(kind: PaymentKind, editing: PhoneItem? = nil, onSaved: @escaping (String) -> Void = { _ in }) {
+    init(kind: PaymentKind, editing: ItemSummary? = nil, onSaved: @escaping (String) -> Void = { _ in }) {
         self.kind = kind
         self.editing = editing
         self.onSaved = onSaved

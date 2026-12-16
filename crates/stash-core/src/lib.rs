@@ -18,6 +18,7 @@ pub mod site;
 pub mod ssh;
 pub mod summary;
 mod vault;
+pub mod view;
 
 pub use crypto::KdfParams;
 pub use edit::{Change, Edit};
