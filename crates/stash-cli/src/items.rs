@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use clap::Args;
 use stash_core::field::{self, Shown};
 use stash_core::generate::{self, Rules};
-use stash_core::item::{CARD_NUMBER, FieldValue, ONE_TIME_PASSWORD, USERNAME, WEBSITE};
+use stash_core::item::{CARD_NUMBER, ONE_TIME_PASSWORD, USERNAME, WEBSITE};
 use stash_core::otp::Totp;
 use stash_core::{Change, Edit, FieldKind, Item, Kind, Vault};
 use zeroize::Zeroizing;
@@ -494,16 +494,15 @@ pub fn show(vault: &Vault, name: &str, reveal: bool) -> Result<()> {
         .max()
         .unwrap_or(0)
         .max(8);
-    let now = crate::unix_now();
+    let now = stash_core::unix_now();
     for field in &item.fields {
         // Revealed values are wiped once printed.
         let shown: Zeroizing<String> = Zeroizing::new(match (field.kind, reveal) {
             (FieldKind::Otp, true) => match Totp::parse(&field.value) {
-                Ok(totp) => format!(
-                    "{}  (valid for {}s)",
-                    totp.code_at(now),
-                    totp.remaining(now)
-                ),
+                Ok(totp) => {
+                    let code = totp.at(now);
+                    format!("{}  (valid for {}s)", code.code, code.remaining)
+                }
                 Err(_) => "(invalid 2FA secret)".into(),
             },
             (FieldKind::Otp, false) => {
@@ -558,18 +557,16 @@ pub fn show(vault: &Vault, name: &str, reveal: bool) -> Result<()> {
     Ok(())
 }
 
-/// The OTP secret behind `stash otp <name>`: a secret's value, or a login's
-/// one-time password field.
-pub fn otp_secret(vault: &Vault, name: &str) -> Result<Zeroizing<String>> {
-    let item = vault.item(name)?;
-    let secret = match item.kind {
-        Kind::Secret => item.primary().unwrap_or(""),
-        _ => match item.field("otp") {
-            Some(FieldValue::Otp(secret)) => secret,
-            _ => bail!("{name} has no 2FA; add it with `stash edit {name} --otp`"),
-        },
-    };
-    Ok(Zeroizing::new(secret.to_owned()))
+/// The 2FA behind `stash otp <name>` (see [`stash_core::Item::totp`]).
+pub fn totp(vault: &Vault, name: &str) -> Result<Totp> {
+    match vault.item(name)?.totp() {
+        Ok(Some(totp)) => Ok(totp),
+        Ok(None) => bail!(
+            "{}; add it with `stash edit {name} --otp`",
+            stash_core::Error::NoTwoFactor(name.to_owned())
+        ),
+        Err(e) => Err(e).with_context(|| format!("{name} isn't a 2FA secret")),
+    }
 }
 
 pub fn list_long(vault: &Vault) -> Result<()> {

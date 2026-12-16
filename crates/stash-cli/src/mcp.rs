@@ -398,7 +398,7 @@ impl<P: Prompt> Server<P> {
                     sensitive,
                 })
                 .map_err(refusal)?;
-            let now = crate::unix_now();
+            let now = stash_core::unix_now();
             for (key, r) in &request.references {
                 let value = vault.resolve(&r.as_ref(), now)?;
                 if value.contains(&0) {
@@ -478,7 +478,7 @@ impl<P: Prompt> Server<P> {
                 sensitive,
             })
             .map_err(refusal)?;
-        let value = vault.resolve(&r.as_ref(), crate::unix_now())?;
+        let value = vault.resolve(&r.as_ref(), stash_core::unix_now())?;
         drop(vault);
         let text = String::from_utf8(value.to_vec())
             .map_err(|_| Refusal::new("error", format!("{shown} isn't text")))?;

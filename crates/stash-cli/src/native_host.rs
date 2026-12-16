@@ -31,7 +31,7 @@
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
@@ -39,7 +39,6 @@ use stash_core::item::{
     ACCOUNT_HOLDER, ACCOUNT_NUMBER, ACCOUNT_TYPE, BANK_NAME, BILLING_ZIP, CARD_NUMBER, CARDHOLDER,
     CVV, EXPIRY, IBAN, PASSWORD, PREVIOUS_PASSWORD, ROUTING_NUMBER, SWIFT, Summary,
 };
-use stash_core::otp::Totp;
 use stash_core::{Change, Edit, FieldKind, Item, Kind, Vault, payment, site};
 use zeroize::Zeroizing;
 
@@ -364,7 +363,7 @@ impl<P: Prompt> Host<P> {
                         logins.push(json!({
                             "name": summary.name,
                             "username": item.username(),
-                            "has_otp": item.fields.iter().any(|f| f.kind == FieldKind::Otp),
+                            "has_otp": item.has_otp(),
                         }));
                     }
                 }
@@ -671,19 +670,10 @@ impl<P: Prompt> Host<P> {
             .labeled(PASSWORD)
             .or_else(|| item.fields.iter().find(|f| f.kind == FieldKind::Concealed))
             .map(|f| Zeroizing::new(f.value.clone()));
-        let otp = match item.fields.iter().find(|f| f.kind == FieldKind::Otp) {
-            Some(f) => {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                Some(
-                    Totp::parse(&f.value)
-                        .map_err(|e| e.to_string())?
-                        .code_at(now),
-                )
-            }
-            None => None,
-        };
+        let otp = item
+            .totp()
+            .map_err(|e| e.to_string())?
+            .map(|totp| totp.at(stash_core::unix_now()).code);
         Ok(json!({
             "kind": "login",
             "username": item.username(),

@@ -20,6 +20,7 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 - **A bank account's IBAN row in the Mac app showed the account number's last four digits** when the account has both. Each hidden number now shows its own last four, or only dots when an account saved by an older version doesn't say. Card faces, lists, and the browser's "already saved" check for cards now use the summary's facts (brand, last four, expiry) instead of reading them back out of its text.
 - **`stash export --phone` keeps a card's color.** Before, the phone vault left it out and counted the card as having custom fields left behind.
 - **A card or bank field is recognized however its label is written.** A CVV added as `CVV` or a PIN as `Pin` is now always stored hidden, as `cvv` and `pin` were. Before, `stash show` could print it.
+- **2FA is found the same way everywhere:** an item's first 2FA field, whatever it's called, or a secret's own value. A text field called `otp` no longer hides a login's real 2FA from `stash otp` and the Mac app, and the Mac app now offers to copy the code of a secret holding an `otpauth://` link, from the list and Quick Access. A secret holding a bare 2FA secret still works with `stash otp`, but the app doesn't offer it, since ordinary passwords can look the same.
 - **Field aliases only work in their kind of item.** `#pan`, `#cvc`, and `#zip` name card fields, and `#routing`, `#account`, and `#bic` bank fields. Before, `#pan` could also find a login's field called `number`.
 
 ### Security

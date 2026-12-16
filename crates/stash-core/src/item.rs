@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::field::{self, Shown, Value, label_key};
+use crate::otp::Totp;
 pub use crate::summary::{Masked, Summary};
 use crate::{Error, payment, ssh};
 
@@ -615,8 +616,28 @@ impl Item {
         self.masked.is_some() || self.summary_text.is_some()
     }
 
+    /// This item's 2FA: its first 2FA field, or a secret's own value.
+    /// `None` when it has neither; an error when the value isn't a usable
+    /// 2FA secret. Labels play no part.
+    pub fn totp(&self) -> Result<Option<Totp>, Error> {
+        let value = match self.fields.iter().find(|f| f.kind == FieldKind::Otp) {
+            Some(f) => &f.value,
+            None if self.kind == Kind::Secret => match self.primary() {
+                Some(value) => value,
+                None => return Ok(None),
+            },
+            None => return Ok(None),
+        };
+        Totp::parse(value).map(Some)
+    }
+
+    /// Whether the apps should offer a 2FA code: a 2FA field, or a secret
+    /// whose value is an `otpauth://` link. A secret's bare base32 value
+    /// still gives a code when asked ([`Item::totp`]), but ordinary
+    /// passwords look like one, so it isn't offered.
     pub fn has_otp(&self) -> bool {
         self.fields.iter().any(|f| f.kind == FieldKind::Otp)
+            || (self.kind == Kind::Secret && self.primary().is_some_and(Totp::is_link))
     }
 }
 
@@ -631,6 +652,35 @@ fn value_of(f: &Field) -> FieldValue<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_items_2fa_is_its_2fa_field_or_a_secrets_value() {
+        const SECRET: &str = "JBSWY3DPEHPK3PXP";
+        let expected = Some(Totp::parse(SECRET).unwrap().at(59).code);
+        let code = |item: &Item| item.totp().unwrap().map(|t| t.at(59).code);
+        // By kind, whatever the label: a text field called "otp" isn't one.
+        let mut login = Item::login(Some("samus"), "pw", None);
+        login.set("otp", FieldKind::Text, "123456");
+        assert_eq!(code(&login), None);
+        assert!(!login.has_otp());
+        login.set("Authenticator", FieldKind::Otp, SECRET);
+        assert_eq!(code(&login), expected);
+        assert!(login.has_otp());
+        // A secret's own value gives a code when asked, but only a link is
+        // offered: ordinary passwords look like bare base32.
+        let bare = Item::secret(SECRET);
+        assert_eq!(code(&bare), expected);
+        assert!(!bare.has_otp());
+        let link = Item::secret(format!("otpauth://totp/AWS:me?secret={SECRET}"));
+        assert_eq!(code(&link), expected);
+        assert!(link.has_otp());
+        assert!(!Item::secret("correct horse battery staple").has_otp());
+        // A broken secret is an error, not "no 2FA".
+        let mut broken = Item::login(None, "pw", None);
+        broken.set(ONE_TIME_PASSWORD, FieldKind::Otp, "not base32!");
+        assert!(matches!(broken.totp(), Err(Error::InvalidOtp(_))));
+        assert!(Item::login(None, "pw", None).totp().unwrap().is_none());
+    }
 
     fn github() -> Item {
         let mut item = Item::login(Some("octocat"), "hunter2!", Some("https://github.com"));

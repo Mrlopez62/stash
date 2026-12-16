@@ -23,9 +23,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use stash_core::generate::{self, Rules};
 use stash_core::import;
-use stash_core::item::FieldValue;
 use stash_core::otp::Totp;
-use stash_core::{Edit, Error, FieldKind, Item, KdfParams, Kind, NewItem, Vault};
+use stash_core::{Edit, Error, FieldKind, Item, KdfParams, NewItem, Vault};
 use zeroize::Zeroizing;
 
 use crate::unlock::{Guard, Needs, Open, Password, Policy, Prompt, Refusal, TouchId};
@@ -70,7 +69,7 @@ impl Failure {
 impl From<Error> for Failure {
     fn from(e: Error) -> Self {
         let code = match &e {
-            Error::NotFound(_) | Error::NoSuchField(..) => code::NOT_FOUND,
+            Error::NotFound(_) | Error::NoSuchField(..) | Error::NoTwoFactor(_) => code::NOT_FOUND,
             Error::InvalidItem(_) | Error::InvalidOtp(_) => code::INVALID_PARAMS,
             Error::WrongPassword => code::WRONG_PASSWORD,
             Error::NeedsUpgrade | Error::UpgradeBlocked => code::NEEDS_UPGRADE,
@@ -359,22 +358,8 @@ impl<P: Prompt> Server<P> {
 
     fn otp(&mut self, params: &Value) -> Reply {
         let name = name_param(params, "name")?;
-        let item = self.vault()?.item(&name)?;
-        let secret = match item.kind {
-            Kind::Secret => item.primary().unwrap_or("").to_owned(),
-            _ => match item.field("otp") {
-                Some(FieldValue::Otp(s)) => s.to_owned(),
-                _ => return Err(Error::NoSuchField(name, "otp".into()).into()),
-            },
-        };
-        let secret = Zeroizing::new(secret);
-        let totp = Totp::parse(&secret)?;
-        let now = crate::unix_now();
-        Ok(json!({
-            "code": totp.code_at(now),
-            "remaining": totp.remaining(now),
-            "period": totp.period,
-        }))
+        let totp = two_factor(&self.vault()?.item(&name)?, &name)?;
+        Ok(json!(totp.at(stash_core::unix_now())))
     }
 
     /// An `otpauth://` link for adding this item's 2FA to an authenticator
@@ -383,14 +368,7 @@ impl<P: Prompt> Server<P> {
     fn otp_uri(&mut self, params: &Value) -> Reply {
         let name = name_param(params, "name")?;
         let item = self.vault()?.item(&name)?;
-        let secret = Zeroizing::new(match item.kind {
-            Kind::Secret => item.primary().unwrap_or("").to_owned(),
-            _ => match item.field("otp") {
-                Some(FieldValue::Otp(s)) => s.to_owned(),
-                _ => return Err(Error::NoSuchField(name, "otp".into()).into()),
-            },
-        });
-        let totp = Totp::parse(&secret)?;
+        let totp = two_factor(&item, &name)?;
         let title = name.rsplit('/').next().unwrap_or(&name).to_owned();
         let issuer = totp.issuer.clone().unwrap_or(title);
         let account = item
@@ -693,6 +671,12 @@ fn save_item(vault: &mut Vault, request: SaveRequest) -> Reply {
     Ok(json!({}))
 }
 
+/// An item's 2FA, or why it has none.
+fn two_factor(item: &Item, name: &str) -> stash_core::Result<Totp> {
+    item.totp()?
+        .ok_or_else(|| Error::NoTwoFactor(name.to_owned()))
+}
+
 fn name_param(params: &Value, key: &str) -> std::result::Result<String, Failure> {
     let name = string_param(params, key)?;
     stash_core::validate_name(&name)?;
@@ -829,6 +813,25 @@ mod tests {
         );
         let code = |s: &str| stash_core::otp::Totp::parse(s).unwrap().code_at(0);
         assert_eq!(code(uri), code("JBSWY3DPEHPK3PXP"));
+    }
+
+    #[test]
+    fn an_item_without_2fa_says_so() {
+        let mut f = Fixture::new();
+        f.ok(
+            "save",
+            json!({ "name": "plain", "kind": "login", "fields": [
+                { "label": "password", "kind": "concealed", "value": "pw" },
+                { "label": "otp", "kind": "text", "value": "123456" },
+            ]}),
+        );
+        for method in ["otp", "otp_uri"] {
+            let (c, message) = f.err(method, json!({ "name": "plain" }));
+            assert_eq!(
+                (c, message.as_str()),
+                (code::NOT_FOUND, "`plain` has no 2FA")
+            );
+        }
     }
 
     #[test]

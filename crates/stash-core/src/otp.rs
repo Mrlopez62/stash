@@ -5,6 +5,7 @@
 //! code on a 2FA setup page contains) or a bare base32 secret.
 
 use hmac::{EagerHash, Hmac, KeyInit, Mac};
+use serde::Serialize;
 use zeroize::Zeroizing;
 
 use crate::Error;
@@ -17,6 +18,15 @@ pub enum Algorithm {
     Sha1,
     Sha256,
     Sha512,
+}
+
+/// A 2FA code and how long it lasts, as the apps show it.
+#[derive(Debug, Serialize)]
+pub struct OtpCode {
+    pub code: String,
+    /// Seconds until it changes.
+    pub remaining: u64,
+    pub period: u64,
 }
 
 pub struct Totp {
@@ -154,6 +164,23 @@ impl Totp {
     pub fn remaining(&self, unix_secs: u64) -> u64 {
         self.period - unix_secs % self.period
     }
+
+    /// The code at a Unix time, with how long it lasts.
+    pub fn at(&self, unix_secs: u64) -> OtpCode {
+        OtpCode {
+            code: self.code_at(unix_secs),
+            remaining: self.remaining(unix_secs),
+            period: self.period,
+        }
+    }
+
+    /// Whether `value` is a whole `otpauth://totp/...` link. Unlike a bare
+    /// base32 secret, which ordinary passwords can look like, a link can't
+    /// be mistaken for anything else.
+    pub fn is_link(value: &str) -> bool {
+        let value = value.trim();
+        value.starts_with("otpauth://") && Self::parse(value).is_ok()
+    }
 }
 
 fn hmac<D: EagerHash>(key: &[u8], data: &[u8]) -> Zeroizing<Vec<u8>>
@@ -245,6 +272,26 @@ fn percent_decode(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_code_says_how_long_it_lasts() {
+        let totp = Totp::parse("JBSWY3DPEHPK3PXP").unwrap();
+        let code = totp.at(59);
+        assert_eq!(
+            (code.code, code.remaining, code.period),
+            (totp.code_at(59), 1, 30)
+        );
+        assert_eq!(totp.at(60).remaining, 30);
+    }
+
+    #[test]
+    fn only_a_whole_link_is_a_link() {
+        assert!(Totp::is_link(
+            "otpauth://totp/AWS:me?secret=JBSWY3DPEHPK3PXP"
+        ));
+        assert!(!Totp::is_link("JBSWY3DPEHPK3PXP"));
+        assert!(!Totp::is_link("otpauth://totp/AWS:me"));
+    }
 
     fn base32_encode(data: &[u8]) -> String {
         const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
