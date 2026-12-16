@@ -23,6 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use stash_core::generate::{self, Rules};
 use stash_core::import;
+use stash_core::name::NameRequest;
 use stash_core::otp::Totp;
 use stash_core::{Edit, Error, FieldKind, Item, KdfParams, NewItem, Vault};
 use zeroize::Zeroizing;
@@ -199,6 +200,7 @@ impl<P: Prompt> Server<P> {
             "reveal" => self.reveal(&params),
             "otp" => self.otp(&params),
             "otp_uri" => self.otp_uri(&params),
+            "suggest_name" => self.suggest_name(&params),
             "save" => self.save(&params),
             "edit" => self.edit(&params),
             "delete" => self.delete(&params),
@@ -324,11 +326,17 @@ impl<P: Prompt> Server<P> {
     }
 
     /// Is `name` a card, bank account, or SSH key (sealed separately)?
+    /// Is this item a card, bank account or SSH key whose key isn't held?
     fn is_sensitive(&mut self, name: &str) -> std::result::Result<bool, Failure> {
-        Ok(match self.vault()?.item_redacted(name) {
-            Ok(item) => item.is_redacted(),
-            Err(_) => false,
-        })
+        let vault = self.vault()?;
+        Ok(!vault.has_sensitive() && vault.kind(name).is_ok_and(|k| k.is_sensitive()))
+    }
+
+    /// A free name for a new item, by the core's one rule.
+    fn suggest_name(&mut self, params: &Value) -> Reply {
+        let request: NameRequest = serde_json::from_value(params.clone())
+            .map_err(|e| Failure::params(format!("invalid name request: {e}")))?;
+        Ok(json!({ "name": self.vault()?.suggest_name(&request)? }))
     }
 
     fn list(&mut self) -> Reply {
@@ -832,6 +840,25 @@ mod tests {
                 (code::NOT_FOUND, "`plain` has no 2FA")
             );
         }
+    }
+
+    #[test]
+    fn names_are_suggested_by_the_core() {
+        let mut f = Fixture::new();
+        f.github();
+        let ask = |f: &mut Fixture, params| f.ok("suggest_name", params)["name"].clone();
+        let login = json!({ "kind": "login", "website": "https://accounts.github.com" });
+        assert_eq!(ask(&mut f, login), "github.com");
+        assert_eq!(
+            ask(&mut f, json!({ "kind": "login", "text": "GitHub" })),
+            "github-2"
+        );
+        let editing = json!({ "kind": "login", "text": "GitHub", "editing": "github" });
+        assert_eq!(ask(&mut f, editing), "github");
+        let card = json!({ "kind": "card", "text": "Visa 4242" });
+        assert_eq!(ask(&mut f, card), "cards/visa-4242");
+        let (c, _) = f.err("suggest_name", json!({ "text": "x" }));
+        assert_eq!(c, code::INVALID_PARAMS);
     }
 
     #[test]

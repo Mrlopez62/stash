@@ -225,6 +225,34 @@ pub unsafe extern "C" fn stash_otp(
     }
 }
 
+/// A free name for a new item, by the core's one rule. `request` is a
+/// `stash_core::name::NameRequest` as JSON: `{"kind", "folder"?, "text"?,
+/// "website"?, "editing"?}`.
+///
+/// # Safety
+/// `vault` came from a `stash_open_*` call; `request` is NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stash_suggest_name(
+    vault: *const StashVault,
+    request: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    let (Some(v), Some(request)) = (unsafe { vault.as_ref() }, unsafe { from_c(request) }) else {
+        set_error(error, "invalid arguments");
+        return ptr::null_mut();
+    };
+    let result = serde_json::from_str::<stash_core::name::NameRequest>(request)
+        .map_err(|e| format!("invalid name request: {e}"))
+        .and_then(|request| v.vault.suggest_name(&request).map_err(|e| e.to_string()));
+    match result {
+        Ok(name) => to_c(name),
+        Err(why) => {
+            set_error(error, why);
+            ptr::null_mut()
+        }
+    }
+}
+
 /// Whether this is a usable 2FA key or `otpauth://` link, as a save would
 /// judge it. False sets `*error`.
 ///
@@ -744,6 +772,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(shown_color(), None);
+
+        // Names come from the core: the card's is taken, so it's numbered.
+        let suggest = |request: Value| {
+            let request = CString::new(request.to_string()).unwrap();
+            take(unsafe { stash_suggest_name(v, request.as_ptr(), ptr::null_mut()) })
+        };
+        assert_eq!(
+            suggest(json!({"kind": "card", "text": "Visa 4242"})),
+            "cards/visa-4242-2"
+        );
+        assert_eq!(
+            suggest(json!({"kind": "login", "website": "accounts.github.com"})),
+            "github.com"
+        );
+        let bad = CString::new("{}").unwrap();
+        let mut error: *mut c_char = ptr::null_mut();
+        assert!(unsafe { stash_suggest_name(v, bad.as_ptr(), &mut error) }.is_null());
+        assert!(take(error).starts_with("invalid name request"));
 
         // A card has no 2FA, and says so the way the Mac app does.
         let mut error: *mut c_char = ptr::null_mut();

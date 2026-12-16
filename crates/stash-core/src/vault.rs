@@ -49,6 +49,7 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{self, KdfParams, SALT_LEN, SecretKey};
 use crate::item::{FieldValue, Item, Kind, Summary};
+use crate::name::NameRequest;
 use crate::new_item;
 use crate::otp::Totp;
 use crate::reference::Reference;
@@ -695,6 +696,52 @@ impl Vault {
             Err(Error::NotText(_)) => Ok(ItemView::binary(name)),
             Err(e) => Err(e),
         }
+    }
+
+    /// What kind of item `name` is. Reads only that item, and never its
+    /// sealed part, so it needs no sensitive key.
+    pub fn kind(&self, name: &str) -> Result<Kind> {
+        let stored = read_stored(&self.conn, &self.keys, None, name, false)?
+            .ok_or_else(|| Error::NotFound(name.to_owned()))?;
+        Ok(stored.structured().map_or(Kind::Secret, |item| item.kind))
+    }
+
+    /// `base` if no item has it, else `base-2`, `base-3`...
+    pub fn free_name(&self, base: &str) -> Result<String> {
+        if !self.contains(base)? {
+            return Ok(base.to_owned());
+        }
+        for n in 2.. {
+            let candidate = format!("{base}-{n}");
+            if !self.contains(&candidate)? {
+                return Ok(candidate);
+            }
+        }
+        unreachable!("some numbered name is free")
+    }
+
+    /// A free name for a new item (see [`crate::name::suggest`]). An item
+    /// being edited keeps its name unless the text now says something else:
+    /// an empty text, or one whose slug is that name's last part (`github`
+    /// for `logins/github` or `github-2`), keeps it.
+    pub fn suggest_name(&self, request: &NameRequest) -> Result<String> {
+        if let Some(current) = &request.editing {
+            let wanted = crate::slug(&request.text);
+            let last = current.rsplit('/').next().unwrap_or(current);
+            let numbered = last
+                .strip_prefix(wanted.as_str())
+                .and_then(|rest| rest.strip_prefix('-'))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if wanted.is_empty() || last == wanted || numbered {
+                return Ok(current.clone());
+            }
+        }
+        self.free_name(&crate::name::suggest(
+            request.kind,
+            request.folder.as_deref(),
+            &request.text,
+            request.website.as_deref(),
+        ))
     }
 
     fn item_inner(&self, name: &str, full: bool) -> Result<Item> {
@@ -1941,6 +1988,52 @@ mod tests {
         let rows = vault.summaries().unwrap();
         let offered: Vec<_> = rows.iter().map(|r| (r.name.as_str(), r.has_otp)).collect();
         assert_eq!(offered, [("aws/2fa", false), ("aws/link", true)]);
+    }
+
+    #[test]
+    fn a_kind_is_read_from_one_item_without_the_sensitive_key() {
+        let (_dir, _path, mut vault) = new_vault();
+        vault.put("cards/visa", &visa(), false).unwrap();
+        vault.put("github", &github_login(), false).unwrap();
+        vault.add("tok", b"abc", false).unwrap();
+        vault.lock_sensitive();
+        assert_eq!(vault.kind("cards/visa").unwrap(), Kind::Card);
+        assert_eq!(vault.kind("github").unwrap(), Kind::Login);
+        assert_eq!(vault.kind("tok").unwrap(), Kind::Secret);
+        assert!(matches!(vault.kind("nope"), Err(Error::NotFound(_))));
+    }
+
+    #[test]
+    fn suggested_names_are_free_and_editing_keeps_its_name() {
+        let (_dir, _path, mut vault) = new_vault();
+        let suggest = |vault: &Vault, text: &str, editing: Option<&str>| {
+            vault
+                .suggest_name(&NameRequest {
+                    kind: Kind::Login,
+                    folder: None,
+                    text: text.into(),
+                    website: Some("https://accounts.github.com".into()),
+                    editing: editing.map(str::to_owned),
+                })
+                .unwrap()
+        };
+        assert_eq!(suggest(&vault, "", None), "github.com");
+        vault.put("github.com", &github_login(), false).unwrap();
+        assert_eq!(suggest(&vault, "", None), "github.com-2");
+        vault.put("github.com-2", &github_login(), false).unwrap();
+        assert_eq!(vault.free_name("github.com").unwrap(), "github.com-3");
+
+        // Editing: an unchanged or empty nickname keeps the name.
+        assert_eq!(suggest(&vault, "", Some("logins/github")), "logins/github");
+        assert_eq!(
+            suggest(&vault, "GitHub", Some("logins/github")),
+            "logins/github"
+        );
+        assert_eq!(
+            suggest(&vault, "github.com", Some("github.com-2")),
+            "github.com-2"
+        );
+        assert_eq!(suggest(&vault, "Work", Some("github.com")), "work");
     }
 
     #[test]

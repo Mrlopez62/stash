@@ -9,7 +9,7 @@ pub mod field;
 pub mod generate;
 pub mod import;
 pub mod item;
-mod name;
+pub mod name;
 mod new_item;
 pub mod otp;
 pub mod payment;
@@ -24,7 +24,7 @@ pub use crypto::KdfParams;
 pub use edit::{Change, Edit};
 pub use error::Error;
 pub use item::{Field, FieldKind, Item, Kind};
-pub use name::validate_name;
+pub use name::{slug, validate_name};
 pub use new_item::NewItem;
 pub use vault::{AuditPublicKey, Listing, Vault, audit_hybrid_seed};
 

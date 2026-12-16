@@ -52,6 +52,7 @@ final class ScriptedBackend: VaultBackend {
     }
     func otp(_ name: String) async throws -> OTPCode { try answer("otp"); return .init(code: "123456", remaining: 20, period: 30) }
     func otpLink(_ name: String) async throws -> OTPLink { try answer("otp_uri"); return .init(uri: "otpauth://", issuer: "x", account: "y") }
+    func suggestName(_ request: NameRequest) async throws -> String { try answer("suggest_name"); return "x" }
     func save(_ request: SaveRequest, password: String?) async throws { try answer("save", password: password) }
     func edit(_ request: EditRequest, password: String?) async throws { try answer("edit", password: password) }
     func delete(_ name: String) async throws { try answer("delete") }

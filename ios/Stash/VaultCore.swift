@@ -80,6 +80,16 @@ final class VaultCore: @unchecked Sendable {
         return try decode(json, error)
     }
 
+    /// A free name for a new item, by the core's naming rule.
+    func suggestName(_ request: NameRequest) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: request.params)
+        var error: UnsafeMutablePointer<CChar>?
+        let name = String(decoding: data, as: UTF8.self).withCString { stash_suggest_name(handle, $0, &error) }
+        guard let name else { throw Self.take(error) }
+        defer { stash_string_free(name) }
+        return String(cString: name)
+    }
+
     /// One secret value, on demand.
     func reveal(_ name: String, field: String) throws -> String {
         var error: UnsafeMutablePointer<CChar>?

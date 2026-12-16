@@ -42,6 +42,8 @@ protocol VaultBackend: AnyObject {
     func reveal(_ name: String, field: String, password: String?) async throws -> String
     func otp(_ name: String) async throws -> OTPCode
     func otpLink(_ name: String) async throws -> OTPLink
+    /// A free name for a new item, by the core's naming rule.
+    func suggestName(_ request: NameRequest) async throws -> String
     /// Create an item.
     func save(_ request: SaveRequest, password: String?) async throws
     /// Change an existing one.
@@ -199,6 +201,10 @@ final class RPCBackend: VaultBackend, @unchecked Sendable {
     }
     func otp(_ name: String) async throws -> OTPCode { try await call("otp", ["name": name], as: OTPCode.self) }
     func otpLink(_ name: String) async throws -> OTPLink { try await call("otp_uri", ["name": name], as: OTPLink.self) }
+    func suggestName(_ request: NameRequest) async throws -> String {
+        struct Wrapper: Decodable { let name: String }
+        return try await call("suggest_name", request.params, as: Wrapper.self).name
+    }
     func save(_ request: SaveRequest, password: String?) async throws {
         _ = try await call("save", approved(request.params, password))
     }

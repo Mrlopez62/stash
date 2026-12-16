@@ -442,24 +442,22 @@ impl<P: Prompt> Host<P> {
         wants_payment: bool,
     ) -> Result<Value, String> {
         // What kind of item it is decides the rule, so look before asking.
-        let summary = match self.vault() {
-            Some(vault) => Some(
-                vault
-                    .summaries()
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
-                    .find(|s| s.name == name)
-                    .ok_or_else(|| format!("no item named {name}"))?,
-            ),
+        let kind = match self.vault() {
+            Some(vault) => Some(vault.kind(name).map_err(|e| match e {
+                stash_core::Error::NotFound(_) => format!("no item named {name}"),
+                e => e.to_string(),
+            })?),
             None => None,
         };
-        match summary.as_ref().map(|s| s.kind) {
+        match kind {
             None if wants_payment => self.unlock_and_fill_payment(host, name),
             None => Err("stash is locked".into()),
             Some(Kind::Login) => self.fill_login(url, name),
             Some(Kind::Card | Kind::Bank) => {
-                let what = summary
-                    .and_then(|s| s.subtitle)
+                let what = self
+                    .vault()
+                    .and_then(|vault| vault.item_redacted(name).ok())
+                    .and_then(|item| item.subtitle())
                     .unwrap_or_else(|| name.to_owned());
                 self.fill_payment(host, name, &what)
             }
@@ -832,35 +830,17 @@ fn existing_login(
 /// A name that's free: the site's (`github.com`), then the site and the
 /// username (`github.com/octocat`), then numbered.
 fn free_name(vault: &Vault, base: &str, username: Option<&str>) -> stash_core::Result<String> {
-    let mut candidates = vec![base.to_owned()];
-    if let Some(user) = username {
-        let slug: String = user
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        let slug = slug.trim_matches(|c| c == '-' || c == '.');
-        if !slug.is_empty() {
-            candidates.push(format!("{base}/{slug}"));
+    if !vault.contains(base)? {
+        return Ok(base.to_owned());
+    }
+    let user = username.map(stash_core::slug).unwrap_or_default();
+    if !user.is_empty() {
+        let named = format!("{base}/{user}");
+        if stash_core::validate_name(&named).is_ok() && !vault.contains(&named)? {
+            return Ok(named);
         }
     }
-    for candidate in &candidates {
-        if stash_core::validate_name(candidate).is_ok() && !vault.contains(candidate)? {
-            return Ok(candidate.clone());
-        }
-    }
-    for n in 2.. {
-        let candidate = format!("{base}-{n}");
-        if !vault.contains(&candidate)? {
-            return Ok(candidate);
-        }
-    }
-    unreachable!("some numbered name is free")
+    vault.free_name(base)
 }
 
 fn matches_page(item: &Item, url: &str) -> bool {
@@ -1225,6 +1205,18 @@ mod tests {
         );
         let r = host.respond(&json!({ "id": 2, "type": "save_login", "url": "https://github.com/", "username": "octocat", "password": "new-pass!" }));
         assert_eq!(r["action"], "unchanged");
+    }
+
+    #[test]
+    fn a_new_login_takes_the_site_then_the_username_then_a_number() {
+        let (_dir, mut host, _) = unlocked();
+        let mut save = |id, username| {
+            let r = host.respond(&json!({ "id": id, "type": "save_login", "url": "https://accounts.shop.example/", "username": username, "password": "p" }));
+            r["name"].as_str().unwrap_or_default().to_owned()
+        };
+        assert_eq!(save(1, "Alice Smith"), "shop.example");
+        assert_eq!(save(2, "Bob Jones"), "shop.example/bob-jones");
+        assert_eq!(save(3, "bob jones"), "shop.example-2");
     }
 
     #[test]

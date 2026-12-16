@@ -531,15 +531,17 @@ struct ItemEditorView: View {
     private func scan(_ source: () async throws -> OTPSetup?) async {
         do {
             guard let setup = try await source() else { return }
-            apply(setup)
+            await apply(setup)
         } catch {
             qrStatus = QRStatus(ok: false, text: error.localizedDescription)
         }
     }
 
-    private func apply(_ setup: OTPSetup) {
+    private func apply(_ setup: OTPSetup) async {
         draft.otp.text = setup.uri
-        if isNew && draft.name.trimmingCharacters(in: .whitespaces).isEmpty, let suggested = setup.suggestedName {
+        if isNew && draft.name.trimmingCharacters(in: .whitespaces).isEmpty, let issuer = setup.issuer,
+           let suggested = await model.suggestName(NameRequest(kind: kind, text: issuer)),
+           draft.name.trimmingCharacters(in: .whitespaces).isEmpty {
             draft.name = suggested
         }
         if kind == .login && draft.username.isEmpty, let account = setup.account {

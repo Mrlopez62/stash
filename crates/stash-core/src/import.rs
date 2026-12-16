@@ -19,7 +19,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::item::{BankDetails, CardDetails, FieldKind, Item, Kind};
-use crate::{Error, otp, site};
+use crate::{Error, name, otp, site};
 
 const OTP_LABEL: &str = "one-time password";
 
@@ -67,65 +67,6 @@ pub fn read(bytes: &[u8]) -> Result<Import, Error> {
 
 fn invalid(why: &str) -> Error {
     Error::Import(why.to_owned())
-}
-
-// ---- Names ----
-
-/// "GitHub (work)" → "github-work": what stash names allow.
-fn slug(text: &str) -> String {
-    let mut out = String::new();
-    for c in text.trim().chars().flat_map(char::to_lowercase) {
-        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-            out.push(c);
-        } else if !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    let out = out.trim_matches(|c| c == '-' || c == '.');
-    out.chars()
-        .take(60)
-        .collect::<String>()
-        .trim_end_matches(['-', '.'])
-        .to_owned()
-}
-
-/// A name from the folder, the title, or else the website.
-fn name_for(folder: Option<&str>, title: &str, url: Option<&str>, kind: Kind) -> String {
-    let base = Some(slug(title))
-        .filter(|s| !s.is_empty())
-        .or_else(|| url.and_then(site::item_name))
-        .unwrap_or_else(|| {
-            match kind {
-                Kind::Card => "card",
-                Kind::Bank => "bank-account",
-                Kind::Note => "note",
-                Kind::Secret => "secret",
-                _ => "login",
-            }
-            .to_owned()
-        });
-    let folder = folder.map(|f| {
-        f.split('/')
-            .map(slug)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("/")
-    });
-    let folder = folder.filter(|f| !f.is_empty()).or(match kind {
-        Kind::Card => Some("cards".into()),
-        Kind::Bank => Some("banks".into()),
-        Kind::Note => Some("notes".into()),
-        _ => None,
-    });
-    let name = match folder {
-        Some(folder) => format!("{folder}/{base}"),
-        None => base,
-    };
-    if crate::validate_name(&name).is_ok() {
-        name
-    } else {
-        "imported".to_owned()
-    }
 }
 
 // ---- Building items ----
@@ -207,7 +148,7 @@ impl LoginParts {
             self.title.as_str()
         };
         Entry {
-            name: name_for(self.folder.as_deref(), titled, self.url.as_deref(), kind),
+            name: name::suggest(kind, self.folder.as_deref(), titled, self.url.as_deref()),
             title: self.title,
             item,
             warnings,
@@ -508,7 +449,7 @@ fn push_built(
             item.notes = notes.as_str().to_owned();
             let kind = item.kind;
             import.entries.push(Entry {
-                name: name_for(folder.as_deref(), &title, None, kind),
+                name: name::suggest(kind, folder.as_deref(), &title, None),
                 title,
                 item,
                 warnings: Vec::new(),
@@ -999,21 +940,5 @@ mod tests {
             summarize(import.entries.iter().map(|e| &e.item)),
             "1 bank account, 1 card, 1 login, 1 note, 1 secret"
         );
-    }
-
-    #[test]
-    fn names_are_always_valid() {
-        for title in [
-            "",
-            "  ",
-            "日本語",
-            "../../etc",
-            "a/b//c",
-            &"x".repeat(300),
-            "Ünïcödé Bank",
-        ] {
-            let name = name_for(Some("../Work//"), title, None, Kind::Login);
-            assert!(crate::validate_name(&name).is_ok(), "{title:?} → {name:?}");
-        }
     }
 }

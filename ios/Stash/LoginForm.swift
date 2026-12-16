@@ -200,13 +200,16 @@ struct LoginFormView: View {
         }
     }
 
-    /// "https://www.github.com/login" → "github".
-    private var suggestedName: String { ItemText.site(fromWebsite: draft.website) ?? "login" }
+    /// "https://accounts.github.com/login" → "github.com".
+    private var suggestedName: String {
+        let name = model.itemName(.login, nickname: "", website: draft.website, editing: nil)
+        return String(name.split(separator: "/").last ?? "")
+    }
 
     /// The draft under the name it will be saved as.
     private var named: ItemDraft {
         var named = draft
-        named.name = model.itemName(folder: "logins", nickname: nickname, suggested: suggestedName, editing: editing)
+        named.name = model.itemName(.login, nickname: nickname, website: draft.website, editing: editing)
         return named
     }
 
@@ -229,7 +232,7 @@ struct LoginFormView: View {
         draft.otp.text = code
         scannedKey = true
         let label = ItemText.otpLabel(code)
-        if nickname.isEmpty, let issuer = label.issuer { nickname = ItemText.slug(issuer) }
+        if nickname.isEmpty, let issuer = label.issuer { nickname = issuer }
         if draft.username.isEmpty, let account = label.account { draft.username = account }
     }
 

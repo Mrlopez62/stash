@@ -495,15 +495,8 @@ fn check_exists(
     r: &reference::Reference,
     allow_payments: bool,
 ) -> Result<(), Refusal> {
-    if !vault.contains(r.name)? {
-        return Err(stash_core::Error::NotFound(r.name.to_owned()).into());
-    }
-    let kind = vault
-        .summaries()?
-        .into_iter()
-        .find(|s| s.name == r.name)
-        .map(|s| s.kind);
-    if kind == Some(Kind::Ssh) {
+    let kind = vault.kind(r.name)?;
+    if kind == Kind::Ssh {
         return Err(Refusal::new(
             "blocked",
             format!(
@@ -513,7 +506,7 @@ fn check_exists(
             ),
         ));
     }
-    if !allow_payments && kind.is_some_and(Kind::is_payment) {
+    if !allow_payments && kind.is_payment() {
         return Err(Refusal::new(
             "blocked",
             format!(

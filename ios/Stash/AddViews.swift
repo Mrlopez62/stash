@@ -353,23 +353,28 @@ struct AddPaymentView: View {
         if let saved = model.draft(editing: editing) { draft = saved }
     }
 
-    /// "visa-4242", "chase-6789": what it's called without a nickname.
-    private var suggestedName: String {
+    /// "visa 4242", "chase 6789": what names it without a nickname.
+    private var hint: String {
         switch kind {
         case .card:
             let last4 = String(PaymentHints.digits(draft.number.text).suffix(4))
-            return ItemText.slug("\(draft.brand ?? "card") \(last4)")
+            return "\(draft.brand ?? "card") \(last4)"
         case .bank:
             let last4 = String((draft.accountNumber.text.isEmpty ? draft.iban.text : draft.accountNumber.text).suffix(4))
-            return ItemText.slug("\(draft.bank.isEmpty ? "bank" : draft.bank) \(last4)")
+            return "\(draft.bank.isEmpty ? "bank" : draft.bank) \(last4)"
         }
+    }
+
+    /// "visa-4242": what it's called without a nickname.
+    private var suggestedName: String {
+        let name = model.itemName(kind == .card ? .card : .bank, nickname: "", hint: hint, editing: nil)
+        return String(name.split(separator: "/").last ?? "")
     }
 
     /// The draft under the name it will be saved as.
     private var named: ItemDraft {
         var named = draft
-        named.name = model.itemName(folder: kind == .card ? "cards" : "banks", nickname: nickname,
-                                    suggested: suggestedName, editing: editing)
+        named.name = model.itemName(kind == .card ? .card : .bank, nickname: nickname, hint: hint, editing: editing)
         return named
     }
 

@@ -95,6 +95,13 @@ fn page(page_url: &str) -> Result<(Url, Site), Refusal> {
 /// A login's website as saved: `https://github.com/login`, or just
 /// `github.com`.
 fn website(saved: &str) -> Option<Site> {
+    // A saved http://localhost:3000 keeps its port; anything else saved
+    // as http still only fills over https (checked on the page side).
+    site_of(&website_url(saved)?)
+}
+
+/// A saved website as a URL, `https://` added when it has no scheme.
+fn website_url(saved: &str) -> Option<Url> {
     let saved = saved.trim();
     let url = match Url::parse(saved) {
         Ok(u) if matches!(u.scheme(), "http" | "https") => u,
@@ -102,12 +109,7 @@ fn website(saved: &str) -> Option<Site> {
         // ("localhost:3000" → scheme "localhost"); both mean "no scheme".
         _ => Url::parse(&format!("https://{saved}")).ok()?,
     };
-    if !matches!(url.scheme(), "http" | "https") {
-        return None;
-    }
-    // A saved http://localhost:3000 keeps its port; anything else saved
-    // as http still only fills over https (checked on the page side).
-    site_of(&url)
+    matches!(url.scheme(), "http" | "https").then_some(url)
 }
 
 /// Can a login saved for `saved_website` fill on `page_url`?
@@ -126,6 +128,18 @@ pub fn check_page(page_url: &str) -> Result<(), Refusal> {
 /// for local and IP pages (`localhost-3000`).
 pub fn item_name(page_url: &str) -> Option<String> {
     let (url, site) = page(page_url).ok()?;
+    name_of(&url, site)
+}
+
+/// A stash item name for a login saved for this website, as typed:
+/// `github.com` for `accounts.github.com` or `https://github.com/login`.
+pub fn website_name(saved: &str) -> Option<String> {
+    let url = website_url(saved)?;
+    let site = site_of(&url)?;
+    name_of(&url, site)
+}
+
+fn name_of(url: &Url, site: Site) -> Option<String> {
     let raw = match site {
         Site::Domain(d) => d,
         Site::Exact(host, port) => match (port, url.port()) {
@@ -133,23 +147,7 @@ pub fn item_name(page_url: &str) -> Option<String> {
             _ => host,
         },
     };
-    let name: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let mut collapsed = String::with_capacity(name.len());
-    for c in name.chars() {
-        if !(c == '-' && collapsed.ends_with('-')) {
-            collapsed.push(c);
-        }
-    }
-    let name = collapsed.trim_matches(|c| c == '-' || c == '.').to_owned();
+    let name = crate::slug(&raw);
     crate::validate_name(&name).ok().map(|_| name)
 }
 
