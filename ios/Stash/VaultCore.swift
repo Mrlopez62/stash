@@ -28,6 +28,9 @@ final class VaultCore: @unchecked Sendable {
         if !ok { throw take(error) }
     }
 
+    /// The shortest master password a new vault accepts, in characters.
+    static var minPasswordLength: Int { Int(stash_min_password_length()) }
+
     /// A new, empty vault at `path`, open. Argon2 runs here too.
     static func create(path: URL, password: String) throws -> VaultCore {
         var error: UnsafeMutablePointer<CChar>?

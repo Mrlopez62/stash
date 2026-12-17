@@ -5,6 +5,11 @@ pub enum Error {
     #[error("wrong master password (or the vault's header was modified)")]
     WrongPassword,
     #[error(
+        "the master password must be at least {} characters",
+        crate::MIN_PASSWORD_LEN
+    )]
+    PasswordTooShort,
+    #[error(
         "`{0}` is a card, bank account, or SSH key: reading its secret values takes Touch ID or the master password each time"
     )]
     SensitiveLocked(String),

@@ -108,7 +108,7 @@ mod tests {
 
     fn vault() -> (tempfile::TempDir, Vault) {
         let dir = tempfile::TempDir::new().unwrap();
-        let vault = Vault::create(&dir.path().join("vault.db"), b"pw", FAST).unwrap();
+        let vault = Vault::create(&dir.path().join("vault.db"), b"password", FAST).unwrap();
         (dir, vault)
     }
 

@@ -992,7 +992,7 @@ mod tests {
             t_cost: 1,
             p_cost: 1,
         };
-        let mut vault = Vault::create(&path, b"pw", fast).unwrap();
+        let mut vault = Vault::create(&path, b"password", fast).unwrap();
         vault
             .put("github/token", &stash_core::Item::secret("x"), false)
             .unwrap();

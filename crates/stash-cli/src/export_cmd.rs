@@ -12,10 +12,10 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use stash_core::field;
-use stash_core::{FieldKind, Item, KdfParams, Kind, Vault};
+use stash_core::{FieldKind, Item, KdfParams, Kind, MIN_PASSWORD_LEN, Vault};
 use zeroize::Zeroizing;
 
-use crate::{MIN_PASSWORD_LEN, Unlocked};
+use crate::Unlocked;
 
 /// The extension the iPhone app opens (from Files, AirDrop, or Finder).
 pub const PHONE_EXTENSION: &str = "stashvault";

@@ -510,7 +510,8 @@ final class MockBackend: VaultBackend {
 
     func status() async throws -> VaultStatus {
         .init(version: "0.7.0", vaultPath: "~/.stash/vault.db", vaultExists: true, locked: locked,
-              touchIdAvailable: true, touchIdEnabled: !noTouchID, needsUpgrade: false)
+              touchIdAvailable: true, touchIdEnabled: !noTouchID, needsUpgrade: false,
+              minPasswordLength: 8)
     }
     func createVault(password: String) async throws {}
     func unlock(password: String) async throws { locked = false }

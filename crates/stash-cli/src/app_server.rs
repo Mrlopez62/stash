@@ -266,17 +266,14 @@ impl<P: Prompt> Server<P> {
             "touch_id_enabled": touchid::is_enrolled(&self.vault_path),
             "needs_upgrade": needs_upgrade,
             "idle_timeout_seconds": self.idle_timeout.as_secs(),
+            "min_password_length": stash_core::MIN_PASSWORD_LEN,
         })
     }
 
     fn create_vault(&mut self, params: &Value) -> Reply {
         let password = password_param(params)?;
-        if password.chars().count() < crate::MIN_PASSWORD_LEN {
-            return Err(Failure::params(format!(
-                "the master password must be at least {} characters",
-                crate::MIN_PASSWORD_LEN
-            )));
-        }
+        stash_core::check_new_password(password.as_bytes())
+            .map_err(|e| Failure::params(e.to_string()))?;
         let vault = Vault::create(&self.vault_path, password.as_bytes(), KdfParams::default())?;
         // Like every unlock here: only the main key stays.
         self.guard.adopt(vault);

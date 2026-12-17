@@ -108,7 +108,9 @@ struct CreateVaultView: View {
     @ViewState private var confirm = ""
 
     private var problem: String? {
-        if password.count < 8 { return "Use at least 8 characters. A long passphrase is best." }
+        // Until the backend has said, let the backend's own check decide.
+        let minimum = model.status?.minPasswordLength ?? 0
+        if password.count < minimum { return "Use at least \(minimum) characters. A long passphrase is best." }
         if password != confirm { return "The passwords don't match." }
         return nil
     }

@@ -42,6 +42,8 @@ struct VaultStatus: Decodable {
     var touchIdAvailable: Bool
     var touchIdEnabled: Bool
     var needsUpgrade: Bool
+    /// The shortest master password the core accepts, in characters.
+    var minPasswordLength: Int
 }
 
 struct ItemSummary: Decodable, Identifiable, Hashable {
