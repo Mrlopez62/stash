@@ -33,7 +33,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use stash_core::reference;
-use stash_core::{KdfParams, Vault};
+use stash_core::{KdfParams, Vault, VaultKeys};
 use zeroize::Zeroizing;
 
 /// A free, developer-first secrets manager.
@@ -965,7 +965,7 @@ fn touch_id(action: TouchIdAction, path: &Path) -> Result<()> {
             )?;
             // Always require the master password to turn on a new way in.
             let vault = unlock_with_password(path, "turn on Touch ID")?;
-            touchid::enroll(&helper, path, vault.key(), vault.sensitive_key())?;
+            touchid::enroll(&helper, path, &vault.keys())?;
             eprintln!("Touch ID unlock is on");
         }
         TouchIdAction::Disable => {
@@ -1046,7 +1046,7 @@ fn unlock_checked(path: &Path, purpose: &str) -> Result<Unlocked> {
     let mut purpose = purpose.to_owned();
     if session.is_some()
         && let Some(key) = agent::get(&socket, &canonical)
-        && let Ok(vault) = Vault::open_with_key(path, &key)
+        && let Ok(vault) = Vault::open_with_keys(path, &VaultKeys::main_only(&key))
     {
         // An AI agent that can script your terminal could type into this
         // shell, so its session pauses while one runs (unless allowed).
@@ -1068,7 +1068,7 @@ fn unlock_checked(path: &Path, purpose: &str) -> Result<Unlocked> {
         None => unlock_with_password(path, &purpose)?,
     };
     if let Some(idle) = session
-        && let Err(e) = agent::put(&socket, &canonical, vault.key(), idle)
+        && let Err(e) = agent::put(&socket, &canonical, &vault.keys().main, idle)
     {
         eprintln!("stash: warning: could not start a session ({e:#}); you'll be asked again");
     }
@@ -1083,7 +1083,7 @@ fn session_vault(path: &Path) -> Option<Vault> {
     }
     let canonical = path.canonicalize().ok()?;
     let key = agent::get(&agent::default_socket().ok()?, &canonical)?;
-    Vault::open_with_key(path, &key).ok()
+    Vault::open_with_keys(path, &VaultKeys::main_only(&key)).ok()
 }
 
 /// The setting (see `trust::setting`) that keeps sessions open while AI

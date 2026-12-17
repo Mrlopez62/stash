@@ -316,12 +316,7 @@ impl<P: Prompt> Server<P> {
             .ok_or_else(|| Failure::new(code::FAILED, "the Touch ID helper is missing"))?;
         let vault = Vault::open(&self.vault_path, password.as_bytes())?;
         crate::key_change::opened(&self.vault_path, &vault);
-        touchid::enroll(
-            &helper,
-            &self.vault_path,
-            vault.key(),
-            vault.sensitive_key(),
-        )?;
+        touchid::enroll(&helper, &self.vault_path, &vault.keys())?;
         Ok(json!({}))
     }
 

@@ -56,6 +56,11 @@ use crate::reference::Reference;
 use crate::view::ItemView;
 use crate::{Edit, Error, Result, unix_now, validate_name};
 
+mod audit_key;
+mod legacy;
+
+pub use audit_key::{AuditPublicKey, audit_hybrid_seed};
+
 const FORMAT_VERSION: i64 = 3;
 const OLDEST_SUPPORTED_VERSION: i64 = 1;
 /// Marks the structured encoding (see the module docs).
@@ -112,29 +117,22 @@ struct Keys {
 impl Keys {
     fn new(main: SecretKey, version: i64) -> Self {
         let derive = |label: &[u8]| Zeroizing::new(crypto::hmac(main.as_ref(), label));
-        if version >= 3 {
-            Self {
-                item: derive(b"stash/v3/item-key"),
-                index: derive(b"stash/v3/index-key"),
-                mac: derive(b"stash/v3/vault-mac-key"),
-                main,
-                legacy: false,
-            }
-        } else {
-            Self {
-                item: Zeroizing::new(*main),
-                index: derive(b"stash/index-key/v1"),
-                mac: Zeroizing::new([0u8; crypto::KEY_LEN]),
-                main,
-                legacy: true,
-            }
+        if version <= legacy::LAST_VERSION {
+            return legacy::keys(main);
+        }
+        Self {
+            item: derive(b"stash/v3/item-key"),
+            index: derive(b"stash/v3/index-key"),
+            mac: derive(b"stash/v3/vault-mac-key"),
+            main,
+            legacy: false,
         }
     }
 
     /// Proves a main key belongs to this vault without revealing it.
     fn check(&self) -> [u8; 32] {
         let label: &[u8] = if self.legacy {
-            b"stash/key-check/v1"
+            legacy::KEY_CHECK
         } else {
             b"stash/v3/key-check"
         };
@@ -147,7 +145,7 @@ impl Keys {
 
     fn item_aad(&self, id: &[u8]) -> Vec<u8> {
         let mut aad = if self.legacy {
-            b"stash/item/v1".to_vec()
+            legacy::ITEM_AAD.to_vec()
         } else {
             b"stash/v3/item".to_vec()
         };
@@ -202,60 +200,51 @@ struct Unwrapped {
     params: KdfParams,
 }
 
-/// The public half of a vault's audit key, which the audit log is sealed
-/// to.
-///
-/// `hybrid` is X-Wing (X25519 + ML-KEM-768), so log lines copied today
-/// stay unreadable to a future quantum computer. `classic` is the X25519
-/// key stash used before v0.20, kept so those versions can still write to
-/// the log. A vault last unlocked by one of them has no `hybrid` key yet
-/// (or a stale one, which is ignored).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuditPublicKey {
-    pub classic: [u8; 32],
-    pub hybrid: Option<Vec<u8>>,
+/// The vault's keys, as they leave it (for Touch ID, Face ID or a
+/// session) and come back. `sensitive` is there only if the unlock held
+/// it; a session is only ever given `main`.
+pub struct VaultKeys {
+    pub main: SecretKey,
+    pub sensitive: Option<SecretKey>,
 }
 
-impl AuditPublicKey {
-    /// Both public keys for an audit secret ([`Vault::audit_secret`]).
-    pub fn from_secret(secret: &[u8; crypto::KEY_LEN]) -> Self {
+impl VaultKeys {
+    /// The main key alone, as a session holds it.
+    pub fn main_only(main: &[u8; crypto::KEY_LEN]) -> Self {
         Self {
-            classic: crypto::x25519_public(secret),
-            hybrid: Some(crypto::hybrid_public(&audit_hybrid_seed(secret))),
+            main: Zeroizing::new(*main),
+            sensitive: None,
         }
     }
 
-    /// As stored: the X25519 key, then the X-Wing key.
-    fn hybrid_record(&self) -> Option<Vec<u8>> {
-        let hybrid = self.hybrid.as_ref()?;
-        let mut record = self.classic.to_vec();
-        record.extend_from_slice(hybrid);
-        Some(record)
+    /// The keys as bytes: the main key, then the sensitive key if held
+    /// (32 or 64 bytes). This is the layout Touch ID and Face ID wrap.
+    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(Vec::with_capacity(2 * crypto::KEY_LEN));
+        out.extend_from_slice(self.main.as_ref());
+        if let Some(sensitive) = &self.sensitive {
+            out.extend_from_slice(sensitive.as_ref());
+        }
+        out
     }
-}
 
-/// The X-Wing private key (a 32-byte seed) that goes with an audit secret.
-pub fn audit_hybrid_seed(secret: &[u8; crypto::KEY_LEN]) -> SecretKey {
-    Zeroizing::new(crypto::hmac(secret, b"stash/v3/audit-hybrid-seed"))
-}
-
-/// The audit keys published in the vault file, if any. A hybrid key is used
-/// only if it was published alongside the current X25519 one: an older
-/// stash that replaced the X25519 key (after `stash rekey`, say) leaves the
-/// hybrid key behind, and sealing to that would lose the line.
-fn stored_audit_key(conn: &Connection) -> Option<AuditPublicKey> {
-    let get = |key: &str| -> Option<Vec<u8>> {
-        conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
-            .optional()
-            .ok()
-            .flatten()
-    };
-    let classic: [u8; 32] = get("audit_public_key")?.try_into().ok()?;
-    let hybrid = get("audit_hybrid_key").and_then(|record| {
-        let (prefix, key) = record.split_first_chunk::<32>()?;
-        (*prefix == classic && key.len() == crypto::HYBRID_PUBLIC_LEN).then(|| key.to_vec())
-    });
-    Some(AuditPublicKey { classic, hybrid })
+    /// Back from [`VaultKeys::to_bytes`]: 32 bytes is the main key alone,
+    /// 64 both keys. `None` for any other length.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let key = |b: &[u8]| -> SecretKey { Zeroizing::new(b.try_into().expect("32 bytes")) };
+        const N: usize = crypto::KEY_LEN;
+        match bytes.len() {
+            N => Some(Self {
+                main: key(bytes),
+                sensitive: None,
+            }),
+            len if len == 2 * N => Some(Self {
+                main: key(&bytes[..N]),
+                sensitive: Some(key(&bytes[N..])),
+            }),
+            _ => None,
+        }
+    }
 }
 
 impl Vault {
@@ -308,35 +297,8 @@ impl Vault {
         let (mut conn, version) = connect_existing(path)?;
         let found = unwrap_header(&conn, version, password)?;
 
-        if version < FORMAT_VERSION {
-            let legacy = Keys::new(Zeroizing::new(*found.main), version);
-            return match tolerate_unwritable(upgrade(&mut conn, path, &legacy, password)) {
-                // Another stash process upgraded it first: open the result.
-                Ok(Some(None)) => {
-                    drop(conn);
-                    Vault::open(path, password)
-                }
-                Ok(Some(Some((keys, sensitive, backup)))) => {
-                    let mut vault =
-                        Self::from_parts(conn, keys, Some(sensitive), path, FORMAT_VERSION);
-                    vault.backup = Some(backup);
-                    vault.publish_audit_key();
-                    Ok(vault)
-                }
-                Ok(None) => {
-                    let mut vault = Self::from_parts(conn, legacy, None, path, version);
-                    vault.upgrade_blocked = true;
-                    Ok(vault)
-                }
-                // A backup that couldn't be made (a full disk, say) still
-                // lets the old vault open, read-only.
-                Err(Error::UpgradeFailed(why)) => {
-                    let mut vault = Self::from_parts(conn, legacy, None, path, version);
-                    vault.upgrade_problem = Some(why);
-                    Ok(vault)
-                }
-                Err(e) => Err(e),
-            };
+        if version <= legacy::LAST_VERSION {
+            return legacy::open(conn, path, &found.main, version, password);
         }
 
         let keys = Keys::new(Zeroizing::new(*found.main), version);
@@ -377,14 +339,14 @@ impl Vault {
         Ok(vault)
     }
 
-    /// Open an existing vault with its main key, as handed back by Touch ID
-    /// or the session agent. Fails with [`Error::WrongKey`] if the key
-    /// doesn't belong to this vault. This unlock can't read sensitive items
-    /// until [`Vault::unlock_sensitive_with_key`] or
-    /// [`Vault::unlock_sensitive`].
-    pub fn open_with_key(path: &Path, key: &[u8; crypto::KEY_LEN]) -> Result<Self> {
+    /// Open an existing vault with its keys, as handed back by Touch ID,
+    /// Face ID or the session agent. Fails with [`Error::WrongKey`] if a
+    /// key doesn't belong to this vault. Without the sensitive key, this
+    /// unlock can't read sensitive items until
+    /// [`Vault::unlock_sensitive_with_key`] or [`Vault::unlock_sensitive`].
+    pub fn open_with_keys(path: &Path, given: &VaultKeys) -> Result<Self> {
         let (conn, version) = connect_existing(path)?;
-        let keys = Keys::new(Zeroizing::new(*key), version);
+        let keys = Keys::new(Zeroizing::new(*given.main), version);
         {
             let snapshot = conn.unchecked_transaction()?;
             verify_key_check(&snapshot, &keys)?;
@@ -393,7 +355,10 @@ impl Vault {
             }
             snapshot.commit()?;
         }
-        let vault = Self::from_parts(conn, keys, None, path, version);
+        let mut vault = Self::from_parts(conn, keys, None, path, version);
+        if let Some(sensitive) = &given.sensitive {
+            vault.unlock_sensitive_with_key(sensitive)?;
+        }
         vault.publish_audit_key();
         Ok(vault)
     }
@@ -479,7 +444,7 @@ impl Vault {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        Ok(stored_audit_key(&conn))
+        Ok(audit_key::stored(&conn))
     }
 
     /// A tag only this vault's key can make, for remembering decisions
@@ -499,30 +464,14 @@ impl Vault {
         Ok(Zeroizing::new(crypto::hmac(self.keys.main.as_ref(), label)))
     }
 
-    /// Put the audit log's public key in the vault file (if it's missing
-    /// or was replaced), so locked processes seal log lines to the right
-    /// key. Best effort: a read-only or busy vault is left alone.
-    ///
-    /// Two keys go there: the X25519 one older stash versions read, and the
-    /// post-quantum hybrid one (see [`AuditPublicKey`]), stored with the
-    /// X25519 key in front so a reader can tell it belongs with it.
+    /// Put the audit log's public key in the vault file (see
+    /// [`audit_key::publish`]). Best effort: a read-only or busy vault is
+    /// left alone.
     fn publish_audit_key(&self) {
         let Ok(secret) = self.audit_secret() else {
             return;
         };
-        let public = AuditPublicKey::from_secret(&secret);
-        if stored_audit_key(&self.conn).as_ref() == Some(&public) {
-            return;
-        }
-        let _ = (|| -> Result<()> {
-            let tx = self.conn.unchecked_transaction()?;
-            let mut set = tx.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")?;
-            set.execute(params!["audit_public_key", public.classic.as_slice()])?;
-            set.execute(params!["audit_hybrid_key", public.hybrid_record()])?;
-            drop(set);
-            tx.commit()?;
-            Ok(())
-        })();
+        let _ = audit_key::publish(&self.conn, &secret);
     }
 
     /// Whether an item with this name exists.
@@ -535,16 +484,20 @@ impl Vault {
         &self.path
     }
 
-    /// The main key, for handing to Touch ID enrollment or the session
-    /// agent. Treat it like the master password.
-    pub fn key(&self) -> &[u8; crypto::KEY_LEN] {
-        &self.keys.main
+    /// A copy of the keys this unlock holds, for Touch ID or Face ID to
+    /// wrap, or (`main` alone) for a session. Treat them like the master
+    /// password.
+    pub fn keys(&self) -> VaultKeys {
+        VaultKeys {
+            main: self.keys.main.clone(),
+            sensitive: self.sensitive.clone(),
+        }
     }
 
-    /// The sensitive key, if this unlock holds it (for Touch ID
-    /// enrollment). Never give it to a session.
-    pub fn sensitive_key(&self) -> Option<&[u8; crypto::KEY_LEN]> {
-        self.sensitive.as_deref()
+    /// Whether `keys` hold this vault's main key (compared in constant
+    /// time): a prompt's answer is this vault's, not an older copy's.
+    pub fn opened_by(&self, keys: &VaultKeys) -> bool {
+        crypto::ct_eq(keys.main.as_ref(), self.keys.main.as_ref())
     }
 
     /// Whether sensitive items can be read or written right now.
@@ -898,8 +851,7 @@ impl Vault {
         // Prove it: reopen with the new keys and decrypt everything. Only
         // then does the safety copy go (best effort).
         let check = (|| {
-            let mut fresh = Vault::open_with_key(&self.path, &self.keys.main)?;
-            fresh.unlock_sensitive_with_key(self.sensitive.as_ref().expect("just set"))?;
+            let fresh = Vault::open_with_keys(&self.path, &self.keys())?;
             fresh.all_full().map(|_| ())
         })();
         match check {
@@ -927,7 +879,7 @@ impl Vault {
 
 fn row(conn: &Connection, keys: &Keys, id: &[u8]) -> Result<Option<Row>> {
     let sql = if keys.legacy {
-        "SELECT blob, NULL FROM items WHERE id = ?1"
+        legacy::ROW_SQL
     } else {
         "SELECT blob, secret FROM items WHERE id = ?1"
     };
@@ -1087,7 +1039,7 @@ fn unwrap_header(conn: &Connection, version: i64, password: &[u8]) -> Result<Unw
         &header_aad(b"stash/vault-key/v1", version, params, &salt),
         &wrapped,
     )?;
-    let sensitive = if version >= 3 {
+    let sensitive = if version > legacy::LAST_VERSION {
         let wrapped: Vec<u8> = meta(conn, "wrapped_sensitive_key")?;
         Some(unwrap_key(
             &kek,
@@ -1187,70 +1139,6 @@ fn insert_row(
         params![id.as_slice(), blob, secret],
     )?;
     Ok(())
-}
-
-/// Upgrade a version 1 or 2 vault to version 3, in one transaction, after
-/// copying the file to a backup next to it: new keys, every item
-/// re-encrypted (sensitive kinds split), a MAC over the whole vault, and
-/// today's KDF settings. Returns the new keys and the backup's path.
-fn upgrade(
-    conn: &mut Connection,
-    path: &Path,
-    legacy: &Keys,
-    password: &[u8],
-) -> Result<Option<(Keys, SecretKey, PathBuf)>> {
-    // Everything under one write lock: two stash processes unlocking the
-    // old vault at once must not both upgrade it.
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let version: i64 = meta(&tx, "format_version")?;
-    if version >= FORMAT_VERSION {
-        // Someone else just did it.
-        return Ok(None);
-    }
-    // Read everything first, so a damaged item stops the upgrade before
-    // anything changes.
-    let mut items = Vec::new();
-    {
-        let mut stmt = tx.prepare("SELECT id, blob FROM items")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let id: Vec<u8> = row.get(0)?;
-            let blob: Vec<u8> = row.get(1)?;
-            let payload = crypto::open(&legacy.item, &legacy.item_aad(&id), &blob)?;
-            items.push(decode_item(&payload)?);
-        }
-    }
-    // The backup, taken while we hold the lock, so it's consistent.
-    let backup = sibling_path(path, &format!("v{version}-backup"));
-    copy_private(path, &backup).map_err(|e| match e {
-        Error::Io(io) if io.kind() == ErrorKind::PermissionDenied => Error::Io(io),
-        other => Error::UpgradeFailed(format!("couldn't make the backup copy first ({other})")),
-    })?;
-
-    let result = (|| {
-        let main = crypto::random_key()?;
-        let sensitive = crypto::random_key()?;
-        let keys = Keys::new(Zeroizing::new(*main), FORMAT_VERSION);
-        tx.execute_batch(
-            "DROP TABLE items;
-             CREATE TABLE items (id BLOB PRIMARY KEY, blob BLOB NOT NULL, secret BLOB) STRICT;",
-        )?;
-        for (name, stored) in &items {
-            insert_row(&tx, &keys, &sensitive, name, stored)?;
-        }
-        write_header(&tx, password, strengthen_target(), &main, &sensitive)?;
-        bump_mac(&tx, &keys)?;
-        tx.commit()?;
-        Ok((keys, sensitive))
-    })();
-    match result {
-        Ok((keys, sensitive)) => Ok(Some((keys, sensitive, backup))),
-        Err(e) => {
-            // Nothing changed; the copy isn't needed.
-            let _ = fs::remove_file(&backup);
-            Err(e)
-        }
-    }
 }
 
 /// A private (`0600`) byte-for-byte copy of the vault file. Taken while
@@ -1425,25 +1313,6 @@ fn strengthen_target() -> KdfParams {
 fn weaker_than(params: KdfParams, target: KdfParams) -> bool {
     let work = |p: KdfParams| u64::from(p.m_cost_kib) * u64::from(p.t_cost);
     work(params) < work(target) || params.m_cost_kib < target.m_cost_kib / 2
-}
-
-/// `Ok(None)` if the write failed only because the vault is read-only or
-/// another process holds it; other errors pass through.
-fn tolerate_unwritable<T>(result: Result<T>) -> Result<Option<T>> {
-    use rusqlite::ErrorCode::{CannotOpen, DatabaseBusy, DatabaseLocked, ReadOnly};
-    match result {
-        Ok(v) => Ok(Some(v)),
-        Err(Error::Database(rusqlite::Error::SqliteFailure(e, _)))
-            if matches!(
-                e.code,
-                ReadOnly | DatabaseBusy | DatabaseLocked | CannotOpen
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(Error::Io(e)) if e.kind() == ErrorKind::PermissionDenied => Ok(None),
-        Err(e) => Err(e),
-    }
 }
 
 fn connect(path: &Path) -> Result<Connection> {
@@ -1636,20 +1505,20 @@ fn decode_item(payload: &[u8]) -> Result<(String, Stored)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use secrecy::ExposeSecret;
     use tempfile::TempDir;
 
     use super::*;
 
     /// Minimum Argon2 cost so tests run fast. Never use outside tests.
-    const FAST: KdfParams = KdfParams {
+    pub(super) const FAST: KdfParams = KdfParams {
         m_cost_kib: 8,
         t_cost: 1,
         p_cost: 1,
     };
 
-    fn new_vault() -> (TempDir, PathBuf, Vault) {
+    pub(super) fn new_vault() -> (TempDir, PathBuf, Vault) {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("sub/vault.db");
         let vault = Vault::create(&path, b"correct horse", FAST).unwrap();
@@ -1661,30 +1530,10 @@ mod tests {
     }
 
     #[test]
-    fn the_audit_key_is_published_and_trust_tags_belong_to_one_vault() {
+    fn trust_tags_belong_to_one_vault() {
         let (dir, path, vault) = new_vault();
-        let secret = vault.audit_secret().unwrap();
-        let public = AuditPublicKey::from_secret(&secret);
-        assert_eq!(public.classic, crypto::x25519_public(&secret));
-        assert_eq!(
-            public.hybrid.as_ref().unwrap().len(),
-            crypto::HYBRID_PUBLIC_LEN
-        );
-        assert_eq!(
-            Vault::audit_public_key(&path).unwrap(),
-            Some(public.clone())
-        );
-
-        // A replaced public key is put back by the next unlock.
-        let conn = Connection::open(&path).unwrap();
-        conn.execute(
-            "UPDATE meta SET value = ?1 WHERE key = 'audit_public_key'",
-            [[7u8; 32].as_slice()],
-        )
-        .unwrap();
-        let reopened = Vault::open_with_key(&path, vault.key()).unwrap();
-        assert_eq!(Vault::audit_public_key(&path).unwrap(), Some(public));
-
+        let reopened =
+            Vault::open_with_keys(&path, &VaultKeys::main_only(&vault.keys().main)).unwrap();
         assert_eq!(
             vault.trust_tag(b"x").unwrap(),
             reopened.trust_tag(b"x").unwrap()
@@ -1697,55 +1546,6 @@ mod tests {
         assert_ne!(
             vault.trust_tag(b"x").unwrap(),
             other.trust_tag(b"x").unwrap()
-        );
-        assert!(Vault::audit_public_key(&dir.path().join("missing.db")).is_err());
-    }
-
-    #[test]
-    fn vaults_from_before_the_hybrid_audit_key_get_one_on_the_next_unlock() {
-        let (_dir, path, vault) = new_vault();
-        let public = AuditPublicKey::from_secret(&vault.audit_secret().unwrap());
-        // As stash before v0.20 left it: only the X25519 key.
-        let conn = Connection::open(&path).unwrap();
-        conn.execute("DELETE FROM meta WHERE key = 'audit_hybrid_key'", [])
-            .unwrap();
-        assert_eq!(
-            Vault::audit_public_key(&path).unwrap(),
-            Some(AuditPublicKey {
-                classic: public.classic,
-                hybrid: None
-            })
-        );
-        drop(Vault::open_with_key(&path, vault.key()).unwrap());
-        assert_eq!(
-            Vault::audit_public_key(&path).unwrap(),
-            Some(public.clone())
-        );
-
-        // An older stash replaced the X25519 key (new keys) and left the
-        // hybrid one behind: that one is stale and isn't used.
-        conn.execute(
-            "UPDATE meta SET value = ?1 WHERE key = 'audit_public_key'",
-            [[7u8; 32].as_slice()],
-        )
-        .unwrap();
-        assert_eq!(
-            Vault::audit_public_key(&path).unwrap(),
-            Some(AuditPublicKey {
-                classic: [7u8; 32],
-                hybrid: None
-            })
-        );
-        // A truncated hybrid key isn't used either.
-        drop(Vault::open_with_key(&path, vault.key()).unwrap());
-        conn.execute(
-            "UPDATE meta SET value = substr(value, 1, 100) WHERE key = 'audit_hybrid_key'",
-            [],
-        )
-        .unwrap();
-        assert_eq!(
-            Vault::audit_public_key(&path).unwrap().unwrap().hybrid,
-            None
         );
     }
 
@@ -1902,22 +1702,71 @@ mod tests {
     }
 
     #[test]
-    fn open_with_key_accepts_only_the_right_key() {
+    fn open_with_keys_accepts_only_the_right_keys() {
         let (_dir, path, mut vault) = new_vault();
         vault.add("k", b"v", false).unwrap();
-        let key = *vault.key();
+        let key = *vault.keys().main;
         drop(vault);
 
-        let vault = Vault::open_with_key(&path, &key).unwrap();
+        let vault = Vault::open_with_keys(&path, &VaultKeys::main_only(&key)).unwrap();
         assert_eq!(value(&vault, "k"), b"v");
         let wrong = [7u8; crypto::KEY_LEN];
         assert!(matches!(
-            Vault::open_with_key(&path, &wrong),
+            Vault::open_with_keys(&path, &VaultKeys::main_only(&wrong)),
             Err(Error::WrongKey)
         ));
     }
 
-    fn github_login() -> Item {
+    #[test]
+    fn vault_keys_survive_their_byte_form() {
+        let (_dir, _path, vault) = new_vault();
+        let full = vault.keys();
+        let bytes = full.to_bytes();
+        assert_eq!(bytes.len(), 64);
+        let back = VaultKeys::from_bytes(&bytes).unwrap();
+        assert!(vault.opened_by(&back));
+        assert_eq!(*back.sensitive.unwrap(), *full.sensitive.unwrap());
+
+        let main = VaultKeys::main_only(&full.main).to_bytes();
+        assert_eq!(main.len(), 32);
+        assert!(VaultKeys::from_bytes(&main).unwrap().sensitive.is_none());
+
+        for len in [0, 31, 33, 63, 65] {
+            assert!(VaultKeys::from_bytes(&vec![0; len]).is_none(), "{len}");
+        }
+    }
+
+    #[test]
+    fn open_with_keys_holds_the_sensitive_key_only_if_given_it() {
+        let (_dir, path, mut vault) = new_vault();
+        vault.put("cards/visa", &visa(), false).unwrap();
+        let keys = vault.keys();
+        assert!(vault.opened_by(&keys));
+        drop(vault);
+
+        // The main key alone, as a session has it.
+        let session = Vault::open_with_keys(&path, &VaultKeys::main_only(&keys.main)).unwrap();
+        assert!(!session.has_sensitive());
+        assert!(session.keys().sensitive.is_none());
+
+        // Both, as Touch ID or Face ID hands them back.
+        let full = Vault::open_with_keys(&path, &keys).unwrap();
+        assert!(full.has_sensitive());
+        assert!(full.item("cards/visa").is_ok());
+
+        // A wrong sensitive key opens nothing.
+        let wrong = VaultKeys {
+            main: keys.main.clone(),
+            sensitive: Some(Zeroizing::new([7u8; crypto::KEY_LEN])),
+        };
+        assert!(matches!(
+            Vault::open_with_keys(&path, &wrong),
+            Err(Error::WrongKey)
+        ));
+        assert!(!full.opened_by(&VaultKeys::main_only(&[7u8; crypto::KEY_LEN])));
+    }
+
+    pub(super) fn github_login() -> Item {
         let mut item = Item::login(Some("octocat"), "hunter2!", Some("https://github.com"));
         item.set(
             crate::item::ONE_TIME_PASSWORD,
@@ -2166,29 +2015,6 @@ mod tests {
         assert_eq!(value(&vault, "api/key"), b"tok");
     }
 
-    /// Rewrite the header exactly as v0.1–v0.5 wrote it.
-    #[test]
-    fn only_read_only_and_busy_errors_are_tolerated() {
-        use rusqlite::ffi;
-        let failure = |code| {
-            Err::<(), _>(Error::Database(rusqlite::Error::SqliteFailure(
-                ffi::Error::new(code),
-                None,
-            )))
-        };
-        for code in [ffi::SQLITE_READONLY, ffi::SQLITE_BUSY, ffi::SQLITE_LOCKED] {
-            assert!(
-                matches!(tolerate_unwritable(failure(code)), Ok(None)),
-                "{code}"
-            );
-        }
-        for code in [ffi::SQLITE_CORRUPT, ffi::SQLITE_FULL, ffi::SQLITE_IOERR] {
-            assert!(tolerate_unwritable(failure(code)).is_err(), "{code}");
-        }
-        assert!(tolerate_unwritable(Err::<(), _>(Error::Decrypt)).is_err());
-        assert!(matches!(tolerate_unwritable(Ok(5)), Ok(Some(5))));
-    }
-
     #[test]
     fn rejects_vaults_from_the_future() {
         let (_dir, path, vault) = new_vault();
@@ -2225,9 +2051,9 @@ mod tests {
         })
         .unwrap();
         vault.put("banks/chase", &bank, false).unwrap();
-        let main = *vault.key();
+        let main = *vault.keys().main;
         drop(vault);
-        let session = Vault::open_with_key(&path, &main).unwrap();
+        let session = Vault::open_with_keys(&path, &VaultKeys::main_only(&main)).unwrap();
         let listing = &session.summaries().unwrap()[0];
         let summary = listing.summary.as_ref().unwrap();
         assert_eq!(
@@ -2292,7 +2118,7 @@ mod tests {
 
     // ---- Version 3: the sensitive key, the vault MAC, upgrades, rekeying ----
 
-    fn visa() -> Item {
+    pub(super) fn visa() -> Item {
         let mut card = Item::card(&crate::item::CardDetails {
             cardholder: Some("Samus Aran"),
             number: "4242 4242 4242 4242",
@@ -2311,12 +2137,12 @@ mod tests {
         let (_dir, path, mut vault) = new_vault();
         vault.put("cards/visa", &visa(), false).unwrap();
         vault.put("github", &github_login(), false).unwrap();
-        let main = *vault.key();
-        let sensitive = *vault.sensitive_key().unwrap();
+        let main = *vault.keys().main;
+        let sensitive = *vault.keys().sensitive.unwrap();
         drop(vault);
 
         // What a session holds: everything but sensitive values.
-        let mut session = Vault::open_with_key(&path, &main).unwrap();
+        let mut session = Vault::open_with_keys(&path, &VaultKeys::main_only(&main)).unwrap();
         assert!(!session.has_sensitive());
         assert_eq!(
             session
@@ -2434,7 +2260,7 @@ mod tests {
         let mut vault = Vault::open(&path, b"correct horse").unwrap();
         vault.add("api/token", b"rotated", true).unwrap();
         vault.remove("cards/visa").unwrap();
-        let main = *vault.key();
+        let main = *vault.keys().main;
         drop(vault);
 
         let tamper = |sql: &str| {
@@ -2465,12 +2291,12 @@ mod tests {
                 copy.display()
             );
             assert!(matches!(
-                Vault::open_with_key(&copy, &main),
+                Vault::open_with_keys(&copy, &VaultKeys::main_only(&main)),
                 Err(Error::Tampered)
             ));
         }
         // The untouched vault opens.
-        assert!(Vault::open_with_key(&path, &main).is_ok());
+        assert!(Vault::open_with_keys(&path, &VaultKeys::main_only(&main)).is_ok());
     }
 
     #[test]
@@ -2535,197 +2361,13 @@ mod tests {
 
     /// A vault in the old one-key format (version 1 or 2), as earlier
     /// versions of stash wrote it.
-    fn legacy_vault(dir: &TempDir, version: i64) -> (PathBuf, SecretKey) {
-        let path = dir.path().join(format!("v{version}.db"));
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE meta  (key TEXT PRIMARY KEY, value ANY NOT NULL) STRICT;
-             CREATE TABLE items (id BLOB PRIMARY KEY, blob BLOB NOT NULL) STRICT;",
-        )
-        .unwrap();
-        let salt: [u8; SALT_LEN] = crypto::random_bytes().unwrap();
-        let kek = crypto::derive_kek(b"correct horse", &salt, FAST).unwrap();
-        let main = crypto::random_key().unwrap();
-        let wrapped = crypto::seal(
-            &kek,
-            &header_aad(b"stash/vault-key/v1", version, FAST, &salt),
-            main.as_ref(),
-        )
-        .unwrap();
-        let keys = Keys::new(Zeroizing::new(*main), version);
-        for (k, v) in [
-            ("format_version", rusqlite::types::Value::Integer(version)),
-            (
-                "kdf_m_cost_kib",
-                rusqlite::types::Value::Integer(FAST.m_cost_kib.into()),
-            ),
-            (
-                "kdf_t_cost",
-                rusqlite::types::Value::Integer(FAST.t_cost.into()),
-            ),
-            (
-                "kdf_p_cost",
-                rusqlite::types::Value::Integer(FAST.p_cost.into()),
-            ),
-            ("kdf_salt", rusqlite::types::Value::Blob(salt.to_vec())),
-            ("wrapped_key", rusqlite::types::Value::Blob(wrapped)),
-            (
-                "key_check",
-                rusqlite::types::Value::Blob(keys.check().to_vec()),
-            ),
-        ] {
-            conn.execute(
-                "INSERT INTO meta (key, value) VALUES (?1, ?2)",
-                params![k, v],
-            )
-            .unwrap();
-        }
-        let mut rows: Vec<(String, Zeroizing<Vec<u8>>)> = vec![(
-            "api/token".into(),
-            encode_secret("api/token", b"ghp_legacy"),
-        )];
-        if version >= 2 {
-            rows.push((
-                "github".into(),
-                encode_with(&STRUCTURED, "github", &github_login()).unwrap(),
-            ));
-            rows.push((
-                "cards/visa".into(),
-                encode_with(&STRUCTURED, "cards/visa", &visa()).unwrap(),
-            ));
-        }
-        for (name, payload) in rows {
-            let id = crypto::hmac(keys.index.as_ref(), name.as_bytes());
-            let blob = crypto::seal(&keys.item, &keys.item_aad(&id), &payload).unwrap();
-            conn.execute(
-                "INSERT INTO items (id, blob) VALUES (?1, ?2)",
-                params![id.as_slice(), blob],
-            )
-            .unwrap();
-        }
-        (path, main)
-    }
-
-    #[test]
-    fn old_vaults_read_with_their_key_but_change_only_after_upgrading() {
-        let dir = TempDir::new().unwrap();
-        let (path, old_key) = legacy_vault(&dir, 2);
-        let mut by_key = Vault::open_with_key(&path, &old_key).unwrap();
-        assert!(!by_key.is_current());
-        assert_eq!(value(&by_key, "api/token"), b"ghp_legacy");
-        assert_eq!(
-            by_key
-                .item("cards/visa")
-                .unwrap()
-                .labeled("cvv")
-                .unwrap()
-                .value,
-            "123"
-        );
-        assert!(matches!(
-            by_key.add("x", b"y", false),
-            Err(Error::NeedsUpgrade)
-        ));
-        assert!(matches!(
-            by_key.remove("api/token"),
-            Err(Error::NeedsUpgrade)
-        ));
-    }
-
-    #[test]
-    fn a_password_unlock_upgrades_old_vaults_after_a_backup() {
-        for version in [1, 2] {
-            let dir = TempDir::new().unwrap();
-            let (path, old_key) = legacy_vault(&dir, version);
-            let vault = Vault::open(&path, b"correct horse").unwrap();
-            assert!(vault.is_current(), "v{version}");
-            let backup = vault.upgrade_backup().unwrap().to_owned();
-            assert_eq!(
-                backup,
-                dir.path().join(format!("v{version}.db.v{version}-backup"))
-            );
-            assert_eq!(value(&vault, "api/token"), b"ghp_legacy");
-            let main = *vault.key();
-            drop(vault);
-
-            // The backup is the old vault, untouched, and private.
-            assert_eq!(
-                Vault::open_with_key(&backup, &old_key).unwrap().version,
-                version
-            );
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                assert_eq!(
-                    fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
-                    0o600
-                );
-            }
-            // The upgraded vault has new keys: the old one no longer opens it.
-            assert!(matches!(
-                Vault::open_with_key(&path, &old_key),
-                Err(Error::WrongKey)
-            ));
-            let session = Vault::open_with_key(&path, &main).unwrap();
-            assert_eq!(session.version, FORMAT_VERSION);
-            if version >= 2 {
-                assert_eq!(
-                    session
-                        .item("github")
-                        .unwrap()
-                        .labeled("password")
-                        .unwrap()
-                        .value,
-                    "hunter2!"
-                );
-                // The card moved under the sensitive key.
-                assert!(matches!(
-                    session.item("cards/visa"),
-                    Err(Error::SensitiveLocked(_))
-                ));
-                let full = Vault::open(&path, b"correct horse").unwrap();
-                assert_eq!(
-                    full.item("cards/visa")
-                        .unwrap()
-                        .labeled("cvv")
-                        .unwrap()
-                        .value,
-                    "123"
-                );
-            }
-            // A second unlock doesn't upgrade or back up again.
-            let again = Vault::open(&path, b"correct horse").unwrap();
-            assert!(again.upgrade_backup().is_none());
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_read_only_old_vault_opens_without_upgrading() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = TempDir::new().unwrap();
-        let (path, _) = legacy_vault(&dir, 2);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
-        let result = Vault::open(&path, b"correct horse");
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let mut vault = result.unwrap();
-        assert!(!vault.is_current());
-        assert_eq!(value(&vault, "api/token"), b"ghp_legacy");
-        assert!(matches!(
-            vault.add("x", b"y", false),
-            Err(Error::UpgradeBlocked)
-        ));
-    }
-
     #[test]
     fn rekeying_replaces_both_keys_and_can_change_the_password() {
         let (dir, path, mut vault) = new_vault();
         vault.put("cards/visa", &visa(), false).unwrap();
         vault.add("api/token", b"t", false).unwrap();
-        let old_main = *vault.key();
-        let old_sensitive = *vault.sensitive_key().unwrap();
+        let old_main = *vault.keys().main;
+        let old_sensitive = *vault.keys().sensitive.unwrap();
         let old_copy = dir.path().join("old.db");
         fs::copy(&path, &old_copy).unwrap();
 
@@ -2736,8 +2378,8 @@ mod tests {
         vault
             .rekey(b"correct horse", Some(b"new password"))
             .unwrap();
-        assert_ne!(vault.key(), &old_main);
-        assert_ne!(vault.sensitive_key().unwrap(), &old_sensitive);
+        assert_ne!(*vault.keys().main, old_main);
+        assert_ne!(*vault.keys().sensitive.unwrap(), old_sensitive);
         assert_eq!(
             vault
                 .item("cards/visa")
@@ -2756,12 +2398,12 @@ mod tests {
         let vault = Vault::open(&path, b"new password").unwrap();
         assert_eq!(value(&vault, "api/token"), b"t");
         assert!(matches!(
-            Vault::open_with_key(&path, &old_main),
+            Vault::open_with_keys(&path, &VaultKeys::main_only(&old_main)),
             Err(Error::WrongKey)
         ));
         // The old copy, with the old password, can't read the new vault.
         let old = Vault::open(&old_copy, b"correct horse").unwrap();
-        assert_ne!(old.key(), vault.key());
+        assert_ne!(*old.keys().main, *vault.keys().main);
     }
 
     #[test]
@@ -2769,7 +2411,8 @@ mod tests {
         let (_dir, path, mut vault) = new_vault();
         vault.add("api/token", b"t", false).unwrap();
         // The Mac app, say, unlocked earlier with today's main key...
-        let mut stale = Vault::open_with_key(&path, vault.key()).unwrap();
+        let mut stale =
+            Vault::open_with_keys(&path, &VaultKeys::main_only(&vault.keys().main)).unwrap();
         // ...then `stash rekey` (or `passwd`) runs in a terminal.
         vault.rekey(b"correct horse", None).unwrap();
         // The app's next save is refused instead of corrupting the vault.
@@ -2893,26 +2536,6 @@ mod tests {
             vault.item_redacted("ssh/id"),
             Err(Error::Corrupt(_))
         ));
-    }
-
-    #[test]
-    fn only_one_process_upgrades_an_old_vault() {
-        let dir = TempDir::new().unwrap();
-        let (path, old_key) = legacy_vault(&dir, 2);
-        // Process A opened the old vault before B upgraded it.
-        let (mut a_conn, _) = connect_existing(&path).unwrap();
-        let legacy = Keys::new(Zeroizing::new(*old_key), 2);
-        let mut b = Vault::open(&path, b"correct horse").unwrap();
-        b.add("added-by-b", b"keep me", false).unwrap();
-        // A's upgrade sees it's done and backs off, instead of rewriting.
-        assert!(
-            upgrade(&mut a_conn, &path, &legacy, b"correct horse")
-                .unwrap()
-                .is_none()
-        );
-        drop(b);
-        let after = Vault::open(&path, b"correct horse").unwrap();
-        assert_eq!(value(&after, "added-by-b"), b"keep me");
     }
 
     #[test]

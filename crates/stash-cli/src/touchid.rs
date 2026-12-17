@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
-use stash_core::crypto::{self, SecretKey};
+use stash_core::VaultKeys;
+use stash_core::crypto;
 use zeroize::Zeroizing;
 
 const HELPER_NAME: &str = "stash-touchid";
@@ -105,34 +106,12 @@ pub fn availability(helper: &Path) -> Result<(), String> {
     }
 }
 
-/// What a Touch ID unlock recovers: the main key, and the sensitive key
-/// (for cards, bank accounts, SSH keys) unless the Touch ID data predates
-/// version 3 vaults.
-pub struct Keys {
-    pub main: SecretKey,
-    pub sensitive: Option<SecretKey>,
-}
-
 /// Protect the vault's keys with Touch ID and save the blob next to it.
-pub fn enroll(
-    helper: &Path,
-    vault: &Path,
-    main: &[u8; 32],
-    sensitive: Option<&[u8; 32]>,
-) -> Result<()> {
+pub fn enroll(helper: &Path, vault: &Path, keys: &VaultKeys) -> Result<()> {
     if let Err(why) = availability(helper) {
         bail!("{why}");
     }
-    let mut both = Zeroizing::new([0u8; 64]);
-    both[..32].copy_from_slice(main);
-    let keys: &[u8] = match sensitive {
-        Some(s) => {
-            both[32..].copy_from_slice(s);
-            both.as_slice()
-        }
-        None => &both[..32],
-    };
-    let blob = wrap(helper, keys)?;
+    let blob = wrap(helper, &keys.to_bytes())?;
     write_blob(vault, &blob)
 }
 
@@ -181,7 +160,7 @@ pub fn is_post_quantum(vault: &Path) -> bool {
 /// the old data keeps working if anything fails. The file is only replaced
 /// if it's still the one just unlocked (not turned off or re-enabled in
 /// the meantime).
-fn upgrade(helper: &Path, vault: &Path, unlocked_blob: &str, keys: &Keys) {
+fn upgrade(helper: &Path, vault: &Path, unlocked_blob: &str, keys: &VaultKeys) {
     if !unlocked_blob.starts_with(V1_PREFIX)
         || !matches!(run(helper, &["hybrid-available"], ""), Ok(out) if out.code == Some(0))
     {
@@ -213,32 +192,20 @@ pub fn disable(vault: &Path) -> Result<bool> {
     }
 }
 
-/// Prompt for a fingerprint and recover the vault's keys.
+/// Prompt for a fingerprint and recover the vault's keys: the main key,
+/// and the sensitive key unless the Touch ID data predates version 3
+/// vaults.
 /// `reason` finishes the system dialog's sentence "stash-touchid is trying to …".
-pub fn unlock(helper: &Path, vault: &Path, reason: &str) -> Result<Keys, UnlockError> {
+pub fn unlock(helper: &Path, vault: &Path, reason: &str) -> Result<VaultKeys, UnlockError> {
     let blob = fs::read_to_string(blob_path(vault))
         .map_err(|e| UnlockError::Failed(format!("could not read Touch ID data: {e}")))?;
     let out = run(helper, &["unwrap", reason], &blob)
         .map_err(|e| UnlockError::Unavailable(format!("{e:#}")))?;
     let malformed = || UnlockError::Failed("helper returned a malformed key".into());
     let keys = match out.code {
-        Some(0) => {
-            let hex = out.stdout.trim();
-            if !hex.is_ascii() {
-                return Err(malformed());
-            }
-            match hex.len() {
-                64 => Ok(Keys {
-                    main: crypto::key_from_hex(hex).ok_or_else(malformed)?,
-                    sensitive: None,
-                }),
-                128 => Ok(Keys {
-                    main: crypto::key_from_hex(&hex[..64]).ok_or_else(malformed)?,
-                    sensitive: Some(crypto::key_from_hex(&hex[64..]).ok_or_else(malformed)?),
-                }),
-                _ => Err(malformed()),
-            }
-        }
+        Some(0) => crypto::from_hex(&out.stdout)
+            .and_then(|bytes| VaultKeys::from_bytes(&bytes))
+            .ok_or_else(malformed),
         Some(2) => Err(UnlockError::Cancelled),
         Some(3) => Err(UnlockError::Unavailable(out.stderr)),
         _ => Err(UnlockError::Failed(out.stderr)),
@@ -295,12 +262,9 @@ pub(crate) mod tests {
     }
 
     /// What [`fake_helper`] (post-quantum) leaves on disk for these keys.
-    pub(crate) fn fake_wrapped(main: &[u8; 32], sensitive: Option<&[u8; 32]>) -> String {
-        let mut keys = crypto::to_hex(main).to_string();
-        if let Some(s) = sensitive {
-            keys.push_str(&crypto::to_hex(s));
-        }
-        format!("{V2_PREFIX}{keys}\n")
+    pub(crate) fn fake_wrapped(keys: &VaultKeys) -> String {
+        let hex = crypto::to_hex(&keys.to_bytes());
+        format!("{V2_PREFIX}{}\n", *hex)
     }
 
     fn calls(dir: &TempDir) -> Vec<String> {
@@ -311,7 +275,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    fn unlock_ok(helper: &Path, vault: &Path) -> Keys {
+    fn unlock_ok(helper: &Path, vault: &Path) -> VaultKeys {
         match unlock(helper, vault, "test") {
             Ok(keys) => keys,
             Err(_) => panic!("unlock failed"),
@@ -379,9 +343,11 @@ pub(crate) mod tests {
         let dir = TempDir::new().unwrap();
         let helper = fake_helper(&dir, true);
         let vault = dir.path().join("vault.db");
-        let main = crypto::key_from_hex(MAIN).unwrap();
-        let sensitive = crypto::key_from_hex(SENSITIVE).unwrap();
-        enroll(&helper, &vault, &main, Some(&sensitive)).unwrap();
+        let keys = VaultKeys {
+            main: crypto::key_from_hex(MAIN).unwrap(),
+            sensitive: Some(crypto::key_from_hex(SENSITIVE).unwrap()),
+        };
+        enroll(&helper, &vault, &keys).unwrap();
         assert!(is_post_quantum(&vault));
         assert!(is_enrolled(&vault));
         assert!(disable(&vault).unwrap());
