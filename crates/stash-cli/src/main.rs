@@ -10,6 +10,7 @@ mod harden;
 mod import_cmd;
 mod inject;
 mod items;
+mod key_change;
 mod mask;
 mod mcp;
 mod native_host;
@@ -875,7 +876,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let password = read_password(&path, "upgrade the vault")?;
             let vault = Vault::open(&path, password.as_bytes())?;
             if vault.upgrade_backup().is_some() {
-                after_password_unlock(&path, &vault);
+                key_change::opened(&path, &vault);
             } else if !vault.is_current() {
                 return Err(vault.upgrade_error().into());
             } else {
@@ -885,7 +886,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Passwd => {
             let password = read_password(&path, "change the master password")?;
             let mut vault = Vault::open(&path, password.as_bytes())?;
-            after_password_unlock(&path, &vault);
+            key_change::opened(&path, &vault);
             let new = match std::env::var("STASH_NEW_PASSWORD") {
                 Ok(p) => Zeroizing::new(p),
                 Err(_) => {
@@ -903,31 +904,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if new.chars().count() < MIN_PASSWORD_LEN {
                 bail!("master password must be at least {MIN_PASSWORD_LEN} characters");
             }
-            let old_audit = vault.audit_secret()?;
-            let result = vault.rekey(password.as_bytes(), Some(new.as_bytes()));
-            // The keys changed even if the final double-check didn't pass:
-            // sessions and Touch ID must follow either way.
-            if matches!(result, Ok(()) | Err(stash_core::Error::RekeyUnverified(..))) {
-                refresh_unlock_methods(&path, &vault);
-                after_new_keys(&path, &vault, &old_audit);
-            }
-            result?;
+            key_change::replace(&path, &mut vault, password.as_bytes(), Some(new.as_bytes()))?;
             eprintln!("Changed the master password and replaced the vault's keys.");
             eprintln!("Old backups of the vault still open with the password they were made with.");
         }
         Command::Rekey => {
             let password = read_password(&path, "replace the vault's keys")?;
             let mut vault = Vault::open(&path, password.as_bytes())?;
-            after_password_unlock(&path, &vault);
-            let old_audit = vault.audit_secret()?;
-            let result = vault.rekey(password.as_bytes(), None);
-            // The keys changed even if the final double-check didn't pass:
-            // sessions and Touch ID must follow either way.
-            if matches!(result, Ok(()) | Err(stash_core::Error::RekeyUnverified(..))) {
-                refresh_unlock_methods(&path, &vault);
-                after_new_keys(&path, &vault, &old_audit);
-            }
-            result?;
+            key_change::opened(&path, &vault);
+            key_change::replace(&path, &mut vault, password.as_bytes(), None)?;
             eprintln!("Replaced the vault's keys and re-encrypted every item.");
         }
         Command::Lock => {
@@ -1187,64 +1172,8 @@ fn unlock_with_password(path: &Path, purpose: &str) -> Result<Vault> {
         }
     };
     let vault = Vault::open(path, password.as_bytes())?;
-    after_password_unlock(path, &vault);
+    key_change::opened(path, &vault);
     Ok(vault)
-}
-
-/// After an unlock that upgraded the vault (or replaced its keys): say so,
-/// end sessions holding the old key, and re-enroll Touch ID with the new
-/// keys.
-pub(crate) fn after_password_unlock(path: &Path, vault: &Vault) {
-    let Some(backup) = vault.upgrade_backup() else {
-        return;
-    };
-    eprintln!(
-        "stash: upgraded your vault to the current format: new keys, a separate key for cards, \
-         bank accounts, and SSH keys, and tamper detection. The old file is at {} (delete it once \
-         everything works).",
-        backup.display()
-    );
-    refresh_unlock_methods(path, vault);
-}
-
-/// New keys: sessions with the old one end, and Touch ID gets the new ones.
-fn refresh_unlock_methods(path: &Path, vault: &Vault) {
-    if let Ok(socket) = agent::default_socket() {
-        agent::lock(&socket);
-    }
-    if touchid::is_enrolled(path) {
-        match touchid::helper() {
-            Some(helper) => {
-                if let Err(e) = touchid::enroll(&helper, path, vault.key(), vault.sensitive_key()) {
-                    // Don't leave the old keys wrapped there.
-                    let _ = touchid::disable(path);
-                    eprintln!(
-                        "stash: couldn't update Touch ID ({e:#}), so it's off; run `stash touchid enable`"
-                    );
-                }
-            }
-            None => {
-                let _ = touchid::disable(path);
-                eprintln!(
-                    "stash: Touch ID is off until you run `stash touchid enable` (the helper wasn't found)"
-                );
-            }
-        }
-    }
-}
-
-/// The audit log and trusted files were tied to the old keys: reseal the
-/// log's history to the new ones, and forget approvals (they're asked for
-/// again).
-fn after_new_keys(path: &Path, vault: &Vault, old_audit: &[u8; 32]) {
-    let resealed = vault
-        .audit_secret()
-        .map_err(anyhow::Error::from)
-        .and_then(|new| audit::rewrite(&audit::path_for(path), Some(old_audit), &new));
-    if let Err(e) = resealed {
-        eprintln!("stash: warning: could not move the audit log to the new keys ({e:#})");
-    }
-    trust::forget_all(path);
 }
 
 /// Do any of these items need the sensitive key (cards, bank accounts,
