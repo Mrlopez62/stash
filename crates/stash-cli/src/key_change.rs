@@ -25,7 +25,10 @@ use crate::{agent, audit, touchid, trust};
 /// After an unlock with the master password: if it upgraded the vault,
 /// say so, and bring sessions and Touch ID along.
 pub fn opened(path: &Path, vault: &Vault) {
-    Followers::default().opened(path, vault);
+    // Most unlocks upgrade nothing: look nothing up for them.
+    if let Some(backup) = vault.upgrade_backup() {
+        KeyHolders::default().upgraded(path, vault, backup);
+    }
 }
 
 /// Replace the vault's keys (and the master password, if `new_password`
@@ -38,17 +41,17 @@ pub fn replace(
     password: &[u8],
     new_password: Option<&[u8]>,
 ) -> stash_core::Result<()> {
-    Followers::default().replace(path, vault, password, new_password)
+    KeyHolders::default().replace(path, vault, password, new_password)
 }
 
-/// What holds the vault's keys outside it: the session agent and the
-/// Touch ID helper.
-struct Followers {
+/// Where the vault's keys are held outside it: the session agent, and
+/// the Touch ID helper that wraps them.
+struct KeyHolders {
     agent_socket: Option<PathBuf>,
     touch_id_helper: Option<PathBuf>,
 }
 
-impl Default for Followers {
+impl Default for KeyHolders {
     fn default() -> Self {
         Self {
             agent_socket: agent::default_socket().ok(),
@@ -62,11 +65,8 @@ enum Change<'a> {
     Replaced { old_audit: &'a [u8; 32] },
 }
 
-impl Followers {
-    fn opened(&self, path: &Path, vault: &Vault) {
-        let Some(backup) = vault.upgrade_backup() else {
-            return;
-        };
+impl KeyHolders {
+    fn upgraded(&self, path: &Path, vault: &Vault, backup: &Path) {
         eprintln!(
             "stash: upgraded your vault to the current format: new keys, a separate key for cards, \
              bank accounts, and SSH keys, and tamper detection. The old file is at {} (delete it \
@@ -141,7 +141,7 @@ impl Followers {
         if let Err(e) = resealed {
             eprintln!("stash: warning: could not move the audit log to the new keys ({e:#})");
         }
-        // 4. Approvals tied to the old keys are forgotten.
+        // 4. Trusted files, tagged with the old keys, are forgotten.
         trust::forget_all(path);
     }
 }
@@ -154,11 +154,10 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc;
 
-    use stash_core::crypto;
     use tempfile::TempDir;
 
     use super::*;
-    use crate::touchid::tests::fake_helper;
+    use crate::touchid::tests::{fake_helper, fake_wrapped};
 
     const PASSWORD: &[u8] = b"password";
 
@@ -191,12 +190,12 @@ mod tests {
     }
 
     /// A vault with Touch ID on, one line in its audit log, and one
-    /// trusted file; and followers pointing at stand-ins.
+    /// trusted file; and key holders pointing at stand-ins.
     struct Setup {
         dir: TempDir,
         path: PathBuf,
         vault: Vault,
-        followers: Followers,
+        holders: KeyHolders,
         agent: mpsc::Receiver<String>,
     }
 
@@ -221,7 +220,7 @@ mod tests {
             fs::write(trust::file_for(&path), "a-tag\n").unwrap();
             let (agent_socket, agent) = stand_in_agent(&dir);
             Self {
-                followers: Followers {
+                holders: KeyHolders {
                     agent_socket: Some(agent_socket),
                     touch_id_helper: Some(touch_id_helper),
                 },
@@ -237,20 +236,22 @@ mod tests {
         }
 
         fn touch_id(&self) -> Option<String> {
-            fs::read_to_string(self.path.with_file_name("vault.db.touchid")).ok()
+            fs::read_to_string(touchid::blob_path(&self.path)).ok()
         }
 
         /// What Touch ID holds if it was given this vault's keys now.
         fn touch_id_for_these_keys(&self) -> String {
-            let main = crypto::to_hex(self.vault.key());
-            let sensitive = crypto::to_hex(self.vault.sensitive_key().unwrap());
-            format!("stash-touchid-v2:{}{}\n", *main, *sensitive)
+            fake_wrapped(self.vault.key(), self.vault.sensitive_key())
         }
 
         fn audit_log_opens(&self) -> bool {
             let secret = self.vault.audit_secret().unwrap();
             audit::read(&audit::path_for(&self.path), &secret, 10)
                 .is_ok_and(|log| log.events.len() == 1 && log.unreadable == 0)
+        }
+
+        fn audit_log(&self) -> Vec<u8> {
+            fs::read(audit::path_for(&self.path).file()).unwrap()
         }
 
         fn trusted_files_kept(&self) -> bool {
@@ -275,14 +276,14 @@ mod tests {
         // A wrong password changes nothing, so nothing follows.
         let path = s.path.clone();
         assert!(
-            s.followers
+            s.holders
                 .replace(&path, &mut s.vault, b"wrong", None)
                 .is_err()
         );
         assert!(!s.sessions_ended());
         assert!(s.trusted_files_kept());
 
-        s.followers
+        s.holders
             .replace(&path, &mut s.vault, PASSWORD, Some(b"new password"))
             .unwrap();
         assert!(s.sessions_ended());
@@ -298,7 +299,7 @@ mod tests {
         s.vault.rekey(PASSWORD, None).unwrap();
         let unverified = stash_core::Error::RekeyUnverified("bad".into(), s.dir.path().into());
         let result = s
-            .followers
+            .holders
             .settle(&s.path, &s.vault, &old_audit, Err(unverified));
         assert!(matches!(
             result,
@@ -311,12 +312,24 @@ mod tests {
     }
 
     #[test]
+    fn an_unlock_that_upgraded_nothing_changes_nothing() {
+        let s = Setup::new(|dir| fake_helper(dir, true));
+        let (touch_id, log) = (s.touch_id(), s.audit_log());
+        opened(&s.path, &s.vault);
+        assert_eq!(s.touch_id(), touch_id);
+        assert_eq!(s.audit_log(), log);
+        assert!(s.trusted_files_kept());
+    }
+
+    #[test]
     fn an_upgrade_brings_sessions_and_touch_id_only() {
         let s = Setup::new(|dir| fake_helper(dir, true));
-        s.followers.follow(&s.path, &s.vault, Change::Upgraded);
+        let log = s.audit_log();
+        s.holders.upgraded(&s.path, &s.vault, s.dir.path());
         assert!(s.sessions_ended());
         assert_eq!(s.touch_id(), Some(s.touch_id_for_these_keys()));
         // Nothing was sealed or tagged with an old-format vault's keys.
+        assert_eq!(s.audit_log(), log);
         assert!(s.trusted_files_kept());
     }
 
@@ -324,7 +337,7 @@ mod tests {
     fn touch_id_that_cant_take_the_new_keys_is_turned_off() {
         let mut s = Setup::new(broken_helper);
         let path = s.path.clone();
-        s.followers
+        s.holders
             .replace(&path, &mut s.vault, PASSWORD, None)
             .unwrap();
         assert_eq!(s.touch_id(), None);

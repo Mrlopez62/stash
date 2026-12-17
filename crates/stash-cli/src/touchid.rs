@@ -294,7 +294,16 @@ pub(crate) mod tests {
         path
     }
 
-    pub(crate) fn calls(dir: &TempDir) -> Vec<String> {
+    /// What [`fake_helper`] (post-quantum) leaves on disk for these keys.
+    pub(crate) fn fake_wrapped(main: &[u8; 32], sensitive: Option<&[u8; 32]>) -> String {
+        let mut keys = crypto::to_hex(main).to_string();
+        if let Some(s) = sensitive {
+            keys.push_str(&crypto::to_hex(s));
+        }
+        format!("{V2_PREFIX}{keys}\n")
+    }
+
+    fn calls(dir: &TempDir) -> Vec<String> {
         fs::read_to_string(dir.path().join("calls"))
             .unwrap_or_default()
             .lines()
