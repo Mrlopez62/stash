@@ -244,16 +244,28 @@ pub fn to_hex(bytes: &[u8]) -> Zeroizing<String> {
 
 /// Decode a 32-byte key from hex. Returns `None` on any malformed input.
 pub fn key_from_hex(hex: &str) -> Option<SecretKey> {
-    let hex = hex.trim().as_bytes();
-    if hex.len() != KEY_LEN * 2 {
+    let bytes = from_hex(hex)?;
+    if bytes.len() != KEY_LEN {
+        return None;
+    }
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    key.copy_from_slice(&bytes);
+    Some(key)
+}
+
+/// Decode hex (surrounding whitespace ignored). Returns `None` on any
+/// malformed input.
+pub fn from_hex(hex: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let (pairs, rest) = hex.trim().as_bytes().as_chunks::<2>();
+    if !rest.is_empty() {
         return None;
     }
     let nibble = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
-    let mut key = Zeroizing::new([0u8; KEY_LEN]);
-    for (i, pair) in hex.as_chunks::<2>().0.iter().enumerate() {
-        key[i] = nibble(pair[0])? << 4 | nibble(pair[1])?;
+    let mut out = Zeroizing::new(Vec::with_capacity(pairs.len()));
+    for pair in pairs {
+        out.push(nibble(pair[0])? << 4 | nibble(pair[1])?);
     }
-    Some(key)
+    Some(out)
 }
 
 #[cfg(test)]

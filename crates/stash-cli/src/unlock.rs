@@ -349,6 +349,9 @@ pub fn touch_id_unlock(
     reason: &str,
 ) -> Result<Vault, Refusal> {
     let keys = prompt.ask(path, reason)?;
+    // Open with the main key alone, and take the sensitive key only for a
+    // current vault: an old vault has none, so handing it both keys (as
+    // `open_with_keys(&keys)` would) fails the whole unlock.
     let mut vault =
         Vault::open_with_keys(path, &VaultKeys::main_only(&keys.main)).map_err(|e| match e {
             stash_core::Error::WrongKey => Refusal::OutOfDate,

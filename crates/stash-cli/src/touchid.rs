@@ -111,16 +111,7 @@ pub fn enroll(helper: &Path, vault: &Path, keys: &VaultKeys) -> Result<()> {
     if let Err(why) = availability(helper) {
         bail!("{why}");
     }
-    let mut both = Zeroizing::new([0u8; 64]);
-    both[..32].copy_from_slice(keys.main.as_ref());
-    let keys: &[u8] = match &keys.sensitive {
-        Some(s) => {
-            both[32..].copy_from_slice(s.as_ref());
-            both.as_slice()
-        }
-        None => &both[..32],
-    };
-    let blob = wrap(helper, keys)?;
+    let blob = wrap(helper, &keys.to_bytes())?;
     write_blob(vault, &blob)
 }
 
@@ -212,23 +203,9 @@ pub fn unlock(helper: &Path, vault: &Path, reason: &str) -> Result<VaultKeys, Un
         .map_err(|e| UnlockError::Unavailable(format!("{e:#}")))?;
     let malformed = || UnlockError::Failed("helper returned a malformed key".into());
     let keys = match out.code {
-        Some(0) => {
-            let hex = out.stdout.trim();
-            if !hex.is_ascii() {
-                return Err(malformed());
-            }
-            match hex.len() {
-                64 => Ok(VaultKeys {
-                    main: crypto::key_from_hex(hex).ok_or_else(malformed)?,
-                    sensitive: None,
-                }),
-                128 => Ok(VaultKeys {
-                    main: crypto::key_from_hex(&hex[..64]).ok_or_else(malformed)?,
-                    sensitive: Some(crypto::key_from_hex(&hex[64..]).ok_or_else(malformed)?),
-                }),
-                _ => Err(malformed()),
-            }
-        }
+        Some(0) => crypto::from_hex(&out.stdout)
+            .and_then(|bytes| VaultKeys::from_bytes(&bytes))
+            .ok_or_else(malformed),
         Some(2) => Err(UnlockError::Cancelled),
         Some(3) => Err(UnlockError::Unavailable(out.stderr)),
         _ => Err(UnlockError::Failed(out.stderr)),
@@ -286,12 +263,8 @@ pub(crate) mod tests {
 
     /// What [`fake_helper`] (post-quantum) leaves on disk for these keys.
     pub(crate) fn fake_wrapped(keys: &VaultKeys) -> String {
-        let mut hex = crypto::to_hex(keys.main.as_ref()).to_string();
-        if let Some(s) = &keys.sensitive {
-            hex.push_str(&crypto::to_hex(s.as_ref()));
-        }
-        let keys = hex;
-        format!("{V2_PREFIX}{keys}\n")
+        let hex = crypto::to_hex(&keys.to_bytes());
+        format!("{V2_PREFIX}{}\n", *hex)
     }
 
     fn calls(dir: &TempDir) -> Vec<String> {

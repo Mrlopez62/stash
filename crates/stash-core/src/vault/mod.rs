@@ -216,6 +216,35 @@ impl VaultKeys {
             sensitive: None,
         }
     }
+
+    /// The keys as bytes: the main key, then the sensitive key if held
+    /// (32 or 64 bytes). This is the layout Touch ID and Face ID wrap.
+    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(Vec::with_capacity(2 * crypto::KEY_LEN));
+        out.extend_from_slice(self.main.as_ref());
+        if let Some(sensitive) = &self.sensitive {
+            out.extend_from_slice(sensitive.as_ref());
+        }
+        out
+    }
+
+    /// Back from [`VaultKeys::to_bytes`]: 32 bytes is the main key alone,
+    /// 64 both keys. `None` for any other length.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let key = |b: &[u8]| -> SecretKey { Zeroizing::new(b.try_into().expect("32 bytes")) };
+        const N: usize = crypto::KEY_LEN;
+        match bytes.len() {
+            N => Some(Self {
+                main: key(bytes),
+                sensitive: None,
+            }),
+            len if len == 2 * N => Some(Self {
+                main: key(&bytes[..N]),
+                sensitive: Some(key(&bytes[N..])),
+            }),
+            _ => None,
+        }
+    }
 }
 
 impl Vault {
@@ -1010,7 +1039,7 @@ fn unwrap_header(conn: &Connection, version: i64, password: &[u8]) -> Result<Unw
         &header_aad(b"stash/vault-key/v1", version, params, &salt),
         &wrapped,
     )?;
-    let sensitive = if version >= 3 {
+    let sensitive = if version > legacy::LAST_VERSION {
         let wrapped: Vec<u8> = meta(conn, "wrapped_sensitive_key")?;
         Some(unwrap_key(
             &kek,
@@ -1284,25 +1313,6 @@ fn strengthen_target() -> KdfParams {
 fn weaker_than(params: KdfParams, target: KdfParams) -> bool {
     let work = |p: KdfParams| u64::from(p.m_cost_kib) * u64::from(p.t_cost);
     work(params) < work(target) || params.m_cost_kib < target.m_cost_kib / 2
-}
-
-/// `Ok(None)` if the write failed only because the vault is read-only or
-/// another process holds it; other errors pass through.
-fn tolerate_unwritable<T>(result: Result<T>) -> Result<Option<T>> {
-    use rusqlite::ErrorCode::{CannotOpen, DatabaseBusy, DatabaseLocked, ReadOnly};
-    match result {
-        Ok(v) => Ok(Some(v)),
-        Err(Error::Database(rusqlite::Error::SqliteFailure(e, _)))
-            if matches!(
-                e.code,
-                ReadOnly | DatabaseBusy | DatabaseLocked | CannotOpen
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(Error::Io(e)) if e.kind() == ErrorKind::PermissionDenied => Ok(None),
-        Err(e) => Err(e),
-    }
 }
 
 fn connect(path: &Path) -> Result<Connection> {
@@ -1708,6 +1718,25 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn vault_keys_survive_their_byte_form() {
+        let (_dir, _path, vault) = new_vault();
+        let full = vault.keys();
+        let bytes = full.to_bytes();
+        assert_eq!(bytes.len(), 64);
+        let back = VaultKeys::from_bytes(&bytes).unwrap();
+        assert!(vault.opened_by(&back));
+        assert_eq!(*back.sensitive.unwrap(), *full.sensitive.unwrap());
+
+        let main = VaultKeys::main_only(&full.main).to_bytes();
+        assert_eq!(main.len(), 32);
+        assert!(VaultKeys::from_bytes(&main).unwrap().sensitive.is_none());
+
+        for len in [0, 31, 33, 63, 65] {
+            assert!(VaultKeys::from_bytes(&vec![0; len]).is_none(), "{len}");
+        }
+    }
+
+    #[test]
     fn open_with_keys_holds_the_sensitive_key_only_if_given_it() {
         let (_dir, path, mut vault) = new_vault();
         vault.put("cards/visa", &visa(), false).unwrap();
@@ -1984,29 +2013,6 @@ pub(super) mod tests {
         assert_eq!(back.notes, "rotate every 90 days");
         assert_eq!(back.labeled("scope").unwrap().value, "read-only");
         assert_eq!(value(&vault, "api/key"), b"tok");
-    }
-
-    /// Rewrite the header exactly as v0.1–v0.5 wrote it.
-    #[test]
-    fn only_read_only_and_busy_errors_are_tolerated() {
-        use rusqlite::ffi;
-        let failure = |code| {
-            Err::<(), _>(Error::Database(rusqlite::Error::SqliteFailure(
-                ffi::Error::new(code),
-                None,
-            )))
-        };
-        for code in [ffi::SQLITE_READONLY, ffi::SQLITE_BUSY, ffi::SQLITE_LOCKED] {
-            assert!(
-                matches!(tolerate_unwritable(failure(code)), Ok(None)),
-                "{code}"
-            );
-        }
-        for code in [ffi::SQLITE_CORRUPT, ffi::SQLITE_FULL, ffi::SQLITE_IOERR] {
-            assert!(tolerate_unwritable(failure(code)).is_err(), "{code}");
-        }
-        assert!(tolerate_unwritable(Err::<(), _>(Error::Decrypt)).is_err());
-        assert!(matches!(tolerate_unwritable(Ok(5)), Ok(Some(5))));
     }
 
     #[test]

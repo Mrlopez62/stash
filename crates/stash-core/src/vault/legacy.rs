@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 use super::{
     FORMAT_VERSION, Keys, Vault, bump_mac, copy_private, decode_item, insert_row, meta,
-    sibling_path, strengthen_target, tolerate_unwritable, write_header,
+    sibling_path, strengthen_target, write_header,
 };
 use crate::crypto::{self, SecretKey};
 use crate::{Error, Result};
@@ -143,6 +143,25 @@ fn upgrade(
             let _ = fs::remove_file(&backup);
             Err(e)
         }
+    }
+}
+
+/// `Ok(None)` if the write failed only because the vault is read-only or
+/// another process holds it; other errors pass through.
+fn tolerate_unwritable<T>(result: Result<T>) -> Result<Option<T>> {
+    use rusqlite::ErrorCode::{CannotOpen, DatabaseBusy, DatabaseLocked, ReadOnly};
+    match result {
+        Ok(v) => Ok(Some(v)),
+        Err(Error::Database(rusqlite::Error::SqliteFailure(e, _)))
+            if matches!(
+                e.code,
+                ReadOnly | DatabaseBusy | DatabaseLocked | CannotOpen
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(Error::Io(e)) if e.kind() == ErrorKind::PermissionDenied => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -372,5 +391,27 @@ mod tests {
         drop(b);
         let after = Vault::open(&path, b"correct horse").unwrap();
         assert_eq!(value(&after, "added-by-b"), b"keep me");
+    }
+
+    #[test]
+    fn only_read_only_and_busy_errors_are_tolerated() {
+        use rusqlite::ffi;
+        let failure = |code| {
+            Err::<(), _>(Error::Database(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(code),
+                None,
+            )))
+        };
+        for code in [ffi::SQLITE_READONLY, ffi::SQLITE_BUSY, ffi::SQLITE_LOCKED] {
+            assert!(
+                matches!(tolerate_unwritable(failure(code)), Ok(None)),
+                "{code}"
+            );
+        }
+        for code in [ffi::SQLITE_CORRUPT, ffi::SQLITE_FULL, ffi::SQLITE_IOERR] {
+            assert!(tolerate_unwritable(failure(code)).is_err(), "{code}");
+        }
+        assert!(tolerate_unwritable(Err::<(), _>(Error::Decrypt)).is_err());
+        assert!(matches!(tolerate_unwritable(Ok(5)), Ok(Some(5))));
     }
 }
