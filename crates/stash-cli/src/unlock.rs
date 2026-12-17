@@ -250,7 +250,7 @@ impl<P: Prompt> Guard<P> {
         match &mut self.unlocked {
             None => {
                 let vault = Vault::open(&self.path, password)?;
-                crate::after_password_unlock(&self.path, &vault);
+                crate::key_change::opened(&self.path, &vault);
                 self.adopt(vault);
             }
             Some((vault, _)) => {
@@ -311,7 +311,7 @@ impl<P: Prompt> Guard<P> {
         let (vault, approved) = match &self.policy.password {
             Password::Unlocks(password) | Password::Approves(password) => {
                 let vault = Vault::open(&self.path, password.as_bytes())?;
-                crate::after_password_unlock(&self.path, &vault);
+                crate::key_change::opened(&self.path, &vault);
                 let approves = matches!(self.policy.password, Password::Approves(_));
                 (vault, approves)
             }

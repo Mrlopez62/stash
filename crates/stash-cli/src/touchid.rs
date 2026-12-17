@@ -261,7 +261,7 @@ pub fn confirm(helper: &Path, reason: &str) -> Result<(), UnlockError> {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use tempfile::TempDir;
@@ -274,7 +274,7 @@ mod tests {
     /// A stand-in for the Swift helper: unwraps any blob to fixed keys,
     /// wraps to `stash-touchid-v<version>:` plus the keys it was given, and
     /// logs each call.
-    fn fake_helper(dir: &TempDir, hybrid: bool) -> PathBuf {
+    pub(crate) fn fake_helper(dir: &TempDir, hybrid: bool) -> PathBuf {
         let path = dir.path().join("stash-touchid");
         let script = format!(
             "#!/bin/sh\n\
@@ -294,7 +294,7 @@ mod tests {
         path
     }
 
-    fn calls(dir: &TempDir) -> Vec<String> {
+    pub(crate) fn calls(dir: &TempDir) -> Vec<String> {
         fs::read_to_string(dir.path().join("calls"))
             .unwrap_or_default()
             .lines()
