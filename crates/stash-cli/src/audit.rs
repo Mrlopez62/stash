@@ -48,6 +48,104 @@ pub struct Event {
     pub detail: Option<String>,
 }
 
+/// How a request ended, as the log words it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Approved,
+    /// The user said no.
+    Denied,
+    /// stash said no: outside `--allow`, the wrong site, or paused after a
+    /// declined prompt.
+    Blocked,
+    Error,
+}
+
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Approved => "approved",
+            Outcome::Denied => "denied",
+            Outcome::Blocked => "blocked",
+            Outcome::Error => "error",
+        }
+    }
+}
+
+/// An error a request can end in: which outcome it is, and why, as the log
+/// records it.
+pub trait Refusal {
+    fn outcome(&self) -> Outcome;
+    fn reason(&self) -> String;
+}
+
+/// A request from another program, recorded once it ends with
+/// [`Request::finish`].
+#[derive(Debug, Clone)]
+pub struct Request {
+    client: String,
+    tool: String,
+    pub secrets: Vec<String>,
+    pub command: Option<String>,
+    pub exit_code: Option<i32>,
+    /// What was asked: `fill on github.com`. A refusal's reason follows it.
+    pub detail: Option<String>,
+}
+
+impl Request {
+    pub fn new(client: impl Into<String>, tool: impl Into<String>) -> Self {
+        Self {
+            client: client.into(),
+            tool: tool.into(),
+            secrets: Vec::new(),
+            command: None,
+            exit_code: None,
+            detail: None,
+        }
+    }
+
+    pub fn secrets(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.secrets = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    /// Record how the request ended. A log that can't be written is
+    /// reported on stderr; the request's own result stands.
+    pub fn finish<T, E: Refusal>(self, log: &Log, result: &Result<T, E>) {
+        let event = self.event(result.as_ref().err().map(|e| (e.outcome(), e.reason())));
+        if let Err(e) = record(log, &event) {
+            eprintln!("stash: could not write the audit log: {e:#}");
+        }
+    }
+
+    fn event(self, refused: Option<(Outcome, String)>) -> Event {
+        let (outcome, detail) = match refused {
+            None => (Outcome::Approved, self.detail),
+            Some((outcome, why)) => (
+                outcome,
+                Some(match self.detail {
+                    Some(what) => format!("{what}: {why}"),
+                    None => why,
+                }),
+            ),
+        };
+        Event {
+            time: now_rfc3339(),
+            client: self.client,
+            tool: self.tool,
+            secrets: self.secrets,
+            command: self.command,
+            outcome: outcome.as_str().into(),
+            exit_code: self.exit_code,
+            detail,
+        }
+    }
+}
+
 /// One line of the file.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
@@ -341,6 +439,76 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// A refusal as a test says it.
+    struct Said(Outcome, &'static str);
+
+    impl Refusal for Said {
+        fn outcome(&self) -> Outcome {
+            self.0
+        }
+        fn reason(&self) -> String {
+            self.1.into()
+        }
+    }
+
+    #[test]
+    fn a_request_is_recorded_with_how_it_ended() {
+        let dir = TempDir::new().unwrap();
+        let vault = vault(&dir);
+        let log = path_for(vault.path());
+        let fill = || {
+            Request::new("Safari", "autofill")
+                .secrets(["github"])
+                .detail("fill on github.com")
+        };
+        fill().finish(&log, &Ok::<_, Said>(()));
+        fill().finish(&log, &Err::<(), _>(Said(Outcome::Denied, "cancelled")));
+        let mut run = Request::new("claude-code", "run_with_secrets");
+        run.command = Some("deploy".into());
+        run.exit_code = Some(1);
+        run.finish(
+            &log,
+            &Err::<(), _>(Said(Outcome::Blocked, "outside --allow")),
+        );
+        Request::new("ssh", "ssh-sign").finish(&log, &Err::<(), _>(Said(Outcome::Error, "boom")));
+
+        let events = read(&log, &vault.audit_secret().unwrap(), 10)
+            .unwrap()
+            .events;
+        let seen: Vec<_> = events
+            .iter()
+            .map(|e| (e.outcome.as_str(), e.detail.as_deref()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("approved", Some("fill on github.com")),
+                ("denied", Some("fill on github.com: cancelled")),
+                ("blocked", Some("outside --allow")),
+                ("error", Some("boom")),
+            ]
+        );
+        assert_eq!(
+            (events[0].client.as_str(), events[0].tool.as_str()),
+            ("Safari", "autofill")
+        );
+        assert_eq!(events[0].secrets, ["github"]);
+        assert_eq!(
+            (events[2].command.as_deref(), events[2].exit_code),
+            (Some("deploy"), Some(1))
+        );
+        assert!(!events[0].time.is_empty());
+    }
+
+    #[test]
+    fn a_log_that_cant_be_written_leaves_the_request_alone() {
+        let dir = TempDir::new().unwrap();
+        let log = path_for(&dir.path().join("missing/vault.db"));
+        let result = Err::<(), _>(Said(Outcome::Denied, "cancelled"));
+        Request::new("Safari", "autofill").finish(&log, &result);
+        assert!(!log.file().exists());
     }
 
     #[test]
