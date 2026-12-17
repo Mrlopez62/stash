@@ -414,7 +414,7 @@ mod tests {
         let path = dir.path().join("vault.db");
         let mut vault = Vault::create(
             &path,
-            b"pw",
+            b"password",
             KdfParams {
                 m_cost_kib: 8,
                 t_cost: 1,
@@ -494,7 +494,7 @@ mod tests {
         prompt.decline(true);
         let reply = agent.respond(&sign_request(&pair.public_blob(), b"data"), "evil");
         assert_eq!(reply, vec![FAILURE]);
-        let vault = Vault::open(&dir.path().join("vault.db"), b"pw").unwrap();
+        let vault = Vault::open(&dir.path().join("vault.db"), b"password").unwrap();
         let secret = vault.audit_secret().unwrap();
         let log = audit::read(&audit::path_for(vault.path()), &secret, 10).unwrap();
         let last = log.events.last().unwrap();
@@ -605,7 +605,7 @@ mod tests {
         let (_dir, path, _pair, prompt) = setup();
         let mut agent = agent(path.clone(), Duration::from_secs(60), &prompt);
         agent.respond(&[REQUEST_IDENTITIES], "ssh");
-        let mut vault = Vault::open(&path, b"pw").unwrap();
+        let mut vault = Vault::open(&path, b"password").unwrap();
         let fresh = KeyPair::generate("new").unwrap();
         vault.put("ssh/new", &Item::ssh_key(&fresh), false).unwrap();
         let reply = agent.respond(&[REQUEST_IDENTITIES], "ssh");

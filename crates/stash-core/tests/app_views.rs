@@ -26,7 +26,7 @@ fn views() -> Value {
         t_cost: 1,
         p_cost: 1,
     };
-    let mut v = Vault::create(&dir.path().join("vault.db"), b"pw", params).unwrap();
+    let mut v = Vault::create(&dir.path().join("vault.db"), b"password", params).unwrap();
     add(
         &mut v,
         "logins/github",

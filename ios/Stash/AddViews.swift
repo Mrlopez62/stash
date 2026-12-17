@@ -11,7 +11,7 @@ struct CreateVaultView: View {
     @State private var password = ""
     @State private var confirm = ""
 
-    private static let minimumLength = 8
+    private static let minimumLength = VaultCore.minPasswordLength
 
     private var problem: String? {
         if !password.isEmpty, password.count < Self.minimumLength {

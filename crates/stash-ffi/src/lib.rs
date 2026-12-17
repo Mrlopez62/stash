@@ -77,9 +77,6 @@ pub unsafe extern "C" fn stash_check_vault(path: *const c_char, error: *mut *mut
     }
 }
 
-/// The shortest password a new vault accepts, as on the Mac.
-const MIN_PASSWORD_LEN: usize = 8;
-
 /// Create a new, empty vault with this password, and open it.
 ///
 /// # Safety
@@ -101,15 +98,6 @@ pub unsafe extern "C" fn stash_create(
     }
     // SAFETY: the caller guarantees `len` readable bytes.
     let password = unsafe { std::slice::from_raw_parts(password, len) };
-    let long_enough =
-        std::str::from_utf8(password).is_ok_and(|p| p.chars().count() >= MIN_PASSWORD_LEN);
-    if !long_enough {
-        set_error(
-            error,
-            format!("The password must be at least {MIN_PASSWORD_LEN} characters."),
-        );
-        return ptr::null_mut();
-    }
     match Vault::create(Path::new(path), password, KdfParams::default()) {
         Ok(vault) => boxed(vault),
         Err(e) => {
@@ -271,6 +259,12 @@ pub unsafe extern "C" fn stash_check_otp(value: *const c_char, error: *mut *mut 
             false
         }
     }
+}
+
+/// The shortest master password a new vault accepts, in characters.
+#[unsafe(no_mangle)]
+pub extern "C" fn stash_min_password_length() -> usize {
+    stash_core::MIN_PASSWORD_LEN
 }
 
 /// A new random password of letters and digits, and symbols if asked for (some
@@ -791,6 +785,7 @@ mod tests {
         assert!(unsafe { stash_otp(v, name.as_ptr(), &mut error) }.is_null());
         assert!(take(error).ends_with("has no 2FA"));
 
+        assert_eq!(stash_min_password_length(), stash_core::MIN_PASSWORD_LEN);
         let generated = take(stash_generate_password(24, true, ptr::null_mut()));
         assert_eq!(generated.chars().count(), 24);
         let plain = take(stash_generate_password(16, false, ptr::null_mut()));

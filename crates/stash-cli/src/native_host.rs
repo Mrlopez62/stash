@@ -941,7 +941,7 @@ mod tests {
             t_cost: 1,
             p_cost: 1,
         };
-        let mut vault = Vault::create(&path, b"pw", fast).unwrap();
+        let mut vault = Vault::create(&path, b"password", fast).unwrap();
         // For `audit_text`: reopening by key skips the full-strength KDF.
         std::fs::write(dir.path().join("test-key"), vault.keys().main.as_ref()).unwrap();
         let mut github = Item::login(Some("octocat"), "hunter2!", Some("https://github.com"));

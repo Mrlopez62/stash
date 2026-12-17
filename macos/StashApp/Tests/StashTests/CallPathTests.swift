@@ -32,7 +32,8 @@ final class ScriptedBackend: VaultBackend {
 
     func status() async throws -> VaultStatus {
         .init(version: "test", vaultPath: "/tmp/vault.db", vaultExists: true, locked: false,
-              touchIdAvailable: false, touchIdEnabled: false, needsUpgrade: false)
+              touchIdAvailable: false, touchIdEnabled: false, needsUpgrade: false,
+              minPasswordLength: 8)
     }
     func createVault(password: String) async throws { try answer("create_vault") }
     func unlock(password: String) async throws { try answer("unlock") }

@@ -426,7 +426,6 @@ enum TouchIdAction {
 /// Read from the environment instead of prompting. Meant for scripts and CI:
 /// anything that can read your environment can read this password.
 pub(crate) const PASSWORD_ENV: &str = "STASH_PASSWORD";
-pub(crate) const MIN_PASSWORD_LEN: usize = 8;
 /// Seconds an unlocked session lasts without use. `0` turns sessions off.
 const SESSION_TIMEOUT_ENV: &str = "STASH_SESSION_TIMEOUT";
 const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -901,9 +900,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     first
                 }
             };
-            if new.chars().count() < MIN_PASSWORD_LEN {
-                bail!("master password must be at least {MIN_PASSWORD_LEN} characters");
-            }
+            stash_core::check_new_password(new.as_bytes())?;
             key_change::replace(&path, &mut vault, password.as_bytes(), Some(new.as_bytes()))?;
             eprintln!("Changed the master password and replaced the vault's keys.");
             eprintln!("Old backups of the vault still open with the password they were made with.");
@@ -1264,9 +1261,7 @@ fn new_password() -> Result<Zeroizing<String>> {
             first
         }
     };
-    if password.chars().count() < MIN_PASSWORD_LEN {
-        bail!("master password must be at least {MIN_PASSWORD_LEN} characters");
-    }
+    stash_core::check_new_password(password.as_bytes())?;
     Ok(password)
 }
 

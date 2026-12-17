@@ -544,7 +544,7 @@ pub mod testing {
                     sensitive: Some(Zeroizing::new([7; 32])),
                 });
             }
-            let password = password.unwrap_or_else(|| "pw".into());
+            let password = password.unwrap_or_else(|| "password".into());
             let full = Vault::open(vault, password.as_bytes())?;
             Ok(full.keys())
         }
@@ -584,7 +584,7 @@ mod tests {
             t_cost: 1,
             p_cost: 1,
         };
-        let mut vault = Vault::create(&path, b"pw", fast).unwrap();
+        let mut vault = Vault::create(&path, b"password", fast).unwrap();
         vault.put("token", &Item::secret("x"), false).unwrap();
         (dir, path)
     }
@@ -700,7 +700,7 @@ mod tests {
     #[test]
     fn a_password_unlocks_but_approvals_still_prompt() {
         let (_dir, mut g, prompt) = guard(Policy {
-            password: Password::Unlocks(Zeroizing::new("pw".into())),
+            password: Password::Unlocks(Zeroizing::new("password".into())),
             ..touch_id(false)
         });
         drop(g.open("list", Needs::default()).unwrap());
@@ -712,7 +712,7 @@ mod tests {
     #[test]
     fn a_password_that_approves_never_prompts() {
         let (_dir, mut g, prompt) = guard(Policy {
-            password: Password::Approves(Zeroizing::new("pw".into())),
+            password: Password::Approves(Zeroizing::new("password".into())),
             ..touch_id(false)
         });
         assert!(g.open("sign", SENSITIVE).unwrap().has_sensitive());
@@ -735,7 +735,7 @@ mod tests {
             detail: None,
         };
         audit::record(g.audit_log(), &event).unwrap();
-        let vault = Vault::open(g.path(), b"pw").unwrap();
+        let vault = Vault::open(g.path(), b"password").unwrap();
         let log = audit::read(g.audit_log(), &vault.audit_secret().unwrap(), 10).unwrap();
         assert_eq!(log.events.len(), 1);
     }
@@ -789,14 +789,14 @@ mod tests {
             g.open_with_password(b"wrong", Needs::default()).err(),
             Some(Refusal::WrongPassword)
         );
-        drop(g.open_with_password(b"pw", Needs::default()).unwrap());
+        drop(g.open_with_password(b"password", Needs::default()).unwrap());
         assert!(!g.current().unwrap().has_sensitive());
         assert_eq!(
             g.open_with_password(b"wrong", SENSITIVE).err(),
             Some(Refusal::WrongPassword)
         );
         assert!(
-            g.open_with_password(b"pw", SENSITIVE)
+            g.open_with_password(b"password", SENSITIVE)
                 .unwrap()
                 .has_sensitive()
         );
@@ -806,7 +806,7 @@ mod tests {
     #[test]
     fn an_adopted_vault_is_unlocked_without_its_sensitive_key() {
         let (dir, mut g, prompt) = guard(touch_id(false));
-        let fresh = Vault::open(&dir.path().join("vault.db"), b"pw").unwrap();
+        let fresh = Vault::open(&dir.path().join("vault.db"), b"password").unwrap();
         g.adopt(fresh);
         assert!(!g.current().unwrap().has_sensitive());
         assert!(prompt.reasons().is_empty());

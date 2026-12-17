@@ -200,6 +200,22 @@ struct Unwrapped {
     params: KdfParams,
 }
 
+/// The shortest master password a vault accepts, in characters. Every
+/// new vault and every new password is held to it.
+pub const MIN_PASSWORD_LEN: usize = 8;
+
+/// Refuse a new master password shorter than [`MIN_PASSWORD_LEN`]
+/// characters (or that isn't UTF-8). Existing passwords still open.
+pub fn check_new_password(password: &[u8]) -> Result<()> {
+    let long_enough =
+        std::str::from_utf8(password).is_ok_and(|p| p.chars().count() >= MIN_PASSWORD_LEN);
+    if long_enough {
+        Ok(())
+    } else {
+        Err(Error::PasswordTooShort)
+    }
+}
+
 /// The vault's keys, as they leave it (for Touch ID, Face ID or a
 /// session) and come back. `sensitive` is there only if the unlock held
 /// it; a session is only ever given `main`.
@@ -250,9 +266,11 @@ impl VaultKeys {
 impl Vault {
     /// Create a new, empty vault at `path`, protected by `password`.
     ///
-    /// Fails with [`Error::VaultExists`] if a file is already there. On Unix the
+    /// Fails with [`Error::PasswordTooShort`] under [`MIN_PASSWORD_LEN`]
+    /// characters, and [`Error::VaultExists`] if a file is already there. On Unix the
     /// file is created with mode `0600` and missing parent directories `0700`.
     pub fn create(path: &Path, password: &[u8], params: KdfParams) -> Result<Self> {
+        check_new_password(password)?;
         check_kdf(params)?;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             create_private_dir(parent)?;
@@ -804,10 +822,14 @@ impl Vault {
     /// Replace both keys with new random ones and re-encrypt every item
     /// (and change the master password, if `new_password` is given). An
     /// old copy of the vault, and the old password, then open nothing new.
-    /// Needs the current master password.
+    /// Needs the current master password; a new one must be at least
+    /// [`MIN_PASSWORD_LEN`] characters.
     pub fn rekey(&mut self, password: &[u8], new_password: Option<&[u8]>) -> Result<()> {
         if !self.is_current() {
             return Err(self.upgrade_error());
+        }
+        if let Some(new) = new_password {
+            check_new_password(new)?;
         }
         self.unlock_sensitive(password)?;
         let main = crypto::random_key()?;
@@ -1627,10 +1649,36 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn new_master_passwords_must_be_long_enough() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("short.db");
+        // Seven characters is too short, even as multi-byte UTF-8.
+        for short in [
+            "1234567".as_bytes(),
+            "ééééééé".as_bytes(),
+            b"\xff\xfe12345678",
+        ] {
+            assert!(matches!(
+                Vault::create(&path, short, FAST),
+                Err(Error::PasswordTooShort)
+            ));
+        }
+        assert!(!path.exists());
+        let mut vault = Vault::create(&path, b"12345678", FAST).unwrap();
+        assert!(matches!(
+            vault.rekey(b"12345678", Some(b"short")),
+            Err(Error::PasswordTooShort)
+        ));
+        // The old password still opens it.
+        drop(vault);
+        Vault::open(&path, b"12345678").unwrap();
+    }
+
+    #[test]
     fn create_refuses_to_overwrite_and_open_requires_vault() {
         let (dir, path, _vault) = new_vault();
         assert!(matches!(
-            Vault::create(&path, b"x", FAST),
+            Vault::create(&path, b"correct horse", FAST),
             Err(Error::VaultExists(_))
         ));
         let missing = dir.path().join("missing.db");
@@ -2337,7 +2385,7 @@ pub(super) mod tests {
         assert!(
             Vault::create(
                 &path.with_file_name("x.db"),
-                b"pw",
+                b"correct horse",
                 KdfParams {
                     m_cost_kib: 1,
                     t_cost: 1,

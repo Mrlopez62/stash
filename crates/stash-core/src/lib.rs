@@ -26,7 +26,10 @@ pub use error::Error;
 pub use item::{Field, FieldKind, Item, Kind};
 pub use name::{slug, validate_name};
 pub use new_item::NewItem;
-pub use vault::{AuditPublicKey, Listing, Vault, VaultKeys, audit_hybrid_seed};
+pub use vault::{
+    AuditPublicKey, Listing, MIN_PASSWORD_LEN, Vault, VaultKeys, audit_hybrid_seed,
+    check_new_password,
+};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
