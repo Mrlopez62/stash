@@ -202,6 +202,24 @@ struct Unwrapped {
     params: KdfParams,
 }
 
+/// The vault's keys, as they leave it (for Touch ID, Face ID or a
+/// session) and come back. `sensitive` is there only if the unlock held
+/// it; a session is only ever given `main`.
+pub struct VaultKeys {
+    pub main: SecretKey,
+    pub sensitive: Option<SecretKey>,
+}
+
+impl VaultKeys {
+    /// The main key alone, as a session holds it.
+    pub fn main_only(main: &[u8; crypto::KEY_LEN]) -> Self {
+        Self {
+            main: Zeroizing::new(*main),
+            sensitive: None,
+        }
+    }
+}
+
 /// The public half of a vault's audit key, which the audit log is sealed
 /// to.
 ///
@@ -377,14 +395,14 @@ impl Vault {
         Ok(vault)
     }
 
-    /// Open an existing vault with its main key, as handed back by Touch ID
-    /// or the session agent. Fails with [`Error::WrongKey`] if the key
-    /// doesn't belong to this vault. This unlock can't read sensitive items
-    /// until [`Vault::unlock_sensitive_with_key`] or
-    /// [`Vault::unlock_sensitive`].
-    pub fn open_with_key(path: &Path, key: &[u8; crypto::KEY_LEN]) -> Result<Self> {
+    /// Open an existing vault with its keys, as handed back by Touch ID,
+    /// Face ID or the session agent. Fails with [`Error::WrongKey`] if a
+    /// key doesn't belong to this vault. Without the sensitive key, this
+    /// unlock can't read sensitive items until
+    /// [`Vault::unlock_sensitive_with_key`] or [`Vault::unlock_sensitive`].
+    pub fn open_with_keys(path: &Path, given: &VaultKeys) -> Result<Self> {
         let (conn, version) = connect_existing(path)?;
-        let keys = Keys::new(Zeroizing::new(*key), version);
+        let keys = Keys::new(Zeroizing::new(*given.main), version);
         {
             let snapshot = conn.unchecked_transaction()?;
             verify_key_check(&snapshot, &keys)?;
@@ -393,7 +411,10 @@ impl Vault {
             }
             snapshot.commit()?;
         }
-        let vault = Self::from_parts(conn, keys, None, path, version);
+        let mut vault = Self::from_parts(conn, keys, None, path, version);
+        if let Some(sensitive) = &given.sensitive {
+            vault.unlock_sensitive_with_key(sensitive)?;
+        }
         vault.publish_audit_key();
         Ok(vault)
     }
@@ -535,16 +556,20 @@ impl Vault {
         &self.path
     }
 
-    /// The main key, for handing to Touch ID enrollment or the session
-    /// agent. Treat it like the master password.
-    pub fn key(&self) -> &[u8; crypto::KEY_LEN] {
-        &self.keys.main
+    /// A copy of the keys this unlock holds, for Touch ID or Face ID to
+    /// wrap, or (`main` alone) for a session. Treat them like the master
+    /// password.
+    pub fn keys(&self) -> VaultKeys {
+        VaultKeys {
+            main: self.keys.main.clone(),
+            sensitive: self.sensitive.clone(),
+        }
     }
 
-    /// The sensitive key, if this unlock holds it (for Touch ID
-    /// enrollment). Never give it to a session.
-    pub fn sensitive_key(&self) -> Option<&[u8; crypto::KEY_LEN]> {
-        self.sensitive.as_deref()
+    /// Whether `keys` hold this vault's main key (compared in constant
+    /// time): a prompt's answer is this vault's, not an older copy's.
+    pub fn opened_by(&self, keys: &VaultKeys) -> bool {
+        crypto::ct_eq(keys.main.as_ref(), self.keys.main.as_ref())
     }
 
     /// Whether sensitive items can be read or written right now.
@@ -898,8 +923,7 @@ impl Vault {
         // Prove it: reopen with the new keys and decrypt everything. Only
         // then does the safety copy go (best effort).
         let check = (|| {
-            let mut fresh = Vault::open_with_key(&self.path, &self.keys.main)?;
-            fresh.unlock_sensitive_with_key(self.sensitive.as_ref().expect("just set"))?;
+            let fresh = Vault::open_with_keys(&self.path, &self.keys())?;
             fresh.all_full().map(|_| ())
         })();
         match check {
@@ -1682,7 +1706,8 @@ mod tests {
             [[7u8; 32].as_slice()],
         )
         .unwrap();
-        let reopened = Vault::open_with_key(&path, vault.key()).unwrap();
+        let reopened =
+            Vault::open_with_keys(&path, &VaultKeys::main_only(&vault.keys().main)).unwrap();
         assert_eq!(Vault::audit_public_key(&path).unwrap(), Some(public));
 
         assert_eq!(
@@ -1716,7 +1741,7 @@ mod tests {
                 hybrid: None
             })
         );
-        drop(Vault::open_with_key(&path, vault.key()).unwrap());
+        drop(Vault::open_with_keys(&path, &VaultKeys::main_only(&vault.keys().main)).unwrap());
         assert_eq!(
             Vault::audit_public_key(&path).unwrap(),
             Some(public.clone())
@@ -1737,7 +1762,7 @@ mod tests {
             })
         );
         // A truncated hybrid key isn't used either.
-        drop(Vault::open_with_key(&path, vault.key()).unwrap());
+        drop(Vault::open_with_keys(&path, &VaultKeys::main_only(&vault.keys().main)).unwrap());
         conn.execute(
             "UPDATE meta SET value = substr(value, 1, 100) WHERE key = 'audit_hybrid_key'",
             [],
@@ -1902,19 +1927,49 @@ mod tests {
     }
 
     #[test]
-    fn open_with_key_accepts_only_the_right_key() {
+    fn open_with_keys_accepts_only_the_right_keys() {
         let (_dir, path, mut vault) = new_vault();
         vault.add("k", b"v", false).unwrap();
-        let key = *vault.key();
+        let key = *vault.keys().main;
         drop(vault);
 
-        let vault = Vault::open_with_key(&path, &key).unwrap();
+        let vault = Vault::open_with_keys(&path, &VaultKeys::main_only(&key)).unwrap();
         assert_eq!(value(&vault, "k"), b"v");
         let wrong = [7u8; crypto::KEY_LEN];
         assert!(matches!(
-            Vault::open_with_key(&path, &wrong),
+            Vault::open_with_keys(&path, &VaultKeys::main_only(&wrong)),
             Err(Error::WrongKey)
         ));
+    }
+
+    #[test]
+    fn open_with_keys_holds_the_sensitive_key_only_if_given_it() {
+        let (_dir, path, mut vault) = new_vault();
+        vault.put("cards/visa", &visa(), false).unwrap();
+        let keys = vault.keys();
+        assert!(vault.opened_by(&keys));
+        drop(vault);
+
+        // The main key alone, as a session has it.
+        let session = Vault::open_with_keys(&path, &VaultKeys::main_only(&keys.main)).unwrap();
+        assert!(!session.has_sensitive());
+        assert!(session.keys().sensitive.is_none());
+
+        // Both, as Touch ID or Face ID hands them back.
+        let full = Vault::open_with_keys(&path, &keys).unwrap();
+        assert!(full.has_sensitive());
+        assert!(full.item("cards/visa").is_ok());
+
+        // A wrong sensitive key opens nothing.
+        let wrong = VaultKeys {
+            main: keys.main.clone(),
+            sensitive: Some(Zeroizing::new([7u8; crypto::KEY_LEN])),
+        };
+        assert!(matches!(
+            Vault::open_with_keys(&path, &wrong),
+            Err(Error::WrongKey)
+        ));
+        assert!(!full.opened_by(&VaultKeys::main_only(&[7u8; crypto::KEY_LEN])));
     }
 
     fn github_login() -> Item {
@@ -2225,9 +2280,9 @@ mod tests {
         })
         .unwrap();
         vault.put("banks/chase", &bank, false).unwrap();
-        let main = *vault.key();
+        let main = *vault.keys().main;
         drop(vault);
-        let session = Vault::open_with_key(&path, &main).unwrap();
+        let session = Vault::open_with_keys(&path, &VaultKeys::main_only(&main)).unwrap();
         let listing = &session.summaries().unwrap()[0];
         let summary = listing.summary.as_ref().unwrap();
         assert_eq!(
@@ -2311,12 +2366,12 @@ mod tests {
         let (_dir, path, mut vault) = new_vault();
         vault.put("cards/visa", &visa(), false).unwrap();
         vault.put("github", &github_login(), false).unwrap();
-        let main = *vault.key();
-        let sensitive = *vault.sensitive_key().unwrap();
+        let main = *vault.keys().main;
+        let sensitive = *vault.keys().sensitive.unwrap();
         drop(vault);
 
         // What a session holds: everything but sensitive values.
-        let mut session = Vault::open_with_key(&path, &main).unwrap();
+        let mut session = Vault::open_with_keys(&path, &VaultKeys::main_only(&main)).unwrap();
         assert!(!session.has_sensitive());
         assert_eq!(
             session
@@ -2434,7 +2489,7 @@ mod tests {
         let mut vault = Vault::open(&path, b"correct horse").unwrap();
         vault.add("api/token", b"rotated", true).unwrap();
         vault.remove("cards/visa").unwrap();
-        let main = *vault.key();
+        let main = *vault.keys().main;
         drop(vault);
 
         let tamper = |sql: &str| {
@@ -2465,12 +2520,12 @@ mod tests {
                 copy.display()
             );
             assert!(matches!(
-                Vault::open_with_key(&copy, &main),
+                Vault::open_with_keys(&copy, &VaultKeys::main_only(&main)),
                 Err(Error::Tampered)
             ));
         }
         // The untouched vault opens.
-        assert!(Vault::open_with_key(&path, &main).is_ok());
+        assert!(Vault::open_with_keys(&path, &VaultKeys::main_only(&main)).is_ok());
     }
 
     #[test]
@@ -2610,7 +2665,7 @@ mod tests {
     fn old_vaults_read_with_their_key_but_change_only_after_upgrading() {
         let dir = TempDir::new().unwrap();
         let (path, old_key) = legacy_vault(&dir, 2);
-        let mut by_key = Vault::open_with_key(&path, &old_key).unwrap();
+        let mut by_key = Vault::open_with_keys(&path, &VaultKeys::main_only(&old_key)).unwrap();
         assert!(!by_key.is_current());
         assert_eq!(value(&by_key, "api/token"), b"ghp_legacy");
         assert_eq!(
@@ -2645,12 +2700,14 @@ mod tests {
                 dir.path().join(format!("v{version}.db.v{version}-backup"))
             );
             assert_eq!(value(&vault, "api/token"), b"ghp_legacy");
-            let main = *vault.key();
+            let main = *vault.keys().main;
             drop(vault);
 
             // The backup is the old vault, untouched, and private.
             assert_eq!(
-                Vault::open_with_key(&backup, &old_key).unwrap().version,
+                Vault::open_with_keys(&backup, &VaultKeys::main_only(&old_key))
+                    .unwrap()
+                    .version,
                 version
             );
             #[cfg(unix)]
@@ -2663,10 +2720,10 @@ mod tests {
             }
             // The upgraded vault has new keys: the old one no longer opens it.
             assert!(matches!(
-                Vault::open_with_key(&path, &old_key),
+                Vault::open_with_keys(&path, &VaultKeys::main_only(&old_key)),
                 Err(Error::WrongKey)
             ));
-            let session = Vault::open_with_key(&path, &main).unwrap();
+            let session = Vault::open_with_keys(&path, &VaultKeys::main_only(&main)).unwrap();
             assert_eq!(session.version, FORMAT_VERSION);
             if version >= 2 {
                 assert_eq!(
@@ -2724,8 +2781,8 @@ mod tests {
         let (dir, path, mut vault) = new_vault();
         vault.put("cards/visa", &visa(), false).unwrap();
         vault.add("api/token", b"t", false).unwrap();
-        let old_main = *vault.key();
-        let old_sensitive = *vault.sensitive_key().unwrap();
+        let old_main = *vault.keys().main;
+        let old_sensitive = *vault.keys().sensitive.unwrap();
         let old_copy = dir.path().join("old.db");
         fs::copy(&path, &old_copy).unwrap();
 
@@ -2736,8 +2793,8 @@ mod tests {
         vault
             .rekey(b"correct horse", Some(b"new password"))
             .unwrap();
-        assert_ne!(vault.key(), &old_main);
-        assert_ne!(vault.sensitive_key().unwrap(), &old_sensitive);
+        assert_ne!(*vault.keys().main, old_main);
+        assert_ne!(*vault.keys().sensitive.unwrap(), old_sensitive);
         assert_eq!(
             vault
                 .item("cards/visa")
@@ -2756,12 +2813,12 @@ mod tests {
         let vault = Vault::open(&path, b"new password").unwrap();
         assert_eq!(value(&vault, "api/token"), b"t");
         assert!(matches!(
-            Vault::open_with_key(&path, &old_main),
+            Vault::open_with_keys(&path, &VaultKeys::main_only(&old_main)),
             Err(Error::WrongKey)
         ));
         // The old copy, with the old password, can't read the new vault.
         let old = Vault::open(&old_copy, b"correct horse").unwrap();
-        assert_ne!(old.key(), vault.key());
+        assert_ne!(*old.keys().main, *vault.keys().main);
     }
 
     #[test]
@@ -2769,7 +2826,8 @@ mod tests {
         let (_dir, path, mut vault) = new_vault();
         vault.add("api/token", b"t", false).unwrap();
         // The Mac app, say, unlocked earlier with today's main key...
-        let mut stale = Vault::open_with_key(&path, vault.key()).unwrap();
+        let mut stale =
+            Vault::open_with_keys(&path, &VaultKeys::main_only(&vault.keys().main)).unwrap();
         // ...then `stash rekey` (or `passwd`) runs in a terminal.
         vault.rekey(b"correct horse", None).unwrap();
         // The app's next save is refused instead of corrupting the vault.

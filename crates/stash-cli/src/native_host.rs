@@ -943,7 +943,7 @@ mod tests {
         };
         let mut vault = Vault::create(&path, b"pw", fast).unwrap();
         // For `audit_text`: reopening by key skips the full-strength KDF.
-        std::fs::write(dir.path().join("test-key"), vault.key()).unwrap();
+        std::fs::write(dir.path().join("test-key"), vault.keys().main.as_ref()).unwrap();
         let mut github = Item::login(Some("octocat"), "hunter2!", Some("https://github.com"));
         github.set("one-time password", FieldKind::Otp, "JBSWY3DPEHPK3PXP");
         vault.put("github", &github, false).unwrap();
@@ -984,7 +984,11 @@ mod tests {
             .unwrap()
             .try_into()
             .unwrap();
-        let vault = Vault::open_with_key(&dir.path().join("vault.db"), &key).unwrap();
+        let vault = Vault::open_with_keys(
+            &dir.path().join("vault.db"),
+            &stash_core::VaultKeys::main_only(&key),
+        )
+        .unwrap();
         let log = audit::path_for(vault.path());
         let raw = std::fs::read_to_string(log.file()).unwrap();
         assert!(!raw.contains("outcome"), "the log isn't sealed: {raw}");

@@ -112,9 +112,7 @@ impl KeyHolders {
         if touchid::is_enrolled(path) {
             match &self.touch_id_helper {
                 Some(helper) => {
-                    if let Err(e) =
-                        touchid::enroll(helper, path, vault.key(), vault.sensitive_key())
-                    {
+                    if let Err(e) = touchid::enroll(helper, path, &vault.keys()) {
                         // Don't leave the old keys wrapped there.
                         let _ = touchid::disable(path);
                         eprintln!(
@@ -158,6 +156,7 @@ mod tests {
 
     use super::*;
     use crate::touchid::tests::{fake_helper, fake_wrapped};
+    use stash_core::VaultKeys;
 
     const PASSWORD: &[u8] = b"password";
 
@@ -214,7 +213,12 @@ mod tests {
             )
             .unwrap();
             let touch_id_helper = helper(&dir);
-            touchid::enroll(&fake_helper(&dir, true), &path, vault.key(), None).unwrap();
+            touchid::enroll(
+                &fake_helper(&dir, true),
+                &path,
+                &VaultKeys::main_only(&vault.keys().main),
+            )
+            .unwrap();
             audit::Request::new("test", "a-request")
                 .finish(&audit::path_for(&path), &Ok::<_, Never>(()));
             fs::write(trust::file_for(&path), "a-tag\n").unwrap();
@@ -241,7 +245,7 @@ mod tests {
 
         /// What Touch ID holds if it was given this vault's keys now.
         fn touch_id_for_these_keys(&self) -> String {
-            fake_wrapped(self.vault.key(), self.vault.sensitive_key())
+            fake_wrapped(&self.vault.keys())
         }
 
         fn audit_log_opens(&self) -> bool {

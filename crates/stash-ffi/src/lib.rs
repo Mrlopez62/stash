@@ -20,7 +20,7 @@ use std::ptr;
 
 use serde_json::json;
 use stash_core::otp::Totp;
-use stash_core::{Edit, FieldKind, KdfParams, NewItem, Vault, generate};
+use stash_core::{Edit, FieldKind, KdfParams, NewItem, Vault, VaultKeys, generate};
 use zeroize::{Zeroize, Zeroizing};
 
 /// An open vault (opaque to C).
@@ -379,13 +379,11 @@ pub unsafe extern "C" fn stash_open_keys(
     }
     // SAFETY: the caller guarantees 64 readable bytes.
     let keys = unsafe { std::slice::from_raw_parts(keys, 64) };
-    let main: Zeroizing<[u8; 32]> = Zeroizing::new(keys[..32].try_into().expect("32 bytes"));
-    let sensitive: Zeroizing<[u8; 32]> = Zeroizing::new(keys[32..].try_into().expect("32 bytes"));
-    let opened = Vault::open_with_key(Path::new(path), &main).and_then(|mut vault| {
-        vault.unlock_sensitive_with_key(&sensitive)?;
-        Ok(vault)
-    });
-    match opened {
+    let keys = VaultKeys {
+        main: Zeroizing::new(keys[..32].try_into().expect("32 bytes")),
+        sensitive: Some(Zeroizing::new(keys[32..].try_into().expect("32 bytes"))),
+    };
+    match Vault::open_with_keys(Path::new(path), &keys) {
         Ok(vault) => boxed(vault),
         Err(e) => {
             set_error(error, e.to_string());
@@ -405,13 +403,14 @@ pub unsafe extern "C" fn stash_copy_keys(vault: *const StashVault, out: *mut u8)
     let (Some(v), false) = (unsafe { vault.as_ref() }, out.is_null()) else {
         return false;
     };
-    let Some(sensitive) = v.vault.sensitive_key() else {
+    let keys = v.vault.keys();
+    let Some(sensitive) = &keys.sensitive else {
         return false;
     };
     // SAFETY: 64 writable bytes, per the contract.
     let out = unsafe { std::slice::from_raw_parts_mut(out, 64) };
-    out[..32].copy_from_slice(v.vault.key());
-    out[32..].copy_from_slice(sensitive);
+    out[..32].copy_from_slice(keys.main.as_ref());
+    out[32..].copy_from_slice(sensitive.as_ref());
     true
 }
 

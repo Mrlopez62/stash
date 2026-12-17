@@ -28,8 +28,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use stash_core::Vault;
-use stash_core::crypto::ct_eq;
+use stash_core::{Vault, VaultKeys};
 use zeroize::Zeroizing;
 
 use crate::{audit, touchid};
@@ -93,7 +92,7 @@ fn from_touch_id(e: touchid::UnlockError) -> Refusal {
 pub trait Prompt: Send {
     /// A prompt that, approved, recovers the vault's keys. `reason`
     /// finishes the sentence "stash-touchid is trying to …".
-    fn ask(&mut self, vault: &Path, reason: &str) -> Result<touchid::Keys, Refusal>;
+    fn ask(&mut self, vault: &Path, reason: &str) -> Result<VaultKeys, Refusal>;
     /// A prompt that only confirms the user is there and approves; it
     /// recovers nothing, so it works without Touch ID unlock set up.
     fn confirm(&mut self, reason: &str) -> Result<(), Refusal>;
@@ -107,7 +106,7 @@ fn helper() -> Result<PathBuf, Refusal> {
 }
 
 impl Prompt for TouchId {
-    fn ask(&mut self, vault: &Path, reason: &str) -> Result<touchid::Keys, Refusal> {
+    fn ask(&mut self, vault: &Path, reason: &str) -> Result<VaultKeys, Refusal> {
         if !touchid::is_enrolled(vault) {
             return Err(Refusal::NotSetUp);
         }
@@ -259,7 +258,7 @@ impl<P: Prompt> Guard<P> {
                     vault.unlock_sensitive(password)?;
                 } else {
                     let check = Vault::open(&self.path, password)?;
-                    if !ct_eq(check.key(), vault.key()) {
+                    if !vault.opened_by(&check.keys()) {
                         return Err(Refusal::WrongPassword);
                     }
                 }
@@ -350,10 +349,11 @@ pub fn touch_id_unlock(
     reason: &str,
 ) -> Result<Vault, Refusal> {
     let keys = prompt.ask(path, reason)?;
-    let mut vault = Vault::open_with_key(path, &keys.main).map_err(|e| match e {
-        stash_core::Error::WrongKey => Refusal::OutOfDate,
-        e => e.into(),
-    })?;
+    let mut vault =
+        Vault::open_with_keys(path, &VaultKeys::main_only(&keys.main)).map_err(|e| match e {
+            stash_core::Error::WrongKey => Refusal::OutOfDate,
+            e => e.into(),
+        })?;
     if keys.sensitive.is_some() && vault.is_current() {
         take_sensitive(&mut vault, &keys)?;
     }
@@ -370,7 +370,7 @@ pub fn approve(
     sensitive: bool,
 ) -> Result<(), Refusal> {
     let keys = prompt.ask(vault.path(), reason)?;
-    if !ct_eq(keys.main.as_ref(), vault.key()) {
+    if !vault.opened_by(&keys) {
         return Err(Refusal::OutOfDate);
     }
     if sensitive {
@@ -388,7 +388,7 @@ fn no_sensitive(vault: &Vault) -> Refusal {
     }
 }
 
-fn take_sensitive(vault: &mut Vault, keys: &touchid::Keys) -> Result<(), Refusal> {
+fn take_sensitive(vault: &mut Vault, keys: &VaultKeys) -> Result<(), Refusal> {
     let key = match &keys.sensitive {
         Some(key) if vault.is_current() => key,
         _ => return Err(no_sensitive(vault)),
@@ -529,24 +529,21 @@ pub mod testing {
     }
 
     impl Prompt for TestPrompt {
-        fn ask(&mut self, vault: &Path, reason: &str) -> Result<touchid::Keys, Refusal> {
+        fn ask(&mut self, vault: &Path, reason: &str) -> Result<VaultKeys, Refusal> {
             if self.0.lock().unwrap().not_set_up {
                 return Err(Refusal::NotSetUp);
             }
             self.confirm(reason)?;
             let password = self.0.lock().unwrap().password.clone();
             if self.0.lock().unwrap().stale {
-                return Ok(touchid::Keys {
+                return Ok(VaultKeys {
                     main: Zeroizing::new([7; 32]),
                     sensitive: Some(Zeroizing::new([7; 32])),
                 });
             }
             let password = password.unwrap_or_else(|| "pw".into());
             let full = Vault::open(vault, password.as_bytes())?;
-            Ok(touchid::Keys {
-                main: Zeroizing::new(*full.key()),
-                sensitive: full.sensitive_key().map(|k| Zeroizing::new(*k)),
-            })
+            Ok(full.keys())
         }
 
         fn confirm(&mut self, reason: &str) -> Result<(), Refusal> {
