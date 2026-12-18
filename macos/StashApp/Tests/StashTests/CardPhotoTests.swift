@@ -66,6 +66,29 @@ struct CardPhotoTests {
         #expect(ImageInput.image(at: web) == nil)
     }
 
+    /// A copied picture is read from its data or its file; a copied web
+    /// address (Copy Image Address) is never fetched.
+    @Test func thePasteboardGivesOnlyLocalPictures() throws {
+        let pasteboard = NSPasteboard(name: .init("stash-test-\(UUID())"))
+        defer { pasteboard.releaseGlobally() }
+
+        pasteboard.clearContents()
+        pasteboard.writeObjects([URL(string: "https://example.com/card.png")! as NSURL])
+        pasteboard.setString("https://example.com/card.png", forType: .string)
+        #expect(ImageInput.fromPasteboard(pasteboard) == nil)
+
+        pasteboard.clearContents()
+        pasteboard.setData(png(picture(["4242"])), forType: .png)
+        #expect(ImageInput.fromPasteboard(pasteboard) != nil)
+
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("stash-card-\(UUID()).png")
+        try png(picture(["4242"])).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        pasteboard.clearContents()
+        pasteboard.writeObjects([file as NSURL])
+        #expect(ImageInput.fromPasteboard(pasteboard) != nil)
+    }
+
     @Test func scanProblemsKeepTheirReason() {
         #expect(CardScanProblem(ImageInputError.nothingOnClipboard) == .picture(.nothingOnClipboard))
         #expect(CardScanProblem(CardScanProblem.noNumber) == .noNumber)

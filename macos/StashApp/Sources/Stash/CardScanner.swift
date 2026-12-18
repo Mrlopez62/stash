@@ -35,7 +35,7 @@ struct CardScanSheet: View {
                 Text("Scan Card").font(.plex(17, weight: .semibold)).foregroundStyle(Color.ink)
                 Spacer()
                 if access == .allowed, cameras.count > 1 {
-                    Picker("Camera", selection: $cameraID) {
+                    Picker("Camera", selection: Binding(get: { cameraID }, set: { cameraID = $0; problem = nil })) {
                         ForEach(cameras, id: \.uniqueID) { Text($0.localizedName).tag(Optional($0.uniqueID)) }
                     }
                     .labelsHidden()
@@ -52,17 +52,17 @@ struct CardScanSheet: View {
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
                             .stroke(Color.keyholeAmber, lineWidth: 3)
-                            .aspectRatio(85.6 / 53.98, contentMode: .fit)
+                            .aspectRatio(CardScanScreen.aspectRatio, contentMode: .fit)
                             .padding(36)
                     } else {
-                        unavailable("No camera found.")
+                        unavailable("No camera available.")
                     }
                 case .unknown:
                     ProgressView()
                 case .denied:
                     unavailable("Camera access is off. Allow stash in System Settings → Privacy & Security → Camera.", settings: true)
                 case .noCamera:
-                    unavailable("No camera found.")
+                    unavailable("No camera available.")
                 }
             }
             .frame(width: 520, height: 330)
@@ -75,7 +75,7 @@ struct CardScanSheet: View {
                 if let problem {
                     Label(problem.localizedDescription, systemImage: "exclamationmark.circle").foregroundStyle(Color.danger)
                 } else if tracker.number != nil {
-                    Text("Got the number. Hold still for the expiry and name.").foregroundStyle(Color.inkSecondary)
+                    Text(CardScanScreen.gotTheNumber).foregroundStyle(Color.inkSecondary)
                 } else {
                     Text(access == .allowed
                          ? "Hold the front of the card up to the camera, or paste or drop a photo of it."
@@ -105,10 +105,12 @@ struct CardScanSheet: View {
         .task {
             for await event in feed.events {
                 switch event {
-                case .lines(let lines):
-                    await read(lines)
+                case let .lines(lines, from):
+                    await read(lines, from: from)
                     feed.readNext()
-                case .cameraFailed:
+                case let .cameraFailed(stillUsing):
+                    // Back to the camera that's still on, saying why.
+                    cameraID = stillUsing
                     problem = .cameraFailed
                 }
             }
@@ -121,10 +123,7 @@ struct CardScanSheet: View {
             Task { await refresh() }
         }
         // Pictures from one camera don't count toward another.
-        .onChange(of: cameraID) {
-            tracker = CardScanTracker()
-            problem = nil
-        }
+        .onChange(of: cameraID) { tracker = CardScanTracker() }
         // The expiry and name get a moment once the number is trusted, even
         // if pictures stop coming.
         .task(id: tracker.number) {
@@ -164,18 +163,20 @@ struct CardScanSheet: View {
         }
     }
 
-    /// One camera picture's text: through the backend, then the tracker.
-    private func read(_ lines: [String]) async {
-        guard !done, let result = try? await model.scanCard(lines), !done else { return }
+    /// One picture's text from `camera`: through the backend, then the
+    /// tracker, if that's still the camera in use. A picture the backend
+    /// can't read is skipped: the next one comes a moment later.
+    private func read(_ lines: [String], from camera: String) async {
+        guard !done, camera == cameraID, let result = try? await model.scanCard(lines),
+              !done, camera == cameraID else { return }
         if let card = tracker.add(result, at: .now) { finish(card) }
     }
 
     private func readPhoto(_ scan: () async throws -> ScannedCard) async {
         problem = nil
-        do {
-            finish(try await scan())
-        } catch {
-            problem = CardScanProblem(error)
+        switch await CardScanProblem.reading(scan) {
+        case .success(let card): finish(card)
+        case .failure(let why): problem = why
         }
     }
 
@@ -242,22 +243,29 @@ private final class CardCameraNSView: NSView {
 
 /// The capture session, and the text of its pictures as `events`. The
 /// session is worked on `queue` only. One picture is read at a time: until
-/// the sheet calls `readNext()`, any that arrive are dropped unread.
+/// the sheet calls `readNext()`, any that arrive are dropped unread, so the
+/// stream never holds more than that picture and a failure.
 final class CardCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     enum Event: Sendable {
-        case lines([String])
-        case cameraFailed
+        /// A picture's text, and the camera (its unique ID) that took it.
+        case lines([String], from: String)
+        /// A camera couldn't be opened; this one, if any, is still on.
+        case cameraFailed(stillUsing: String?)
     }
 
     let session = AVCaptureSession()
     let events: AsyncStream<Event>
     private let send: AsyncStream<Event>.Continuation
     private let queue = DispatchQueue(label: "stash.card-camera")
+    /// The camera whose pictures come in, and the last one asked for.
     private var cameraID: String?
+    private var requestedID: String?
     private var busy = false
 
     override init() {
-        (events, send) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
+        // Unbounded: dropping an event could drop the picture the sheet
+        // must answer with readNext(), and no picture would be read again.
+        (events, send) = AsyncStream.makeStream()
         super.init()
         let output = AVCaptureVideoDataOutput()
         output.alwaysDiscardsLateVideoFrames = true
@@ -269,16 +277,18 @@ final class CardCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     /// can't be opened, the one in use stays on and the sheet is told.
     func start(with camera: AVCaptureDevice) {
         queue.async { [self] in
-            if cameraID != camera.uniqueID {
-                cameraID = camera.uniqueID
+            if requestedID != camera.uniqueID {
+                requestedID = camera.uniqueID
                 session.beginConfiguration()
                 let old = session.inputs
                 old.forEach(session.removeInput)
                 if let input = try? AVCaptureDeviceInput(device: camera), session.canAddInput(input) {
                     session.addInput(input)
+                    cameraID = camera.uniqueID
                 } else {
                     old.filter(session.canAddInput).forEach(session.addInput)
-                    send.yield(.cameraFailed)
+                    requestedID = cameraID
+                    send.yield(.cameraFailed(stillUsing: cameraID))
                 }
                 // Small embossed digits read better in a sharper picture.
                 if session.canSetSessionPreset(.hd1920x1080) { session.sessionPreset = .hd1920x1080 }
@@ -298,8 +308,8 @@ final class CardCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard !busy, let frame = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        guard !busy, let camera = cameraID, let frame = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         busy = true
-        send.yield(.lines(CardTextReader.lines(inFrame: frame)))
+        send.yield(.lines(CardTextReader.lines(inFrame: frame), from: camera))
     }
 }

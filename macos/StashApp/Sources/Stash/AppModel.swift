@@ -445,8 +445,9 @@ final class AppModel: ObservableObject {
 
     /// What the core reads in one picture's text. Not through `call`: a
     /// camera asks several times a second, and this needs no unlock, so
-    /// there's no spinner, prompt, or error banner. The scan sheet says when
-    /// it fails (CardScanProblem).
+    /// there's no spinner, prompt, or error banner. A photo that can't be
+    /// read says so (CardScanProblem); a camera picture that can't be is
+    /// skipped, since the next comes a moment later.
     func scanCard(_ lines: [String]) async throws -> ScannedCard {
         guard let backend else { throw CardScanProblem.couldNotRead }
         return try await backend.scanCard(lines: lines)

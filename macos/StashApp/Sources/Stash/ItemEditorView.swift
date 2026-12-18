@@ -292,10 +292,9 @@ struct ItemEditorView: View {
                 guard isNew else { return false }
                 Task {
                     cardPhotoProblem = nil
-                    do {
-                        draft.fill(from: try await model.scanCard(dropped: providers))
-                    } catch {
-                        cardPhotoProblem = CardScanProblem(error)
+                    switch await CardScanProblem.reading({ try await model.scanCard(dropped: providers) }) {
+                    case .success(let card): draft.fill(from: card)
+                    case .failure(let why): cardPhotoProblem = why
                     }
                 }
                 return true

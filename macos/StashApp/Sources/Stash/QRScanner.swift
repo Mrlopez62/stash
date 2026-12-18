@@ -115,18 +115,14 @@ enum QRScanner {
         return try setup(in: image)
     }
 
-    static func fromFile(_ url: URL) throws -> OTPSetup {
-        guard let image = ImageInput.image(at: url) else { throw ImageInputError.unreadable }
-        return try setup(in: image)
-    }
-
     @MainActor
     static func chooseFile() throws -> OTPSetup? {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.image]
         panel.message = "Choose a screenshot of the 2FA QR code"
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
-        return try fromFile(url)
+        guard let image = ImageInput.image(at: url) else { throw ImageInputError.unreadable }
+        return try setup(in: image)
     }
 }
 

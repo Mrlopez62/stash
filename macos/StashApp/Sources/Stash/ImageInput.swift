@@ -27,9 +27,16 @@ enum ImageInput {
         return NSImage(contentsOf: url).flatMap(cgImage)
     }
 
-    /// A picture on the clipboard (e.g. a ⌃⇧⌘4 screenshot).
-    static func fromPasteboard() -> CGImage? {
-        NSImage(pasteboard: .general).flatMap(cgImage)
+    /// A picture on the clipboard (e.g. a ⌃⇧⌘4 screenshot): its picture
+    /// data, or a picture file on this Mac. Not `NSImage(pasteboard:)`,
+    /// which would also load a copied web address.
+    static func fromPasteboard(_ pasteboard: NSPasteboard = .general) -> CGImage? {
+        let types = NSImage.imageTypes.map { NSPasteboard.PasteboardType(rawValue: $0) }
+        if let type = pasteboard.availableType(from: types), let data = pasteboard.data(forType: type) {
+            return NSImage(data: data).flatMap(cgImage)
+        }
+        let files = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        return files?.first.flatMap(image(at:))
     }
 
     /// A picture dropped from Finder (a file), or straight from another app

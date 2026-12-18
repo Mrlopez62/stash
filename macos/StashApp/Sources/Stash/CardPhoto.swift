@@ -1,33 +1,10 @@
 // Reading a card from a picture on the Mac: Vision finds the text, here on
-// this Mac, and the backend's `scan_card` picks out the card details. A
+// this Mac (CardTextReader, shared with the iPhone), and the backend's
+// `scan_card` picks out the card details. A
 // photo is read once; camera pictures are counted by CardScanTracker
 // (CardScanner.swift).
 
 import AppKit
-import Vision
-
-/// The lines of text in a picture, top to bottom.
-enum CardTextReader {
-    static func lines(in image: CGImage) -> [String] {
-        recognize(VNImageRequestHandler(cgImage: image))
-    }
-
-    /// One camera picture.
-    static func lines(inFrame frame: CVPixelBuffer) -> [String] {
-        recognize(VNImageRequestHandler(cvPixelBuffer: frame))
-    }
-
-    private static func recognize(_ handler: VNImageRequestHandler) -> [String] {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        // Card numbers and names aren't words to correct.
-        request.usesLanguageCorrection = false
-        try? handler.perform([request])
-        return CardText.lines((request.results ?? []).compactMap { observation in
-            observation.topCandidates(1).first.map { TextPiece(text: $0.string, box: observation.boundingBox) }
-        })
-    }
-}
 
 /// Why a scan didn't fill in the card.
 enum CardScanProblem: LocalizedError, Equatable {
@@ -51,6 +28,17 @@ enum CardScanProblem: LocalizedError, Equatable {
         case .picture(let problem): problem.errorDescription
         case .cameraFailed: "That camera couldn't be started. Choose another, or paste a photo of the card."
         case .couldNotRead: "stash couldn't read the card just now. Try again, or type the details."
+        }
+    }
+}
+
+extension CardScanProblem {
+    /// A photo read once: the card, or why it wasn't filled in.
+    static func reading(_ scan: () async throws -> ScannedCard) async -> Result<ScannedCard, CardScanProblem> {
+        do {
+            return .success(try await scan())
+        } catch {
+            return .failure(CardScanProblem(error))
         }
     }
 }
