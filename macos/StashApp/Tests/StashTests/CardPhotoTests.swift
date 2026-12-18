@@ -4,6 +4,9 @@ import Testing
 @testable import Stash
 
 /// Reading a photo of a card on the Mac: Vision's text, in order, for the core.
+/// Time-limited: if Vision or the pasteboard stalls on a machine (a CI
+/// runner without a GPU), the test fails and says which, instead of hanging.
+@Suite(.timeLimit(.minutes(2)))
 struct CardPhotoTests {
     /// A plain picture of a card's front: white text on dark, line by line.
     func picture(_ lines: [String]) -> CGImage {
