@@ -1,97 +1,33 @@
-// Scanning a card's front on the Mac, to fill in a new card: with a camera
-// (the Mac's own, or an iPhone nearby through Continuity Camera), or from a
-// pasted or dropped photo.
+// The Mac's card scan sheet: a live camera (the Mac's own, a plugged-in
+// one, or an iPhone nearby through Continuity Camera), and paste or drop
+// for a photo. It fills in a new card.
 //
-// The camera runs only while the scan sheet is open. Pictures and photos are
-// read here by Vision, stay in memory, and are dropped once read; only their
-// text goes on, to the backend's `scan_card`, which picks out the card
-// details and remembers nothing. From the camera, the number is used once
-// three pictures agree on it (CardScanTracker, shared with the iPhone app);
-// a photo is read once.
+// The camera runs only while the sheet is open. Its pictures stay in memory
+// and are read one at a time by Vision (CardPhoto.swift); any that arrive
+// meanwhile are dropped. Only their text goes on, to the backend's
+// `scan_card`, which remembers nothing. The number is used once three
+// pictures agree on it (CardScanTracker, shared with the iPhone app).
 
 import AppKit
 import AVFoundation
 import SwiftUI
-import Vision
 
-enum CardPhoto {
-    /// The lines of text in a picture, top to bottom.
-    static func lines(in image: CGImage) -> [String] {
-        recognize(VNImageRequestHandler(cgImage: image))
-    }
-
-    static func lines(in picture: CVPixelBuffer) -> [String] {
-        recognize(VNImageRequestHandler(cvPixelBuffer: picture))
-    }
-
-    private static func recognize(_ handler: VNImageRequestHandler) -> [String] {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        // Card numbers and names aren't words to correct.
-        request.usesLanguageCorrection = false
-        try? handler.perform([request])
-        return CardText.lines((request.results ?? []).compactMap { o in
-            o.topCandidates(1).first.map { TextPiece(text: $0.string, box: o.boundingBox) }
-        })
-    }
-
-    /// A photo on the clipboard.
-    static func fromPasteboard() -> CGImage? {
-        NSImage(pasteboard: .general)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
-    }
-
-    /// A photo dropped from Finder, or straight from another app.
-    static func fromDrop(_ providers: [NSItemProvider]) async -> CGImage? {
-        guard let provider = providers.first else { return nil }
-        if provider.canLoadObject(ofClass: URL.self) {
-            let url: URL? = await withCheckedContinuation { done in
-                _ = provider.loadObject(ofClass: URL.self) { url, _ in done.resume(returning: url) }
-            }
-            return url.flatMap { NSImage(contentsOf: $0)?.cgImage(forProposedRect: nil, context: nil, hints: nil) }
-        }
-        let data: Data? = await withCheckedContinuation { done in
-            _ = provider.loadDataRepresentation(for: .image) { data, _ in done.resume(returning: data) }
-        }
-        return data.flatMap { NSImage(data: $0)?.cgImage(forProposedRect: nil, context: nil, hints: nil) }
-    }
-
-    /// Read a photo once: the card, if the core found its number in it.
-    @MainActor
-    static func read(_ image: CGImage, with model: AppModel) async throws -> ScannedCard {
-        let lines = await Task.detached { CardPhoto.lines(in: image) }.value
-        guard let card = await model.scanCard(lines), card.number != nil else { throw CardPhotoError.noNumber }
-        return card
-    }
-}
-
-enum CardPhotoError: LocalizedError {
-    case noNumber
-    case unreadable
-
-    var errorDescription: String? {
-        switch self {
-        case .noNumber: "No card number found. Try a sharper photo of the card's front, or type the details."
-        case .unreadable: "That isn't a picture stash can read."
-        }
-    }
-}
-
-/// The scan sheet: a live camera, with a menu to pick which one, and paste
-/// or drop for a photo. Hands back the card read, to fill in the form.
 struct CardScanSheet: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
-    let found: (ScannedCard) -> Void
+    let onScanned: (ScannedCard) -> Void
 
-    @ViewState private var access = CameraAccess.current
-    @ViewState private var cameras: [AVCaptureDevice] = CameraAccess.cameras
-    @ViewState private var cameraID: String? = AVCaptureDevice.systemPreferredCamera?.uniqueID
+    @ViewState private var feed = CardCameraFeed()
+    // Filled in by `refresh()`, which also runs when a camera comes or goes.
+    @ViewState private var access = CameraAccess.unknown
+    @ViewState private var cameras: [AVCaptureDevice] = []
+    @ViewState private var cameraID: String?
     @ViewState private var tracker = CardScanTracker()
     @ViewState private var done = false
-    /// A picture is with Vision or the backend; pictures meanwhile are skipped.
-    @ViewState private var reading = false
-    @ViewState private var problem: String?
+    @ViewState private var problem: CardScanProblem?
     @ViewState private var dropTargeted = false
+
+    private var camera: AVCaptureDevice? { cameras.first { $0.uniqueID == cameraID } }
 
     var body: some View {
         VStack(spacing: 14) {
@@ -111,8 +47,8 @@ struct CardScanSheet: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.black)
                 switch access {
                 case .allowed:
-                    if let camera = cameras.first(where: { $0.uniqueID == cameraID }) ?? cameras.first {
-                        CardCameraView(camera: camera) { lines in Task { @MainActor in await read(lines) } }
+                    if let camera {
+                        CardCameraView(feed: feed, camera: camera)
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
                             .stroke(Color.keyholeAmber, lineWidth: 3)
@@ -130,23 +66,14 @@ struct CardScanSheet: View {
                 }
             }
             .frame(width: 520, height: 330)
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.keyholeAmber, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
-                    .opacity(dropTargeted ? 1 : 0))
+            .dropOutline(dropTargeted, cornerRadius: 12)
             .onDrop(of: [.image, .fileURL], isTargeted: $dropTargeted) { providers in
-                Task { @MainActor in
-                    if let image = await CardPhoto.fromDrop(providers) {
-                        await readPhoto(image)
-                    } else {
-                        problem = CardPhotoError.unreadable.localizedDescription
-                    }
-                }
+                Task { await readPhoto { try await model.scanCard(dropped: providers) } }
                 return true
             }
             Group {
                 if let problem {
-                    Label(problem, systemImage: "exclamationmark.circle").foregroundStyle(Color.danger)
+                    Label(problem.localizedDescription, systemImage: "exclamationmark.circle").foregroundStyle(Color.danger)
                 } else if tracker.number != nil {
                     Text("Got the number. Hold still for the expiry and name.").foregroundStyle(Color.inkSecondary)
                 } else {
@@ -160,13 +87,7 @@ struct CardScanSheet: View {
             .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button {
-                    Task {
-                        if let image = CardPhoto.fromPasteboard() {
-                            await readPhoto(image)
-                        } else {
-                            problem = "There's no picture on the clipboard."
-                        }
-                    }
+                    Task { await readPhoto { try await model.scanCardFromPasteboard() } }
                 } label: {
                     Label("Paste Photo", systemImage: "doc.on.clipboard")
                 }
@@ -180,10 +101,29 @@ struct CardScanSheet: View {
         }
         .padding(20)
         .background(Color.canvas)
+        .task { await refresh() }
         .task {
-            guard access == .unknown else { return }
-            access = await CameraAccess.request()
-            cameras = CameraAccess.cameras
+            for await event in feed.events {
+                switch event {
+                case .lines(let lines):
+                    await read(lines)
+                    feed.readNext()
+                case .cameraFailed:
+                    problem = .cameraFailed
+                }
+            }
+        }
+        // An iPhone can turn up as a camera a moment after the sheet opens.
+        .onReceive(NotificationCenter.default.publisher(for: AVCaptureDevice.wasConnectedNotification)) { _ in
+            Task { await refresh() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVCaptureDevice.wasDisconnectedNotification)) { _ in
+            Task { await refresh() }
+        }
+        // Pictures from one camera don't count toward another.
+        .onChange(of: cameraID) {
+            tracker = CardScanTracker()
+            problem = nil
         }
         // The expiry and name get a moment once the number is trusted, even
         // if pictures stop coming.
@@ -211,89 +151,84 @@ struct CardScanSheet: View {
         .padding(28)
     }
 
+    /// The cameras there are now, and whether stash may use them. Asks the
+    /// first time. Keeps the chosen camera while it's still there.
+    private func refresh() async {
+        var access = CameraAccess.current
+        if access == .unknown { access = await CameraAccess.request() }
+        self.access = access
+        cameras = CardCameras.available
+        if camera == nil {
+            let preferred = AVCaptureDevice.systemPreferredCamera?.uniqueID
+            cameraID = cameras.contains { $0.uniqueID == preferred } ? preferred : cameras.first?.uniqueID
+        }
+    }
+
     /// One camera picture's text: through the backend, then the tracker.
     private func read(_ lines: [String]) async {
-        guard !done, !reading else { return }
-        reading = true
-        defer { reading = false }
-        guard let result = await model.scanCard(lines), !done else { return }
+        guard !done, let result = try? await model.scanCard(lines), !done else { return }
         if let card = tracker.add(result, at: .now) { finish(card) }
     }
 
-    private func readPhoto(_ image: CGImage) async {
+    private func readPhoto(_ scan: () async throws -> ScannedCard) async {
         problem = nil
         do {
-            finish(try await CardPhoto.read(image, with: model))
+            finish(try await scan())
         } catch {
-            problem = error.localizedDescription
+            problem = CardScanProblem(error)
         }
     }
 
     private func finish(_ card: ScannedCard) {
         guard !done else { return }
         done = true
-        found(card)
+        onScanned(card)
         dismiss()
     }
 }
 
-enum CameraAccess {
-    case unknown, allowed, denied, noCamera
-
+enum CardCameras {
     /// Every camera that can be used now: built in, plugged in, or an iPhone
     /// nearby (Continuity Camera).
-    static var cameras: [AVCaptureDevice] {
+    static var available: [AVCaptureDevice] {
         AVCaptureDevice.DiscoverySession(
             deviceTypes: [.builtInWideAngleCamera, .continuityCamera, .external],
             mediaType: .video, position: .unspecified
         ).devices
     }
-
-    static var current: CameraAccess {
-        guard !cameras.isEmpty else { return .noCamera }
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
-        case .authorized: return .allowed
-        case .notDetermined: return .unknown
-        default: return .denied
-        }
-    }
-
-    /// Asks, the first time; the answer sticks.
-    static func request() async -> CameraAccess {
-        await AVCaptureDevice.requestAccess(for: .video) ? .allowed : .denied
-    }
 }
 
-/// A live camera, reporting the text it sees in each picture.
+/// Shows the feed's camera. The camera is on from when this appears until
+/// the sheet closes.
 private struct CardCameraView: NSViewRepresentable {
+    let feed: CardCameraFeed
     let camera: AVCaptureDevice
-    let onLines: @Sendable ([String]) -> Void
 
     func makeNSView(context: Context) -> CardCameraNSView {
-        CardCameraNSView(camera: camera, onLines: onLines)
+        CardCameraNSView(feed: feed)
     }
 
     func updateNSView(_ view: CardCameraNSView, context: Context) {
-        view.use(camera)
+        feed.start(with: camera)
     }
 
+    /// The one place the camera is turned off.
     static func dismantleNSView(_ view: CardCameraNSView, coordinator: ()) {
-        view.stop()
+        view.feed.stop()
     }
 }
 
 private final class CardCameraNSView: NSView {
-    private let feed: CardCameraFeed
+    let feed: CardCameraFeed
     private let preview: AVCaptureVideoPreviewLayer
 
-    init(camera: AVCaptureDevice, onLines: @escaping @Sendable ([String]) -> Void) {
-        feed = CardCameraFeed(onLines: onLines)
+    init(feed: CardCameraFeed) {
+        self.feed = feed
         preview = AVCaptureVideoPreviewLayer(session: feed.session)
         super.init(frame: .zero)
         wantsLayer = true
         preview.videoGravity = .resizeAspectFill
         layer?.addSublayer(preview)
-        feed.start(with: camera)
     }
 
     @available(*, unavailable)
@@ -303,23 +238,26 @@ private final class CardCameraNSView: NSView {
         super.layout()
         preview.frame = bounds
     }
-
-    func use(_ camera: AVCaptureDevice) { feed.start(with: camera) }
-    func stop() { feed.stop() }
-
-    deinit { feed.stop() }
 }
 
-/// The capture session and its pictures, read one at a time on `queue`;
-/// any that arrive meanwhile are dropped.
-private final class CardCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
-    let session = AVCaptureSession()
-    private let queue = DispatchQueue(label: "stash.card-camera")
-    private let onLines: @Sendable ([String]) -> Void
-    private var cameraID: String?
+/// The capture session, and the text of its pictures as `events`. The
+/// session is worked on `queue` only. One picture is read at a time: until
+/// the sheet calls `readNext()`, any that arrive are dropped unread.
+final class CardCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+    enum Event: Sendable {
+        case lines([String])
+        case cameraFailed
+    }
 
-    init(onLines: @escaping @Sendable ([String]) -> Void) {
-        self.onLines = onLines
+    let session = AVCaptureSession()
+    let events: AsyncStream<Event>
+    private let send: AsyncStream<Event>.Continuation
+    private let queue = DispatchQueue(label: "stash.card-camera")
+    private var cameraID: String?
+    private var busy = false
+
+    override init() {
+        (events, send) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
         super.init()
         let output = AVCaptureVideoDataOutput()
         output.alwaysDiscardsLateVideoFrames = true
@@ -327,15 +265,20 @@ private final class CardCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBuff
         if session.canAddOutput(output) { session.addOutput(output) }
     }
 
-    /// Run with this camera, switching to it if another is in use.
+    /// Run with this camera, switching to it if another is in use. If it
+    /// can't be opened, the one in use stays on and the sheet is told.
     func start(with camera: AVCaptureDevice) {
         queue.async { [self] in
             if cameraID != camera.uniqueID {
+                cameraID = camera.uniqueID
                 session.beginConfiguration()
-                session.inputs.forEach(session.removeInput)
+                let old = session.inputs
+                old.forEach(session.removeInput)
                 if let input = try? AVCaptureDeviceInput(device: camera), session.canAddInput(input) {
                     session.addInput(input)
-                    cameraID = camera.uniqueID
+                } else {
+                    old.filter(session.canAddInput).forEach(session.addInput)
+                    send.yield(.cameraFailed)
                 }
                 // Small embossed digits read better in a sharper picture.
                 if session.canSetSessionPreset(.hd1920x1080) { session.sessionPreset = .hd1920x1080 }
@@ -346,12 +289,17 @@ private final class CardCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBuff
     }
 
     func stop() {
-        let session = session
-        queue.async { session.stopRunning() }
+        queue.async { [self] in session.stopRunning() }
+    }
+
+    /// The sheet is done with the last picture's text.
+    func readNext() {
+        queue.async { [self] in busy = false }
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard let picture = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        onLines(CardPhoto.lines(in: picture))
+        guard !busy, let frame = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        busy = true
+        send.yield(.lines(CardTextReader.lines(inFrame: frame)))
     }
 }

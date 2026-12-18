@@ -21,24 +21,54 @@ struct CardPhotoTests {
         return image.cgImage(forProposedRect: nil, context: nil, hints: nil)!
     }
 
+    func png(_ image: CGImage) -> Data {
+        NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!
+    }
+
     @Test func readsAPhotosTextTopToBottom() {
-        let lines = CardPhoto.lines(in: picture(["VISA", "4242 4242 4242 4242", "VALID THRU 08/29", "SAMUS ARAN"]))
+        let lines = CardTextReader.lines(in: picture(["VISA", "4242 4242 4242 4242", "VALID THRU 08/29", "SAMUS ARAN"]))
         #expect(lines.map { $0.replacingOccurrences(of: " ", with: "") }
                 == ["VISA", "4242424242424242", "VALIDTHRU08/29", "SAMUSARAN"], "\(lines)")
     }
 
     @Test func findsNoTextInABlankPicture() {
-        #expect(CardPhoto.lines(in: picture([])).isEmpty)
+        #expect(CardTextReader.lines(in: picture([])).isEmpty)
     }
 
     @Test func aPhotoWithoutANumberIsRefused() async {
+        // Whether the number is there is the core's call: here the sample
+        // backend's stand-in.
         let model = await AppModel(backend: MockBackend(locked: false))
-        // A card's number in the photo, or not, as the core judges it (here
-        // the sample backend's stand-in).
-        await #expect(throws: CardPhotoError.noNumber) {
-            try await CardPhoto.read(picture(["SAMUS ARAN"]), with: model)
+        await #expect(throws: CardScanProblem.noNumber) {
+            try await model.scanCard(in: picture(["SAMUS ARAN"]))
         }
-        let card = try? await CardPhoto.read(picture(["4242 4242 4242 4242"]), with: model)
+        let card = try? await model.scanCard(in: picture(["4242 4242 4242 4242"]))
         #expect(card?.number == "4242424242424242")
+    }
+
+    @Test func aDroppedPhotoIsReadFromAFileOrItsData() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("stash-card-\(UUID()).png")
+        try png(picture(["4242"])).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        #expect(await ImageInput.fromDrop([NSItemProvider(contentsOf: file)!]) != nil)
+
+        let data = NSItemProvider()
+        let bytes = png(picture(["4242"]))
+        data.registerDataRepresentation(for: .png) { done in done(bytes, nil); return nil }
+        #expect(await ImageInput.fromDrop([data]) != nil)
+    }
+
+    /// An image dragged out of a browser may carry only its web address:
+    /// that's never fetched.
+    @Test func aWebAddressIsNeverFetched() async {
+        let web = URL(string: "https://example.com/card.png")!
+        #expect(await ImageInput.fromDrop([NSItemProvider(object: web as NSURL)]) == nil)
+        #expect(ImageInput.image(at: web) == nil)
+    }
+
+    @Test func scanProblemsKeepTheirReason() {
+        #expect(CardScanProblem(ImageInputError.nothingOnClipboard) == .picture(.nothingOnClipboard))
+        #expect(CardScanProblem(CardScanProblem.noNumber) == .noNumber)
+        #expect(CardScanProblem(CocoaError(.fileReadUnknown)) == .couldNotRead)
     }
 }

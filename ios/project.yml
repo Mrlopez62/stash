@@ -24,10 +24,11 @@ targets:
     platform: iOS
     sources:
       - path: Stash
-      # Shared with the Mac app: the card face, card scanning, the data types, the item draft, and @ViewState.
+      # Shared with the Mac app: the card face, card scanning, camera access, the data types, the item draft, and @ViewState.
       - path: ../macos/StashApp/Sources/Stash/CardVisuals.swift
       - path: ../macos/StashApp/Sources/Stash/CardNetworkLogo.swift
       - path: ../macos/StashApp/Sources/Stash/CardScan.swift
+      - path: ../macos/StashApp/Sources/Stash/CameraAccess.swift
       - path: ../macos/StashApp/Sources/Stash/ItemText.swift
       - path: ../macos/StashApp/Sources/Stash/Payments.swift
       - path: ../macos/StashApp/Sources/Stash/Models.swift

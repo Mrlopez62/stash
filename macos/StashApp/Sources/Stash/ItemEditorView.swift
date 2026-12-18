@@ -44,8 +44,8 @@ struct ItemEditorView: View {
     @ViewState private var dropTargeted = false
     /// The card scan sheet is open (new cards only).
     @ViewState private var scanningCard = false
-    /// A photo dropped on the card that had no number to read.
-    @ViewState private var cardPhotoProblem: String?
+    /// Why a photo dropped on the card didn't fill it in.
+    @ViewState private var cardPhotoProblem: CardScanProblem?
     @ViewState private var cardDropTargeted = false
     /// Set once Create/Save is pressed with something missing: from then on
     /// each field with a problem shows it in red, until it's fixed.
@@ -287,20 +287,15 @@ struct ItemEditorView: View {
             .padding(.vertical, 6)
             .accessibilityHidden(true)
             // A new card can be filled in from a photo of one dropped here.
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.keyholeAmber, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
-                    .frame(maxWidth: 312)
-                    .opacity(cardDropTargeted ? 1 : 0))
+            .dropOutline(cardDropTargeted, cornerRadius: 14, maxWidth: 312)
             .onDrop(of: [.image, .fileURL], isTargeted: isNew ? $cardDropTargeted : .constant(false)) { providers in
                 guard isNew else { return false }
-                Task { @MainActor in
+                Task {
                     cardPhotoProblem = nil
                     do {
-                        guard let image = await CardPhoto.fromDrop(providers) else { throw CardPhotoError.unreadable }
-                        draft.fill(from: try await CardPhoto.read(image, with: model))
+                        draft.fill(from: try await model.scanCard(dropped: providers))
                     } catch {
-                        cardPhotoProblem = error.localizedDescription
+                        cardPhotoProblem = CardScanProblem(error)
                     }
                 }
                 return true
@@ -309,7 +304,7 @@ struct ItemEditorView: View {
 
     @ViewBuilder private var cardInputs: some View {
         cardPreview
-        if let cardPhotoProblem { FieldError(cardPhotoProblem) }
+        if let cardPhotoProblem { FieldError(cardPhotoProblem.localizedDescription) }
         LabeledInput("Card color") {
             CardFinishPicker(selection: $draft.cardColor)
         }
@@ -513,10 +508,7 @@ struct ItemEditorView: View {
                     .help("Set up 2FA from the site's QR code")
                     removeButton(\.otp, "two-factor")
                 }
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.keyholeAmber, style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
-                        .opacity(dropTargeted ? 1 : 0))
+                .dropOutline(dropTargeted, cornerRadius: 8, lineWidth: 1.5)
                 .onDrop(of: [.image, .fileURL], isTargeted: $dropTargeted, perform: dropped)
                 .onChange(of: draft.otp.removed) { _, removed in if removed { qrStatus = nil } }
                 if let qrStatus {
@@ -590,18 +582,12 @@ struct ItemEditorView: View {
     }
 
     private func dropped(_ providers: [NSItemProvider]) -> Bool {
-        guard let provider = providers.first else { return false }
-        if provider.canLoadObject(ofClass: URL.self) {
-            _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                guard let url else { return }
-                Task { @MainActor in await scan { try QRScanner.fromFile(url) } }
+        guard !providers.isEmpty else { return false }
+        Task {
+            await scan {
+                guard let image = await ImageInput.fromDrop(providers) else { throw ImageInputError.unreadable }
+                return try QRScanner.setup(in: image)
             }
-            return true
-        }
-        _ = provider.loadDataRepresentation(for: .image) { data, _ in
-            guard let data, let image = NSImage(data: data)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
-            else { return }
-            Task { @MainActor in await scan { try QRScanner.setup(in: image) } }
         }
         return true
     }

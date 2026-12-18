@@ -10,8 +10,10 @@ import SwiftUI
 struct ViewState<Value>: DynamicProperty {
     @StateObject private var box: Box
 
-    init(wrappedValue: Value) {
-        _box = StateObject(wrappedValue: Box(wrappedValue))
+    /// The starting value is worked out once, when the view first appears,
+    /// as with `@State`; not again each time the view is rebuilt.
+    init(wrappedValue: @autoclosure @escaping () -> Value) {
+        _box = StateObject(wrappedValue: Box(wrappedValue()))
     }
 
     var wrappedValue: Value {

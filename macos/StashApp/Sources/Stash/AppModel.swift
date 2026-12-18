@@ -443,11 +443,13 @@ final class AppModel: ObservableObject {
         await call { b, _ in try await b.generate(length: length, symbols: symbols) }
     }
 
-    /// What the core reads in one picture's text: nil if it couldn't be
-    /// asked. Not through `call`: a camera asks several times a second, and
-    /// this needs no unlock, so there's no spinner, prompt, or error banner.
-    func scanCard(_ lines: [String]) async -> ScannedCard? {
-        try? await backend?.scanCard(lines: lines)
+    /// What the core reads in one picture's text. Not through `call`: a
+    /// camera asks several times a second, and this needs no unlock, so
+    /// there's no spinner, prompt, or error banner. The scan sheet says when
+    /// it fails (CardScanProblem).
+    func scanCard(_ lines: [String]) async throws -> ScannedCard {
+        guard let backend else { throw CardScanProblem.couldNotRead }
+        return try await backend.scanCard(lines: lines)
     }
 
     // MARK: - Quick Access
@@ -634,7 +636,8 @@ final class MockBackend: VaultBackend {
     func generate(length: Int, symbols: Bool) async throws -> String { "q7#Vd!xP2m@Kz9&Lw4$Rt8" }
     func scanCard(lines: [String]) async throws -> ScannedCard {
         // Sample data only: the real reading is the core's.
-        let number = lines.lazy.map { $0.filter(\.isNumber) }.first { (12...19).contains($0.count) }
+        let cardNumberLengths = 12...19
+        let number = lines.lazy.map { $0.filter(\.isNumber) }.first { cardNumberLengths.contains($0.count) }
         return ScannedCard(number: number)
     }
     func enableTouchID(password: String) async throws {}
