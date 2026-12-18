@@ -6,6 +6,7 @@
 // `scan_card` on the Mac), which finds the card details in it and remembers
 // nothing. This decides, across pictures, when to trust them.
 
+import CoreGraphics
 import Foundation
 
 /// What the core read in one picture of a card's front. Each part is nil
@@ -16,12 +17,59 @@ struct ScannedCard: Decodable, Equatable {
     var cardholder: String?
 }
 
+/// Printed, it shows only the number's last four digits, as the core does.
+extension ScannedCard: CustomStringConvertible, CustomDebugStringConvertible {
+    var description: String {
+        let shown = number.map { "•••• \($0.suffix(4))" } ?? "nil"
+        return "ScannedCard(number: \(shown), expiry: \(expiry ?? "nil"), cardholder: \(cardholder ?? "nil"))"
+    }
+
+    var debugDescription: String { description }
+}
+
+extension ItemDraft {
+    /// Fill in a new card from a scan: the number, expiry, and name it read,
+    /// and blank where it read nothing, so nothing typed for another card is
+    /// left beside them. The security code, PIN, and ZIP are never scanned
+    /// and are left as they are. Nothing is saved until Save.
+    mutating func fill(from card: ScannedCard) {
+        number.text = card.number.map(CardNumberDisplay.typed) ?? ""
+        expiry = card.expiry ?? ""
+        cardholder = card.cardholder ?? ""
+    }
+}
+
+/// A piece of text found in a picture: what it says, and where, with x and
+/// y from 0 to 1 and y counting up from the bottom (as Vision gives it).
+struct TextPiece {
+    var text: String
+    var box: CGRect
+}
+
+enum CardText {
+    /// Pieces of text as lines, top to bottom, for the core: pieces side by
+    /// side (a "VALID THRU" label and its date) joined left to right.
+    static func lines(_ pieces: [TextPiece]) -> [String] {
+        var rows: [[TextPiece]] = []
+        for piece in pieces.sorted(by: { $0.box.midY > $1.box.midY }) {
+            if let last = rows.last?.last,
+               abs(last.box.midY - piece.box.midY) < min(last.box.height, piece.box.height) / 2 {
+                rows[rows.count - 1].append(piece)
+            } else {
+                rows.append([piece])
+            }
+        }
+        return rows.map { row in row.sorted { $0.box.minX < $1.box.minX }.map(\.text).joined(separator: " ") }
+    }
+}
+
 /// When a live camera has read a card: the same number in
-/// `CardScanTracker.agreeing` pictures in a row, then `grace` seconds more
-/// for the expiry and name. A one-off misread digit rarely repeats, so the
-/// agreement catches what the checksum misses.
+/// `CardScanTracker.agreeing` pictures with no other number between them
+/// (pictures where no number was read don't count either way), then
+/// `grace` seconds more for the expiry and name. A one-off misread digit
+/// rarely repeats, so the agreement catches what the checksum misses.
 struct CardScanTracker {
-    /// Pictures in a row that must read the same number.
+    /// Pictures that must read the same number.
     static let agreeing = 3
     /// How long to keep looking for the expiry and name once the number is
     /// trusted.
@@ -59,6 +107,7 @@ struct CardScanTracker {
     }
 
     /// The card, once the number is trusted and the grace period is over.
+    /// Ask on a timer too: if pictures stop coming, the time still passes.
     func card(at time: Date) -> ScannedCard? {
         guard let number, let trustedAt, time.timeIntervalSince(trustedAt) >= Self.grace else { return nil }
         return ScannedCard(number: number, expiry: expiries.mostSeen, cardholder: names.mostSeen)

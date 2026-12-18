@@ -9,47 +9,24 @@ struct QRScannerView: View {
     /// A code the core accepted.
     let found: (String) -> Void
 
-    @Environment(\.dismiss) private var dismiss
-    @State private var access = QRScannerView.currentAccess
     @State private var problem: String?
     /// The last code refused, so holding it in view doesn't repeat the work.
     @State private var refused: String?
 
-    private static var currentAccess: CameraAccess {
-        #if DEBUG
-        // Simulator checks only (never in release builds): it has no camera.
-        if SimHooks.scan == "viewfinder" { return .allowed }
-        #endif
-        return CameraAccess.current
+    var body: some View {
+        ScannerScreen(.qrCode, simulated: Self.simulated) {
+            QRCamera(onCode: handle).ignoresSafeArea()
+            viewfinder
+        }
     }
 
-    var body: some View {
-        NavigationStack {
-            ZStack {
-                Color.black.ignoresSafeArea()
-                switch access {
-                case .allowed:
-                    QRCamera(onCode: handle).ignoresSafeArea()
-                    viewfinder
-                case .unknown:
-                    ProgressView().tint(.white)
-                case .denied, .noCamera:
-                    CameraUnavailable(access: access, purpose: "to scan QR codes", fallback: "paste the setup key")
-                }
-            }
-            .navigationTitle("Scan QR Code")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarColorScheme(.dark, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }.tint(.white)
-                }
-            }
-        }
-        .task {
-            guard access == .unknown else { return }
-            access = await CameraAccess.request()
-        }
+    /// Simulator checks only (never in release builds): it has no camera.
+    private static var simulated: Bool {
+        #if DEBUG
+        SimHooks.scan == "viewfinder"
+        #else
+        false
+        #endif
     }
 
     private var viewfinder: some View {

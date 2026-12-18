@@ -77,4 +77,43 @@ struct CardScanTests {
         for (i, reading) in ties.enumerated() { _ = tied.add(reading, at: at(Double(i) / 10)) }
         #expect(tied.card(at: at(5))?.expiry == "01/30", "a tie goes to the first seen")
     }
+
+    @Test func printsOnlyTheLastFour() {
+        let card = ScannedCard(number: visa, expiry: "08/29", cardholder: "SAMUS ARAN")
+        for shown in [String(describing: card), String(reflecting: card), "\(card)"] {
+            #expect(shown.contains("•••• 4242"), "\(shown)")
+            #expect(!shown.contains(visa), "\(shown)")
+        }
+    }
+
+    @Test func fillsANewCardAndBlanksWhatWasntRead() {
+        var draft = ItemDraft(new: .card)
+        draft.expiry = "01/27"
+        draft.cardholder = "Someone Else"
+        draft.cvv.text = "123"
+        draft.fill(from: ScannedCard(number: visa))
+        #expect(draft.number.text == "4242 4242 4242 4242")
+        #expect(draft.expiry == "", "not left beside another card's number")
+        #expect(draft.cardholder == "")
+        #expect(draft.cvv.text == "123", "never scanned, so left as typed")
+
+        draft.fill(from: ScannedCard(number: visa, expiry: "08/29", cardholder: "SAMUS ARAN"))
+        #expect(draft.expiry == "08/29")
+        #expect(draft.cardholder == "SAMUS ARAN")
+    }
+
+    @Test func readsTextTopToBottomJoiningPiecesSideBySide() {
+        func piece(_ text: String, x: Double, y: Double, height: Double = 0.05) -> TextPiece {
+            TextPiece(text: text, box: CGRect(x: x, y: y, width: 0.2, height: height))
+        }
+        let lines = CardText.lines([
+            piece("SAMUS ARAN", x: 0.1, y: 0.1),
+            piece("08/29", x: 0.5, y: 0.31),
+            piece("VALID THRU", x: 0.2, y: 0.3),
+            piece("4242 4242 4242 4242", x: 0.1, y: 0.5),
+            piece("CHASE", x: 0.1, y: 0.85),
+        ])
+        #expect(lines == ["CHASE", "4242 4242 4242 4242", "VALID THRU 08/29", "SAMUS ARAN"])
+        #expect(CardText.lines([]) == [])
+    }
 }

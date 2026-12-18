@@ -64,7 +64,7 @@ The app lives in `ios/` and links the Rust core through `crates/stash-ffi`. It n
 ./scripts/ios-install.sh   # on your own iPhone (see the comments at the top of the script)
 ```
 
-It shares `CardVisuals.swift`, `Payments.swift`, `Models.swift`, and `ViewState.swift` with the Mac app, so changes there need to build on both. Face ID can't be tested in the simulator, so changes to `FaceIDKeys.swift` need a check on a real iPhone.
+It shares some of the Mac app's sources (the card face, card scanning, the data types, the item draft, and `ViewState.swift`; `ios/project.yml` lists them), so changes there need to build on both, and their tests run with the Mac app's `swift test`. Face ID can't be tested in the simulator, so changes to `FaceIDKeys.swift` need a check on a real iPhone.
 
 ### Trying the CLI
 

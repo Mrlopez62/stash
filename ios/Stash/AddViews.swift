@@ -131,7 +131,7 @@ struct AddPaymentView: View {
     /// The card scanner is open (new cards only).
     @State private var scanning = false
     /// Counts scans that filled the form, for a tap of feedback.
-    @State private var scans = 0
+    @State private var scanFills = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(kind: PaymentKind, editing: ItemSummary? = nil, onSaved: @escaping (String) -> Void = { _ in }) {
@@ -213,10 +213,10 @@ struct AddPaymentView: View {
             #endif
             .onAppear(perform: fill)
             .fullScreenCover(isPresented: $scanning) {
-                CardScannerView(found: scanned)
+                CardScannerView(found: applyScan)
                     .sheetGuarded()
             }
-            .sensoryFeedback(.success, trigger: scans)
+            .sensoryFeedback(.success, trigger: scanFills)
             // Not in the form: it could be scrolled out of sight.
             .alert("Couldn't Save", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
                 Button("OK", role: .cancel) {}
@@ -305,14 +305,10 @@ struct AddPaymentView: View {
         }
     }
 
-    /// Fill in what the scanner read, leaving whatever it didn't as it was.
-    /// Nothing is saved until Save, and the security code is always typed.
-    private func scanned(_ card: ScannedCard) {
-        if let number = card.number { draft.number.text = CardNumberDisplay.typed(number) }
-        if let expiry = card.expiry { draft.expiry = expiry }
-        if let name = card.cardholder { draft.cardholder = name }
+    private func applyScan(_ card: ScannedCard) {
+        draft.fill(from: card)
         scanning = false
-        scans += 1
+        scanFills += 1
     }
 
     private var bankFields: some View {

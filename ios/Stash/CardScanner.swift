@@ -13,45 +13,29 @@ struct CardScannerView: View {
     /// The card read: its number, and the expiry and name if they were.
     let found: (ScannedCard) -> Void
 
-    @Environment(\.dismiss) private var dismiss
-    @State private var access = CardScannerView.currentAccess
     @State private var tracker = CardScanTracker()
     @State private var done = false
 
-    private static var currentAccess: CameraAccess {
-        #if DEBUG
-        // Simulator checks only (never in release builds): it has no camera.
-        if SimHooks.cardScan != nil { return .allowed }
-        #endif
-        return CameraAccess.current
-    }
-
     var body: some View {
-        NavigationStack {
-            ZStack {
-                Color.black.ignoresSafeArea()
-                switch access {
-                case .allowed:
-                    camera.ignoresSafeArea()
-                    guide
-                case .unknown:
-                    ProgressView().tint(.white)
-                case .denied, .noCamera:
-                    CameraUnavailable(access: access, purpose: "to scan cards", fallback: "type the card's details")
+        ScannerScreen(.card, simulated: Self.simulated) {
+            Group {
+                if Self.simulated {
+                    Color.black
+                } else {
+                    CardCamera { lines in Task { @MainActor in read(lines) } }
                 }
             }
-            .navigationTitle("Scan Card")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarColorScheme(.dark, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }.tint(.white)
-                }
-            }
+            .ignoresSafeArea()
+            guide
         }
-        .task {
-            guard access == .unknown else { return }
-            access = await CameraAccess.request()
+        // The expiry and name get a moment once the number is trusted, even
+        // if pictures stop coming (a call, Control Center).
+        .task(id: tracker.number) {
+            guard tracker.number != nil else { return }
+            while !done, !Task.isCancelled {
+                if let card = tracker.card(at: .now) { finish(card) }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
         }
         #if DEBUG
         // Simulator checks only: read these lines as each picture's text.
@@ -65,15 +49,12 @@ struct CardScannerView: View {
         #endif
     }
 
-    @ViewBuilder private var camera: some View {
+    /// Simulator checks only (never in release builds): it has no camera.
+    private static var simulated: Bool {
         #if DEBUG
-        if SimHooks.cardScan != nil {
-            Color.black
-        } else {
-            CardCamera { lines in Task { @MainActor in read(lines) } }
-        }
+        SimHooks.cardScan != nil
         #else
-        CardCamera { lines in Task { @MainActor in read(lines) } }
+        false
         #endif
     }
 
@@ -95,10 +76,13 @@ struct CardScannerView: View {
     /// One picture's text: through the core, then the tracker.
     private func read(_ lines: [String]) {
         guard !done, let reading = try? VaultCore.scanCard(lines: lines) else { return }
-        if let card = tracker.add(reading, at: .now) {
-            done = true
-            found(card)
-        }
+        if let card = tracker.add(reading, at: .now) { finish(card) }
+    }
+
+    private func finish(_ card: ScannedCard) {
+        guard !done else { return }
+        done = true
+        found(card)
     }
 }
 
@@ -182,19 +166,11 @@ private final class CardCameraController: UIViewController, AVCaptureVideoDataOu
         onLines(Self.lines(request.results ?? []))
     }
 
-    /// Recognized text as lines, top to bottom: pieces side by side (a
-    /// "VALID THRU" label and its date) joined left to right.
+    /// Recognized text as lines, top to bottom (CardText, shared and
+    /// tested with the Mac app).
     nonisolated static func lines(_ found: [VNRecognizedTextObservation]) -> [String] {
-        let pieces = found.compactMap { o in o.topCandidates(1).first.map { (box: o.boundingBox, text: $0.string) } }
-            .sorted { $0.box.midY > $1.box.midY }
-        var rows: [[(box: CGRect, text: String)]] = []
-        for piece in pieces {
-            if let last = rows.last?.last, abs(last.box.midY - piece.box.midY) < min(last.box.height, piece.box.height) / 2 {
-                rows[rows.count - 1].append(piece)
-            } else {
-                rows.append([piece])
-            }
-        }
-        return rows.map { row in row.sorted { $0.box.minX < $1.box.minX }.map(\.text).joined(separator: " ") }
+        CardText.lines(found.compactMap { o in
+            o.topCandidates(1).first.map { TextPiece(text: $0.string, box: o.boundingBox) }
+        })
     }
 }
