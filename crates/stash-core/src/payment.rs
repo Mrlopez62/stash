@@ -4,11 +4,10 @@
 //! number fails its Luhn checksum; a mistyped routing number fails its ABA
 //! checksum; an IBAN fails mod-97). It never contacts anything.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use zeroize::Zeroizing;
 
 use crate::Error;
+use crate::date::Date;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Brand {
@@ -163,21 +162,20 @@ const MAX_YEARS_AHEAD: u32 = 20;
 
 /// A real date for a card: parses, and isn't implausibly far away.
 pub fn validate_expiry(expiry: &str) -> Result<(), Error> {
-    let seconds_per_year = 31_556_952;
-    let this_year = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| 1970 + (d.as_secs() / seconds_per_year) as u32);
-    validate_expiry_in(expiry, this_year)
+    let this_year = u32::try_from(Date::today().year).unwrap_or(0);
+    checked_expiry(expiry, this_year).map(|_| ())
 }
 
-fn validate_expiry_in(expiry: &str, this_year: u32) -> Result<(), Error> {
-    let (_, year) = parse_expiry(expiry)?;
+/// An expiry as (month, four-digit year), if it parses and isn't
+/// implausibly far from `this_year`.
+pub(crate) fn checked_expiry(expiry: &str, this_year: u32) -> Result<(u32, u32), Error> {
+    let (month, year) = parse_expiry(expiry)?;
     if year > this_year + MAX_YEARS_AHEAD {
         return Err(Error::InvalidPayment(format!(
             "check the expiry year: {year} is more than {MAX_YEARS_AHEAD} years away"
         )));
     }
-    Ok(())
+    Ok((month, year))
 }
 
 /// Normalize to "MM/YY".
@@ -307,14 +305,11 @@ mod tests {
 
     #[test]
     fn refuses_implausible_expiry_dates() {
-        assert!(validate_expiry_in("18/89", 2026).is_err(), "month 18");
-        assert!(validate_expiry_in("08/89", 2026).is_err(), "2089");
-        assert!(validate_expiry_in("08/46", 2026).is_ok(), "20 years out");
-        assert!(validate_expiry_in("08/47", 2026).is_err(), "21 years out");
-        assert!(
-            validate_expiry_in("08/20", 2026).is_ok(),
-            "expired is allowed"
-        );
+        assert!(checked_expiry("18/89", 2026).is_err(), "month 18");
+        assert!(checked_expiry("08/89", 2026).is_err(), "2089");
+        assert!(checked_expiry("08/46", 2026).is_ok(), "20 years out");
+        assert!(checked_expiry("08/47", 2026).is_err(), "21 years out");
+        assert!(checked_expiry("08/20", 2026).is_ok(), "expired is allowed");
     }
 
     #[test]

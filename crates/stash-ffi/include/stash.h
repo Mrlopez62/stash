@@ -18,6 +18,7 @@ bool stash_add_item(StashVault *vault, const char *name, const char *json, char 
 bool stash_edit_item(StashVault *vault, const char *name, const char *edit /* JSON */, char **error);
 char *stash_otp(const StashVault *vault, const char *name, char **error);
 bool stash_check_otp(const char *value, char **error);
+char *stash_scan_card(const char *lines /* JSON array of strings */, char **error);
 char *stash_generate_password(size_t length, bool symbols, char **error);
 size_t stash_min_password_length(void);
 bool stash_remove(StashVault *vault, const char *name, char **error);

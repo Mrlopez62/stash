@@ -21,7 +21,7 @@ use std::ptr;
 use serde_json::json;
 use stash_core::otp::Totp;
 use stash_core::{Edit, FieldKind, KdfParams, NewItem, Vault, VaultKeys, generate};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// An open vault (opaque to C).
 pub struct StashVault {
@@ -257,6 +257,44 @@ pub unsafe extern "C" fn stash_check_otp(value: *const c_char, error: *mut *mut 
         Err(e) => {
             set_error(error, e.to_string());
             false
+        }
+    }
+}
+
+/// A card's number, expiry, and cardholder from the text the card scanner
+/// read in one picture. `lines` is a JSON array of strings, in reading order.
+/// Returns `{"number"?, "expiry"?, "cardholder"?}` as JSON, leaving out what
+/// wasn't found; free it with [`stash_string_free`], which wipes it. Needs
+/// no vault, and remembers nothing between calls.
+///
+/// # Safety
+/// `lines` is NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stash_scan_card(
+    lines: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    let Some(lines) = (unsafe { from_c(lines) }) else {
+        set_error(error, "invalid arguments");
+        return ptr::null_mut();
+    };
+    let lines: Zeroizing<Vec<String>> = match serde_json::from_str(lines) {
+        Ok(lines) => Zeroizing::new(lines),
+        // Not the parser's message, which can quote a value from the text.
+        Err(_) => {
+            set_error(
+                error,
+                "invalid scanned text: expected a JSON list of strings",
+            );
+            return ptr::null_mut();
+        }
+    };
+    let card = stash_core::card_scan::card_from_text(&lines);
+    match serde_json::to_string(&card) {
+        Ok(json) => to_c(json),
+        Err(e) => {
+            set_error(error, e.to_string());
+            ptr::null_mut()
         }
     }
 }
@@ -545,6 +583,37 @@ mod tests {
             .map(|(label, kind, value)| json!({"label": label, "kind": kind, "value": value}))
             .collect();
         CString::new(json!({"kind": kind, "fields": fields}).to_string()).unwrap()
+    }
+
+    #[test]
+    fn reads_a_card_from_scanned_text() {
+        let lines =
+            CString::new(r#"["VISA","4242 4242 4242 4242","VALID THRU 08/29","SAMUS ARAN"]"#)
+                .unwrap();
+        let card: Value = serde_json::from_str(&take(unsafe {
+            stash_scan_card(lines.as_ptr(), ptr::null_mut())
+        }))
+        .unwrap();
+        assert_eq!(
+            card,
+            json!({ "number": "4242424242424242", "expiry": "08/29", "cardholder": "SAMUS ARAN" })
+        );
+
+        let nothing = CString::new(r#"["no card here"]"#).unwrap();
+        assert_eq!(
+            take(unsafe { stash_scan_card(nothing.as_ptr(), ptr::null_mut()) }),
+            "{}"
+        );
+
+        let mut error: *mut c_char = ptr::null_mut();
+        let bad = CString::new(r#"{"lines": []}"#).unwrap();
+        assert!(unsafe { stash_scan_card(bad.as_ptr(), &mut error) }.is_null());
+        assert!(take(error).contains("invalid scanned text"));
+
+        // An error never quotes the text, which may hold a card number.
+        let number = CString::new("[4242424242424242]").unwrap();
+        assert!(unsafe { stash_scan_card(number.as_ptr(), &mut error) }.is_null());
+        assert!(!take(error).contains("4242"));
     }
 
     #[test]

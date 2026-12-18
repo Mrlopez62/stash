@@ -5,6 +5,9 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 ## [Unreleased]
 
 ### Added
+- **Scan a card on the iPhone.** When adding a card, point the camera at its front to fill in the number, expiry, and name, then check them, add the security code, and save. Nothing is saved until you do, the camera is on only while scanning, and no picture is kept.
+- **Scan a card on the Mac.** When adding a card, use the Mac's camera (or a nearby iPhone, through Continuity Camera), or paste or drop a photo of its front, to fill in the number, expiry, and name. Nothing is saved until you check them and save, and no picture is kept.
+- **Both read cards the same way,** through stash's core: a number only when it passes the card checks using every printed group, the date after "VALID THRU", "EXP", and similar labels (or else the latest one that hasn't passed), and a name only when exactly one line reads as one. Anything the text leaves in doubt is left blank. The security code, PIN, and ZIP are never read.
 - **Recovery codes for logins,** in the Mac and iPhone apps. Paste the backup codes a site gives you with 2FA, one per line, when adding or editing a login. They stay hidden until revealed, and each has its own copy button. From the terminal, `stash://github#recovery-codes` reads them. `stash export --phone --logins` leaves them on your Mac.
 
 ### Changed
@@ -14,6 +17,7 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 - **Locking clears every part of the Mac app.** When the vault locks, Quick Access forgets its item list too, and an open editor or import sheet closes.
 
 ### Fixed
+- **A card's expiry is checked against today's calendar year.** Around New Year, stash could count the year from seconds since 1970 and be a day out, so a card expiring this year might be refused or allowed for a day.
 - **Mac app errors no longer vanish.** A failed reveal, copy, or 2FA code in the main window now shows a dismissable message, and Quick Access shows its own. Before, nothing appeared.
 - **A new item follows the same rules as an edit,** from the Mac and iPhone apps, the CLI, and the browser. One with two fields of the same name (`password` and `Password`), or a card color stash doesn't have, is refused, as an edit already refused it. Blank fields are left out. Imports and `stash export --phone` still copy items as they are.
 - **The iPhone app adds items the way the Mac app does,** so a field the Mac app allows is no longer refused with "can't be added on this iPhone".
