@@ -8,6 +8,39 @@
 
 import CoreGraphics
 import Foundation
+import Vision
+
+/// What both apps' scan screens show.
+enum CardScanScreen {
+    /// A card's width over its height (ISO/IEC 7810 ID-1), for the frame to
+    /// hold it in.
+    static let aspectRatio: CGFloat = 85.6 / 53.98
+    static let gotTheNumber = "Got the number. Hold still for the expiry and name."
+}
+
+/// The lines of text in a picture, top to bottom, read on this device by
+/// Vision.
+enum CardTextReader {
+    static func lines(in image: CGImage) -> [String] {
+        recognize(VNImageRequestHandler(cgImage: image))
+    }
+
+    /// One camera picture. A phone held upright takes it sideways (`.right`).
+    static func lines(inFrame frame: CVPixelBuffer, orientation: CGImagePropertyOrientation = .up) -> [String] {
+        recognize(VNImageRequestHandler(cvPixelBuffer: frame, orientation: orientation))
+    }
+
+    private static func recognize(_ handler: VNImageRequestHandler) -> [String] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        // Card numbers and names aren't words to correct.
+        request.usesLanguageCorrection = false
+        try? handler.perform([request])
+        return CardText.lines((request.results ?? []).compactMap { observation in
+            observation.topCandidates(1).first.map { TextPiece(text: $0.string, box: observation.boundingBox) }
+        })
+    }
+}
 
 /// What the core read in one picture of a card's front. Each part is nil
 /// when it wasn't found, or wasn't clear enough to fill in.
