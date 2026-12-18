@@ -20,8 +20,9 @@ use zeroize::Zeroizing;
 use crate::payment;
 
 /// What one picture of a card's front showed. Each part is `None` when it
-/// wasn't found, or wasn't clear enough to fill in.
-#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+/// wasn't found, or wasn't clear enough to fill in. Its `Debug` shows only
+/// the number's last four digits.
+#[derive(Default, PartialEq, Eq, Serialize)]
 pub struct ScannedCard {
     /// Digits only, wiped when dropped.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -32,6 +33,22 @@ pub struct ScannedCard {
     /// As printed, with spaces tidied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cardholder: Option<String>,
+}
+
+impl std::fmt::Debug for ScannedCard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScannedCard")
+            .field(
+                "number",
+                &self
+                    .number
+                    .as_ref()
+                    .map(|n| format!("•••• {}", payment::last4(n))),
+            )
+            .field("expiry", &self.expiry)
+            .field("cardholder", &self.cardholder)
+            .finish()
+    }
 }
 
 /// Read a card's number, expiry, and cardholder from the lines of text
@@ -622,6 +639,13 @@ mod tests {
     fn finds_nothing_in_nothing() {
         assert_eq!(scan(&[]), ScannedCard::default());
         assert_eq!(scan(&["", "   "]), ScannedCard::default());
+    }
+
+    #[test]
+    fn never_debug_prints_the_whole_number() {
+        let shown = format!("{:?}", scan(&["4242 4242 4242 4242"]));
+        assert!(shown.contains("•••• 4242"), "{shown}");
+        assert!(!shown.contains("4242424242424242"), "{shown}");
     }
 
     #[test]
