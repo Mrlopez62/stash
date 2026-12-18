@@ -7,7 +7,6 @@
 
 import AVFoundation
 import SwiftUI
-import Vision
 
 struct CardScannerView: View {
     /// The card read: its number, and the expiry and name if they were.
@@ -22,7 +21,7 @@ struct CardScannerView: View {
                 if Self.simulated {
                     Color.black
                 } else {
-                    CardCamera { lines in Task { @MainActor in read(lines) } }
+                    CardCamera { lines in read(lines) }
                 }
             }
             .ignoresSafeArea()
@@ -64,11 +63,11 @@ struct CardScannerView: View {
             Spacer()
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .stroke(Color.keyholeAmber, lineWidth: 4)
-                .aspectRatio(85.6 / 53.98, contentMode: .fit)
+                .aspectRatio(CardScanScreen.aspectRatio, contentMode: .fit)
                 .padding(.horizontal, 28)
             ScannerHint(text: tracker.number == nil
                 ? "Hold the front of the card inside the frame."
-                : "Got the number. Hold still for the expiry and name.")
+                : CardScanScreen.gotTheNumber)
             Spacer()
         }
     }
@@ -86,9 +85,10 @@ struct CardScannerView: View {
     }
 }
 
-/// The live camera, reporting the text it sees in each picture, line by line.
+/// The live camera, reporting the text it sees in each picture it reads,
+/// line by line.
 private struct CardCamera: UIViewControllerRepresentable {
-    let onLines: @Sendable ([String]) -> Void
+    let onLines: @MainActor @Sendable ([String]) -> Void
 
     func makeUIViewController(context: Context) -> CardCameraController {
         CardCameraController(onLines: onLines)
@@ -98,14 +98,16 @@ private struct CardCamera: UIViewControllerRepresentable {
 }
 
 private final class CardCameraController: UIViewController, AVCaptureVideoDataOutputSampleBufferDelegate {
-    nonisolated let onLines: @Sendable ([String]) -> Void
+    nonisolated let onLines: @MainActor @Sendable ([String]) -> Void
     private let session = AVCaptureSession()
-    /// Pictures are read here, one at a time; any that arrive meanwhile are
-    /// dropped.
-    private let queue = DispatchQueue(label: "stash.card-camera")
+    /// Pictures are read here, one at a time: until the screen has taken a
+    /// picture's text, any that arrive are dropped unread.
+    private nonisolated let queue = DispatchQueue(label: "stash.card-camera")
+    /// Used on `queue` only.
+    private nonisolated(unsafe) var busy = false
     private var preview: AVCaptureVideoPreviewLayer?
 
-    init(onLines: @escaping @Sendable ([String]) -> Void) {
+    init(onLines: @escaping @MainActor @Sendable ([String]) -> Void) {
         self.onLines = onLines
         super.init(nibName: nil, bundle: nil)
     }
@@ -156,21 +158,14 @@ private final class CardCameraController: UIViewController, AVCaptureVideoDataOu
     }
 
     nonisolated func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard let picture = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        // Card numbers and names aren't words to correct.
-        request.usesLanguageCorrection = false
+        guard !busy, let frame = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        busy = true
         // The phone is held upright; the camera's pictures are sideways.
-        try? VNImageRequestHandler(cvPixelBuffer: picture, orientation: .right).perform([request])
-        onLines(Self.lines(request.results ?? []))
-    }
-
-    /// Recognized text as lines, top to bottom (CardText, shared and
-    /// tested with the Mac app).
-    nonisolated static func lines(_ found: [VNRecognizedTextObservation]) -> [String] {
-        CardText.lines(found.compactMap { o in
-            o.topCandidates(1).first.map { TextPiece(text: $0.string, box: o.boundingBox) }
-        })
+        let lines = CardTextReader.lines(inFrame: frame, orientation: .right)
+        let onLines = onLines, queue = queue
+        Task { @MainActor in
+            onLines(lines)
+            queue.async { self.busy = false }
+        }
     }
 }

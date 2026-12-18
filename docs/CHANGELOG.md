@@ -17,6 +17,7 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 - **Locking clears every part of the Mac app.** When the vault locks, Quick Access forgets its item list too, and an open editor or import sheet closes.
 
 ### Fixed
+- **A card's expiry is checked against today's calendar year.** Around New Year, stash could count the year from seconds since 1970 and be a day out, so a card expiring this year might be refused or allowed for a day.
 - **Mac app errors no longer vanish.** A failed reveal, copy, or 2FA code in the main window now shows a dismissable message, and Quick Access shows its own. Before, nothing appeared.
 - **A new item follows the same rules as an edit,** from the Mac and iPhone apps, the CLI, and the browser. One with two fields of the same name (`password` and `Password`), or a card color stash doesn't have, is refused, as an edit already refused it. Blank fields are left out. Imports and `stash export --phone` still copy items as they are.
 - **The iPhone app adds items the way the Mac app does,** so a field the Mac app allows is no longer refused with "can't be added on this iPhone".

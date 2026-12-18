@@ -125,8 +125,12 @@ fn find_number(lines: &[&str]) -> Option<Zeroizing<String>> {
             .last()
             .map_or(start, |last| last + 1);
         if (2..=4).contains(&(end - start)) {
-            let mut joined = Zeroizing::new(String::with_capacity(32));
-            for row in &runs[start..end] {
+            let rows = &runs[start..end];
+            // Sized up front: a string that grows leaves its old, unwiped
+            // buffer behind.
+            let length = rows.iter().map(|row| row[0].digits.len()).sum();
+            let mut joined = Zeroizing::new(String::with_capacity(length));
+            for row in rows {
                 joined.push_str(&row[0].digits);
             }
             offer(&joined);
@@ -144,7 +148,8 @@ fn find_number(lines: &[&str]) -> Option<Zeroizing<String>> {
         };
         let both_whole = last.is_whole_line() && next.is_whole_line();
         if last.at_end && next.at_start && !(both_whole && last.digits.len() <= MAX_ROW_DIGITS) {
-            let mut joined = Zeroizing::new(String::with_capacity(32));
+            let mut joined =
+                Zeroizing::new(String::with_capacity(last.digits.len() + next.digits.len()));
             joined.push_str(&last.digits);
             joined.push_str(&next.digits);
             offer(&joined);
@@ -174,7 +179,12 @@ impl Run {
 /// The runs of digit groups in a line. Dashes count as spaces; any other
 /// word ("VISA", "08/27") ends a run.
 fn digit_runs(line: &str) -> Vec<Run> {
-    let spaced = Zeroizing::new(line.replace('-', " "));
+    // Every copy is sized up front, so none grows and leaves an unwiped
+    // buffer behind: no run has more digits than the line has bytes.
+    let mut spaced = Zeroizing::new(String::with_capacity(line.len()));
+    for c in line.chars() {
+        spaced.push(if c == '-' { ' ' } else { c });
+    }
     let tokens: Vec<&str> = spaced.split_whitespace().collect();
     let mut runs = Vec::new();
     let mut current: Option<Run> = None;
@@ -182,7 +192,7 @@ fn digit_runs(line: &str) -> Vec<Run> {
         match digit_group(token) {
             Some(group) => {
                 let run = current.get_or_insert_with(|| Run {
-                    digits: Zeroizing::new(String::with_capacity(20)),
+                    digits: Zeroizing::new(String::with_capacity(line.len())),
                     at_start: i == 0,
                     at_end: false,
                 });
@@ -285,12 +295,17 @@ fn is_expiry_label(word: &str) -> bool {
 /// ("Exp." → "EXP", "THRU:" → "THRU"). Digits are left out, and since an O
 /// in a card's digits may be a 0, it's wiped too.
 fn letters(word: &str) -> Zeroizing<String> {
-    Zeroizing::new(
-        word.chars()
-            .filter(|c| c.is_alphabetic())
-            .flat_map(char::to_uppercase)
-            .collect(),
-    )
+    // Upper case is at most three times as long ("ŉ" → "ʼN"); sized up
+    // front so the string never grows and leaves an unwiped buffer behind.
+    let mut out = Zeroizing::new(String::with_capacity(word.len() * 3));
+    for c in word
+        .chars()
+        .filter(|c| c.is_alphabetic())
+        .flat_map(char::to_uppercase)
+    {
+        out.push(c);
+    }
+    out
 }
 
 /// "08/27" or "08/2027", with any punctuation after it, as a plausible
@@ -311,6 +326,10 @@ fn parse_date(text: &str, this_year: u32) -> Option<YearMonth> {
 /// Words on a card that aren't a person's name: networks, card tiers and
 /// products, printed wording, kinds of business, and common issuers. A line
 /// with any of them, or with an [`EXPIRY_LABELS`] word, isn't a name.
+///
+/// Words that are also people's names (Gold, Black, Miles, Chase, Wells,
+/// Ally) aren't here: "JOHN WELLS" is a name. The words printed beside
+/// them are ("WELLS FARGO", "GOLD CARD", "AIR MILES").
 const NOT_NAMES: &[&str] = &[
     // Networks.
     "VISA",
@@ -337,9 +356,6 @@ const NOT_NAMES: &[&str] = &[
     "CORPORATE",
     "COMMERCIAL",
     "PLATINUM",
-    "GOLD",
-    "SILVER",
-    "BLACK",
     "TITANIUM",
     "CLASSIC",
     "STANDARD",
@@ -353,12 +369,11 @@ const NOT_NAMES: &[&str] = &[
     "RESERVE",
     "REWARDS",
     "REWARD",
-    "CASH",
     "CASHBACK",
     "BACK",
-    "MILES",
     "POINTS",
     "TRAVEL",
+    "AIR",
     "SAPPHIRE",
     "FREEDOM",
     "UNLIMITED",
@@ -424,10 +439,8 @@ const NOT_NAMES: &[&str] = &[
     "COMMUNITY",
     "CAPITAL",
     "ONE",
-    "CHASE",
     "CITI",
     "CITIBANK",
-    "WELLS",
     "FARGO",
     "BARCLAYS",
     "BARCLAYCARD",
@@ -437,7 +450,6 @@ const NOT_NAMES: &[&str] = &[
     "USAA",
     "PNC",
     "TRUIST",
-    "ALLY",
     "SYNCHRONY",
     "APPLE",
     "AMAZON",
@@ -715,8 +727,23 @@ mod tests {
             "MARY-JANE WATSON",
             "THE QUICK BROWN FOX JUMPS",
             "AUTHORIZED SIGNATURE",
+            "GOLD CARD",
+            "CASH REWARDS",
+            "AIR MILES",
+            "CHASE SAPPHIRE",
+            "ALLY BANK",
         ] {
             assert_eq!(scan(&[not_a_name]).cardholder, None, "{not_a_name}");
+        }
+        // Names that are also words on cards.
+        for name in [
+            "JOHN WELLS",
+            "MARY BLACK",
+            "MILES GOLD",
+            "ALLY CHASE",
+            "JOHNNY CASH",
+        ] {
+            assert_eq!(scan(&[name]).cardholder.as_deref(), Some(name), "{name}");
         }
         for name in ["SAMUS ARAN", "José Álvarez Ruiz"] {
             assert_eq!(scan(&[name]).cardholder.as_deref(), Some(name), "{name}");
