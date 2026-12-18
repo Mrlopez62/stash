@@ -42,6 +42,11 @@ struct ItemEditorView: View {
     /// The result of the last QR scan, shown under the 2FA field.
     @ViewState private var qrStatus: QRStatus?
     @ViewState private var dropTargeted = false
+    /// The card scan sheet is open (new cards only).
+    @ViewState private var scanningCard = false
+    /// A photo dropped on the card that had no number to read.
+    @ViewState private var cardPhotoProblem: String?
+    @ViewState private var cardDropTargeted = false
     /// Set once Create/Save is pressed with something missing: from then on
     /// each field with a problem shows it in red, until it's fixed.
     @ViewState private var showErrors = false
@@ -281,10 +286,30 @@ struct ItemEditorView: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 6)
             .accessibilityHidden(true)
+            // A new card can be filled in from a photo of one dropped here.
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.keyholeAmber, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                    .frame(maxWidth: 312)
+                    .opacity(cardDropTargeted ? 1 : 0))
+            .onDrop(of: [.image, .fileURL], isTargeted: isNew ? $cardDropTargeted : .constant(false)) { providers in
+                guard isNew else { return false }
+                Task { @MainActor in
+                    cardPhotoProblem = nil
+                    do {
+                        guard let image = await CardPhoto.fromDrop(providers) else { throw CardPhotoError.unreadable }
+                        draft.fill(from: try await CardPhoto.read(image, with: model))
+                    } catch {
+                        cardPhotoProblem = error.localizedDescription
+                    }
+                }
+                return true
+            }
     }
 
     @ViewBuilder private var cardInputs: some View {
         cardPreview
+        if let cardPhotoProblem { FieldError(cardPhotoProblem) }
         LabeledInput("Card color") {
             CardFinishPicker(selection: $draft.cardColor)
         }
@@ -307,6 +332,19 @@ struct ItemEditorView: View {
                     IconButton(showCardNumber ? "eye.slash" : "eye", help: showCardNumber ? "Hide" : "Show") {
                         showCardNumber.toggle()
                     }
+                    // Scanning fills in a new card only: an edit keeps the
+                    // card's own number.
+                    if isNew {
+                        IconButton("camera.viewfinder", help: "Scan the card with a camera, or from a photo") {
+                            cardPhotoProblem = nil
+                            scanningCard = true
+                        }
+                        .accessibilityLabel("Scan Card")
+                    }
+                }
+                .sheet(isPresented: $scanningCard) {
+                    CardScanSheet { card in draft.fill(from: card) }
+                        .environmentObject(model)
                 }
                 // In groups as it's typed, like the card itself: 4242 4242 4242 4242.
                 .onChange(of: draft.number.text) { _, new in

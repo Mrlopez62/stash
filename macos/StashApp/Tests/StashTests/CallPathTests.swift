@@ -58,6 +58,7 @@ final class ScriptedBackend: VaultBackend {
     func edit(_ request: EditRequest, password: String?) async throws { try answer("edit", password: password) }
     func delete(_ name: String) async throws { try answer("delete") }
     func generate(length: Int, symbols: Bool) async throws -> String { try answer("generate"); return "pw" }
+    func scanCard(lines: [String]) async throws -> ScannedCard { try answer("scan_card"); return ScannedCard() }
     func enableTouchID(password: String) async throws { try answer("enable_touch_id") }
     func sshGenerate(name: String, comment: String?, password: String?) async throws -> SSHKeyInfo {
         try answer("ssh_generate", password: password)
