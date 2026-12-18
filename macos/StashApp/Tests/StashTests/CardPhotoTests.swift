@@ -4,10 +4,12 @@ import Testing
 @testable import Stash
 
 /// Reading a photo of a card on the Mac: Vision's text, in order, for the core.
-/// Time-limited: if Vision or the pasteboard stalls on a machine (a CI
-/// runner without a GPU), the test fails and says which, instead of hanging.
-@Suite(.timeLimit(.minutes(2)))
 struct CardPhotoTests {
+    /// Vision's text reading never returns on GitHub's Mac runners (virtual
+    /// machines without a GPU), and the stuck reads starve every other test
+    /// of threads, so the tests that read text run on real Macs only.
+    static let visionReads = ProcessInfo.processInfo.environment["CI"] == nil
+
     /// A plain picture of a card's front: white text on dark, line by line.
     func picture(_ lines: [String]) -> CGImage {
         let size = NSSize(width: 856, height: 540)
@@ -28,17 +30,20 @@ struct CardPhotoTests {
         NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!
     }
 
-    @Test func readsAPhotosTextTopToBottom() {
+    @Test(.enabled(if: visionReads, "Vision can't read text on a CI runner"))
+    func readsAPhotosTextTopToBottom() {
         let lines = CardTextReader.lines(in: picture(["VISA", "4242 4242 4242 4242", "VALID THRU 08/29", "SAMUS ARAN"]))
         #expect(lines.map { $0.replacingOccurrences(of: " ", with: "") }
                 == ["VISA", "4242424242424242", "VALIDTHRU08/29", "SAMUSARAN"], "\(lines)")
     }
 
-    @Test func findsNoTextInABlankPicture() {
+    @Test(.enabled(if: visionReads, "Vision can't read text on a CI runner"))
+    func findsNoTextInABlankPicture() {
         #expect(CardTextReader.lines(in: picture([])).isEmpty)
     }
 
-    @Test func aPhotoWithoutANumberIsRefused() async {
+    @Test(.enabled(if: visionReads, "Vision can't read text on a CI runner"))
+    func aPhotoWithoutANumberIsRefused() async {
         // Whether the number is there is the core's call: here the sample
         // backend's stand-in.
         let model = await AppModel(backend: MockBackend(locked: false))
