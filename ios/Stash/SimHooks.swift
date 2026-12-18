@@ -30,6 +30,9 @@ enum SimHooks {
     static var scan: String? { value("SCAN") }
     /// Accept this as a scanned 2FA code.
     static var scannedCode: String? { value("QR") }
+    /// Open the card scanner from the card form, reading these lines
+    /// (separated by "|") as each picture's text, without a camera.
+    static var cardScan: [String]? { value("CARDSCAN")?.components(separatedBy: "|") }
     /// Show the open card in this color, without saving it.
     static var color: String? { value("COLOR") }
     /// Reveal this field of the open item.

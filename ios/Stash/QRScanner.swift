@@ -10,25 +10,17 @@ struct QRScannerView: View {
     let found: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
     @State private var access = QRScannerView.currentAccess
     @State private var problem: String?
     /// The last code refused, so holding it in view doesn't repeat the work.
     @State private var refused: String?
 
-    private enum Access { case unknown, allowed, denied, noCamera }
-
-    private static var currentAccess: Access {
+    private static var currentAccess: CameraAccess {
         #if DEBUG
         // Simulator checks only (never in release builds): it has no camera.
         if SimHooks.scan == "viewfinder" { return .allowed }
         #endif
-        guard AVCaptureDevice.default(for: .video) != nil else { return .noCamera }
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
-        case .authorized: return .allowed
-        case .notDetermined: return .unknown
-        default: return .denied
-        }
+        return CameraAccess.current
     }
 
     var body: some View {
@@ -41,17 +33,8 @@ struct QRScannerView: View {
                     viewfinder
                 case .unknown:
                     ProgressView().tint(.white)
-                case .denied:
-                    message("Camera access is off", "Turn it on in Settings to scan QR codes, or go back and paste the setup key.") {
-                        Button("Open Settings") {
-                            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.keyholeAmber)
-                        .foregroundStyle(Color.vaultInk)
-                    }
-                case .noCamera:
-                    message("No camera available", "Go back and paste the setup key instead.") { EmptyView() }
+                case .denied, .noCamera:
+                    CameraUnavailable(access: access, purpose: "to scan QR codes", fallback: "paste the setup key")
                 }
             }
             .navigationTitle("Scan QR Code")
@@ -65,7 +48,7 @@ struct QRScannerView: View {
         }
         .task {
             guard access == .unknown else { return }
-            access = await AVCaptureDevice.requestAccess(for: .video) ? .allowed : .denied
+            access = await CameraAccess.request()
         }
     }
 
@@ -75,30 +58,9 @@ struct QRScannerView: View {
             ViewfinderCorners()
                 .stroke(Color.keyholeAmber, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
                 .frame(width: 250, height: 250)
-            Group {
-                if let problem {
-                    Label(problem, systemImage: "exclamationmark.circle.fill")
-                } else {
-                    Text("Point the camera at the QR code from the site's 2FA setup.")
-                }
-            }
-            .font(.plex(15, weight: .medium))
-            .foregroundStyle(.white)
-            .multilineTextAlignment(.center)
-            .padding(.horizontal, 16).padding(.vertical, 10)
-            .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .padding(.horizontal, 28)
+            ScannerHint(text: problem ?? "Point the camera at the QR code from the site's 2FA setup.", isProblem: problem != nil)
             Spacer()
         }
-    }
-
-    private func message(_ title: String, _ detail: String, @ViewBuilder action: () -> some View) -> some View {
-        VStack(spacing: 12) {
-            Text(title).font(.plex(18, weight: .semibold)).foregroundStyle(.white)
-            Text(detail).font(.plex(15)).foregroundStyle(.white.opacity(0.75)).multilineTextAlignment(.center)
-            action().padding(.top, 8)
-        }
-        .padding(32)
     }
 
     private func handle(_ code: String) {

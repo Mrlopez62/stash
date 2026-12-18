@@ -137,6 +137,16 @@ final class VaultCore: @unchecked Sendable {
         if !ok { throw take(error) }
     }
 
+    /// The card details the core finds in one picture's text, line by line.
+    /// Needs no vault, and the core remembers nothing.
+    static func scanCard(lines: [String]) throws -> ScannedCard {
+        let request = String(decoding: try JSONEncoder().encode(lines), as: UTF8.self)
+        var error: UnsafeMutablePointer<CChar>?
+        guard let json = request.withCString({ stash_scan_card($0, &error) }) else { throw take(error) }
+        defer { stash_string_free(json) }
+        return try JSONDecoder().decode(ScannedCard.self, from: Data(String(cString: json).utf8))
+    }
+
     static func generatePassword(length: Int, symbols: Bool) throws -> String {
         var error: UnsafeMutablePointer<CChar>?
         guard let value = stash_generate_password(length, symbols, &error) else { throw take(error) }
