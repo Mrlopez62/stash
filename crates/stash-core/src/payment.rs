@@ -170,7 +170,7 @@ pub fn validate_expiry(expiry: &str) -> Result<(), Error> {
     validate_expiry_in(expiry, this_year)
 }
 
-fn validate_expiry_in(expiry: &str, this_year: u32) -> Result<(), Error> {
+pub(crate) fn validate_expiry_in(expiry: &str, this_year: u32) -> Result<(), Error> {
     let (_, year) = parse_expiry(expiry)?;
     if year > this_year + MAX_YEARS_AHEAD {
         return Err(Error::InvalidPayment(format!(

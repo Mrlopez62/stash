@@ -22,10 +22,10 @@ use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use stash_core::generate::{self, Rules};
-use stash_core::import;
 use stash_core::name::NameRequest;
 use stash_core::otp::Totp;
 use stash_core::{Edit, Error, FieldKind, Item, KdfParams, NewItem, Vault};
+use stash_core::{card_scan, import};
 use zeroize::Zeroizing;
 
 use crate::unlock::{Guard, Needs, Open, Password, Policy, Prompt, Refusal, TouchId};
@@ -209,6 +209,7 @@ impl<P: Prompt> Server<P> {
             "import_preview" => import_preview(&params),
             "import" => self.import(&params),
             "generate" => generate_password(&params),
+            "scan_card" => scan_card(&params),
             "enable_touch_id" => self.enable_touch_id(&params),
             _ => Err(Failure::new(
                 code::METHOD_NOT_FOUND,
@@ -590,6 +591,25 @@ fn generate_password(params: &Value) -> Reply {
     };
     let password = generate::password(rules)?;
     Ok(json!({ "password": password.as_str() }))
+}
+
+/// A card's number, expiry, and cardholder from the text the app's card
+/// scanner read in one picture: `{"lines": [...]}`, in reading order. Each
+/// part is left out of the reply when it wasn't found. Remembers nothing;
+/// the app decides when a number has been read often enough to trust.
+fn scan_card(params: &Value) -> Reply {
+    let lines: Zeroizing<Vec<String>> = Zeroizing::new(
+        params
+            .get("lines")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Failure::params("missing `lines`"))?
+            .iter()
+            .map(|line| line.as_str().map(str::to_owned))
+            .collect::<Option<_>>()
+            .ok_or_else(|| Failure::params("`lines` holds only text"))?,
+    );
+    serde_json::to_value(card_scan::card_from_text(&lines))
+        .map_err(|e| Failure::new(code::FAILED, e.to_string()))
 }
 
 fn error(id: Value, code: i64, message: &str) -> Value {
@@ -1065,6 +1085,27 @@ mod tests {
         assert_eq!(f.err("nope", json!({})).0, code::METHOD_NOT_FOUND);
         let g = f.ok("generate", json!({ "length": 30, "symbols": false }));
         assert_eq!(g["password"].as_str().unwrap().len(), 30);
+    }
+
+    #[test]
+    fn reads_a_card_from_scanned_text() {
+        let mut f = Fixture::new();
+        let card = f.ok(
+            "scan_card",
+            json!({ "lines": ["VISA", "4242 4242 4242 4242", "VALID THRU 08/29", "SAMUS ARAN"] }),
+        );
+        assert_eq!(
+            card,
+            json!({ "number": "4242424242424242", "expiry": "08/29", "cardholder": "SAMUS ARAN" })
+        );
+        // Only what it found.
+        let card = f.ok("scan_card", json!({ "lines": ["4242 4242 4242 4241"] }));
+        assert_eq!(card, json!({}));
+        assert_eq!(f.err("scan_card", json!({})).0, code::INVALID_PARAMS);
+        assert_eq!(
+            f.err("scan_card", json!({ "lines": ["ok", 4] })).0,
+            code::INVALID_PARAMS
+        );
     }
 
     #[test]

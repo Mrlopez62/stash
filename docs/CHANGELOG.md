@@ -5,6 +5,7 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 ## [Unreleased]
 
 ### Added
+- **Scan a card's front to fill in a new card** (coming to the iPhone and Mac apps). stash's core now reads a card's number, expiry, and cardholder from the text the apps recognize in a picture: `stash_scan_card` for the iPhone and `scan_card` in `stash app-server` for the Mac. It takes only a number that passes the card checks, made of whole printed groups, prefers the date after "VALID THRU", "EXP", and similar labels, and leaves the name blank unless a line clearly reads as one. It never reads the security code, PIN, or ZIP, and it remembers nothing between pictures.
 - **Recovery codes for logins,** in the Mac and iPhone apps. Paste the backup codes a site gives you with 2FA, one per line, when adding or editing a login. They stay hidden until revealed, and each has its own copy button. From the terminal, `stash://github#recovery-codes` reads them. `stash export --phone --logins` leaves them on your Mac.
 
 ### Changed
