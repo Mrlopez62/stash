@@ -128,6 +128,10 @@ struct AddPaymentView: View {
     /// Follows `cvvFocused` inside an animation: a focus change alone
     /// doesn't animate the turn on iOS.
     @State private var showBack = false
+    /// The card scanner is open (new cards only).
+    @State private var scanning = false
+    /// Counts scans that filled the form, for a tap of feedback.
+    @State private var scanFills = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(kind: PaymentKind, editing: ItemSummary? = nil, onSaved: @escaping (String) -> Void = { _ in }) {
@@ -198,6 +202,7 @@ struct AddPaymentView: View {
                 if let typed = SimHooks.cardNumber { draft.number.text = typed }
                 if let typed = SimHooks.expiry { draft.expiry = typed }
                 if let color = SimHooks.color { draft.cardColor = CardFinish(rawValue: color) }
+                if kind == .card, editing == nil, SimHooks.cardScan != nil { scanning = true }
                 if SimHooks.focus == "cvv" {
                     Task { @MainActor in
                         try? await Task.sleep(for: .seconds(1))
@@ -207,6 +212,11 @@ struct AddPaymentView: View {
             }
             #endif
             .onAppear(perform: fill)
+            .fullScreenCover(isPresented: $scanning) {
+                CardScannerView(found: applyScan)
+                    .sheetGuarded()
+            }
+            .sensoryFeedback(.success, trigger: scanFills)
             // Not in the form: it could be scrolled out of sight.
             .alert("Couldn't Save", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
                 Button("OK", role: .cancel) {}
@@ -233,6 +243,16 @@ struct AddPaymentView: View {
     private var cardFields: some View {
         Group {
             Section {
+                // Scanning fills in a new card only: an edit keeps the card's
+                // own number.
+                if editing == nil {
+                    Button {
+                        scanning = true
+                    } label: {
+                        Label("Scan Card", systemImage: "camera.viewfinder")
+                    }
+                    .tint(.keyholeAmber)
+                }
                 TextField("Card number", text: $draft.number.text)
                     .keyboardType(.numberPad)
                     .font(.mono(16))
@@ -283,6 +303,12 @@ struct AddPaymentView: View {
             }
             .listRowBackground(Color.surface)
         }
+    }
+
+    private func applyScan(_ card: ScannedCard) {
+        draft.fill(from: card)
+        scanning = false
+        scanFills += 1
     }
 
     private var bankFields: some View {
