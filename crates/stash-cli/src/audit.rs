@@ -22,6 +22,7 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
+use stash_core::date::Date;
 use stash_core::{AuditPublicKey, Vault, audit_hybrid_seed, crypto};
 
 use crate::filelock;
@@ -356,20 +357,11 @@ pub fn now_rfc3339() -> String {
     format_utc(secs)
 }
 
-/// Seconds since the epoch → `YYYY-MM-DDTHH:MM:SSZ` (Howard Hinnant's
-/// civil-from-days algorithm), to avoid a date-time dependency.
+/// Seconds since the epoch → `YYYY-MM-DDTHH:MM:SSZ`, to avoid a date-time
+/// dependency.
 pub(crate) fn format_utc(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
+    let Date { year, month, day } = Date::from_days((secs / 86_400) as i64);
     let rem = secs % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
     format!(
         "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
         rem / 3_600,

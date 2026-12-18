@@ -13,6 +13,8 @@
 //! - **Values only on demand.** `list` and `item` never include passwords,
 //!   2FA secrets, or notes. The app asks for one value at a time (`reveal`,
 //!   `otp`) when you click to show or copy it.
+//! - **Card scans only echo.** `scan_card` returns the card number, expiry,
+//!   and name found in text the app itself sent, and keeps nothing.
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};

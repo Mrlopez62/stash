@@ -280,8 +280,12 @@ pub unsafe extern "C" fn stash_scan_card(
     };
     let lines: Zeroizing<Vec<String>> = match serde_json::from_str(lines) {
         Ok(lines) => Zeroizing::new(lines),
-        Err(e) => {
-            set_error(error, format!("invalid scanned text: {e}"));
+        // Not the parser's message, which can quote a value from the text.
+        Err(_) => {
+            set_error(
+                error,
+                "invalid scanned text: expected a JSON list of strings",
+            );
             return ptr::null_mut();
         }
     };
@@ -605,6 +609,11 @@ mod tests {
         let bad = CString::new(r#"{"lines": []}"#).unwrap();
         assert!(unsafe { stash_scan_card(bad.as_ptr(), &mut error) }.is_null());
         assert!(take(error).contains("invalid scanned text"));
+
+        // An error never quotes the text, which may hold a card number.
+        let number = CString::new("[4242424242424242]").unwrap();
+        assert!(unsafe { stash_scan_card(number.as_ptr(), &mut error) }.is_null());
+        assert!(!take(error).contains("4242"));
     }
 
     #[test]

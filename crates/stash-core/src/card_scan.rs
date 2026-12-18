@@ -5,18 +5,19 @@
 //! passes [`payment::validate_card_number`], an expiry date, and a likely
 //! cardholder name. It remembers nothing between calls and never sees the
 //! picture itself; the apps decide when a number has been read the same way
-//! often enough to trust.
+//! often enough to trust. It never reads a security code, PIN, or ZIP.
 //!
 //! It only ever *fills a draft*: what it reads is checked by the person and
-//! then by the core on save, like typed text. So it errs towards leaving a
-//! field blank. A missing name costs a few keystrokes; a wrong one is easily
-//! saved without anyone noticing.
-
-use std::time::{SystemTime, UNIX_EPOCH};
+//! then by the core on save, like typed text. So whenever the text could
+//! mean two things, it leaves the field blank. A missing name costs a few
+//! keystrokes; a wrong one is easily saved without anyone noticing.
+//!
+//! Every copy it makes of the card's digits is wiped when dropped.
 
 use serde::Serialize;
 use zeroize::Zeroizing;
 
+use crate::date::Date;
 use crate::payment;
 
 /// What one picture of a card's front showed. Each part is `None` when it
@@ -54,86 +55,106 @@ impl std::fmt::Debug for ScannedCard {
 /// Read a card's number, expiry, and cardholder from the lines of text
 /// recognized in one picture of its front, in reading order.
 pub fn card_from_text<S: AsRef<str>>(lines: &[S]) -> ScannedCard {
-    card_from_text_on(lines, today())
+    let today = Date::today();
+    let this_month = YearMonth {
+        year: u32::try_from(today.year).unwrap_or(0),
+        month: today.month,
+    };
+    card_from_text_on(lines, this_month)
 }
 
-/// A month, as (year, month).
-type Month = (u32, u32);
+/// A calendar month. Ordered by year, then month.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct YearMonth {
+    year: u32,
+    month: u32,
+}
 
-fn card_from_text_on<S: AsRef<str>>(lines: &[S], today: Month) -> ScannedCard {
+fn card_from_text_on<S: AsRef<str>>(lines: &[S], this_month: YearMonth) -> ScannedCard {
     let lines: Vec<&str> = lines.iter().map(AsRef::as_ref).collect();
-    let found = find_number(&lines);
-    let number_line = found.as_ref().map(|(_, line)| *line);
     ScannedCard {
-        number: found.map(|(number, _)| number),
-        expiry: find_expiry(&lines, today),
-        cardholder: find_cardholder(&lines, number_line),
+        number: find_number(&lines),
+        expiry: find_expiry(&lines, this_month),
+        cardholder: find_cardholder(&lines),
     }
 }
 
 // MARK: The number
 
+/// The most digits a line can have and still be one row of a number printed
+/// over several lines (vertical cards print 4 or 8 a row). A longer line is
+/// a whole number on its own, or not part of one.
+const MAX_ROW_DIGITS: usize = 8;
+
 /// Card numbers are printed in groups ("4242 4242 4242 4242", Amex's
-/// "3782 822463 10005"), on one line or, on some vertical cards, over a few.
-/// A candidate is always made of whole groups, and of every group in a run,
-/// so a misread digit fails the checksum instead of leaving a shorter run of
-/// groups that happens to pass.
+/// "3782 822463 10005"), on one line or, on some vertical cards, over a few
+/// rows. A candidate is always every group of a run: a whole run on one
+/// line, every row of a block of short digit-only lines, or a run that
+/// wraps from the end of one line onto the start of the next. Never part of
+/// one, so a misread digit fails the checksum instead of leaving a shorter
+/// run of groups that happens to pass.
 ///
-/// Returns the number and the line it ends on.
-fn find_number(lines: &[&str]) -> Option<(Zeroizing<String>, usize)> {
+/// The number, if exactly one candidate passes the card checks. Two that
+/// both pass (a 16-digit number, or that number and the digits on the line
+/// below it) mean the text can't tell which, so it's left blank.
+fn find_number(lines: &[&str]) -> Option<Zeroizing<String>> {
     let runs: Vec<Vec<Run>> = lines.iter().map(|line| digit_runs(line)).collect();
+    let mut candidates: Vec<Zeroizing<String>> = Vec::new();
+    let mut offer = |digits: &str| {
+        if payment::validate_card_number(digits).is_ok()
+            && !candidates.iter().any(|c| c.as_str() == digits)
+        {
+            candidates.push(Zeroizing::new(digits.to_owned()));
+        }
+    };
 
-    // Each run of groups on one line.
-    for (i, line_runs) in runs.iter().enumerate() {
+    // Each run on one line.
+    for line_runs in &runs {
         for run in line_runs {
-            if let Some(number) = card_number(&run.digits) {
-                return Some((number, i));
-            }
+            offer(&run.digits);
         }
     }
 
-    // Lines that are nothing but groups, read together: a number printed
-    // over two to four lines.
+    // A block of two to four short lines that are nothing but digits, read
+    // together: a number printed in rows.
+    let is_row = |line_runs: &[Run]| matches!(line_runs, [only] if only.is_whole_line() && only.digits.len() <= MAX_ROW_DIGITS);
     let mut start = 0;
-    while start < lines.len() {
-        if !is_only_digits(&runs[start]) {
-            start += 1;
-            continue;
-        }
-        let mut end = start;
-        while end + 1 < lines.len() && is_only_digits(&runs[end + 1]) {
-            end += 1;
-        }
-        for first in start..=end {
-            let mut joined = Zeroizing::new(String::new());
-            for (offset, line_runs) in runs[first..=end].iter().enumerate().take(4) {
-                joined.push_str(&line_runs[0].digits);
-                if offset > 0
-                    && let Some(number) = card_number(&joined)
-                {
-                    return Some((number, first + offset));
-                }
+    while start < runs.len() {
+        let end = (start..runs.len())
+            .take_while(|&i| is_row(&runs[i]))
+            .last()
+            .map_or(start, |last| last + 1);
+        if (2..=4).contains(&(end - start)) {
+            let mut joined = Zeroizing::new(String::with_capacity(32));
+            for row in &runs[start..end] {
+                joined.push_str(&row[0].digits);
             }
+            offer(&joined);
         }
-        start = end + 1;
+        start = end.max(start + 1);
     }
 
-    // A number that wraps: the run that ends one line, then the run that
-    // starts the next.
-    for i in 0..lines.len().saturating_sub(1) {
-        let (Some(last), Some(next)) = (runs[i].last(), runs[i + 1].first()) else {
+    // A run that wraps: the one ending a line, then the one starting the
+    // next. When both are whole lines of digits, only a long line followed
+    // by a short one can be a wrapped number; a short line followed by a
+    // long one (an Amex's front code above its number) isn't.
+    for pair in runs.windows(2) {
+        let (Some(last), Some(next)) = (pair[0].last(), pair[1].first()) else {
             continue;
         };
-        if last.at_end && next.at_start {
+        let both_whole = last.is_whole_line() && next.is_whole_line();
+        if last.at_end && next.at_start && !(both_whole && last.digits.len() <= MAX_ROW_DIGITS) {
             let mut joined = Zeroizing::new(String::with_capacity(32));
             joined.push_str(&last.digits);
             joined.push_str(&next.digits);
-            if let Some(number) = card_number(&joined) {
-                return Some((number, i + 1));
-            }
+            offer(&joined);
         }
     }
-    None
+
+    match candidates.len() {
+        1 => candidates.pop(),
+        _ => None,
+    }
 }
 
 /// Consecutive groups of digits in a line, with nothing else between them.
@@ -142,6 +163,12 @@ struct Run {
     /// Whether the run starts the line, or ends it.
     at_start: bool,
     at_end: bool,
+}
+
+impl Run {
+    fn is_whole_line(&self) -> bool {
+        self.at_start && self.at_end
+    }
 }
 
 /// The runs of digit groups in a line. Dashes count as spaces; any other
@@ -172,16 +199,16 @@ fn digit_runs(line: &str) -> Vec<Run> {
 }
 
 /// A token as digits, if it's a group of a card number. Text recognition
-/// sometimes reads an embossed 0 as O, 1 as I or l, 5 as S, or 8 as B; those
-/// are read as digits when most of the token already is.
+/// sometimes reads an embossed 0 as O or D, 1 as I, l, or |, 5 as S, or 8
+/// as B; those are read as digits when at least half the token already is.
 fn digit_group(token: &str) -> Option<Zeroizing<String>> {
-    let chars: Vec<char> = token.chars().collect();
-    let real = chars.iter().filter(|c| c.is_ascii_digit()).count();
-    if real == 0 || real * 2 < chars.len() || chars.len() > 19 {
+    let length = token.chars().count();
+    let digit_count = token.chars().filter(char::is_ascii_digit).count();
+    if digit_count == 0 || digit_count * 2 < length || length > 19 {
         return None;
     }
-    let mut out = Zeroizing::new(String::with_capacity(chars.len()));
-    for c in chars {
+    let mut out = Zeroizing::new(String::with_capacity(length));
+    for c in token.chars() {
         out.push(match c {
             '0'..='9' => c,
             'O' | 'o' | 'D' => '0',
@@ -194,116 +221,96 @@ fn digit_group(token: &str) -> Option<Zeroizing<String>> {
     Some(out)
 }
 
-fn is_only_digits(runs: &[Run]) -> bool {
-    matches!(runs, [only] if only.at_start && only.at_end)
-}
-
-/// The digits, if they make a card number a save would accept.
-fn card_number(digits: &str) -> Option<Zeroizing<String>> {
-    payment::validate_card_number(digits)
-        .ok()
-        .map(|_| Zeroizing::new(digits.to_owned()))
-}
-
 // MARK: The expiry
 
-/// Words printed just before a card's expiry date: "VALID THRU", "GOOD
-/// THRU", "EXP", "EXPIRES END". Not "VALID FROM" or "MEMBER SINCE".
+/// Words printed just before a card's expiry date, as in "VALID THRU",
+/// "GOOD THRU", "EXP", "EXPIRES", "VALID UNTIL". Not "VALID FROM" or
+/// "MEMBER SINCE".
 const EXPIRY_LABELS: &[&str] = &[
     "THRU",
     "THROUGH",
     "EXP",
-    "EXPS",
     "EXPIRES",
     "EXPIRY",
     "EXPIRATION",
     "UNTIL",
-    "END",
 ];
 
 /// The expiry: a date right after an expiry label, or else the latest date
 /// that hasn't passed, or else none. A labeled date wins even if it has
 /// passed, since an expired card can still be saved.
-fn find_expiry(lines: &[&str], today: Month) -> Option<String> {
-    let mut labeled: Option<Month> = None;
-    let mut latest: Option<Month> = None;
-    // The word before each date, which may end the line above.
-    let mut previous_word: Option<String> = None;
+fn find_expiry(lines: &[&str], this_month: YearMonth) -> Option<String> {
+    let mut labeled: Option<YearMonth> = None;
+    let mut latest: Option<YearMonth> = None;
+    // Whether the word before is an expiry label, which may end the line
+    // above.
+    let mut after_label = false;
     for line in lines {
         for word in line.split_whitespace() {
-            if let Some(date) = parse_date(word, today.0) {
-                let is_labeled = previous_word
-                    .as_deref()
-                    .is_some_and(|w| EXPIRY_LABELS.contains(&w));
-                if is_labeled {
-                    labeled = labeled.max(Some(date));
-                } else if date >= today {
-                    latest = latest.max(Some(date));
+            // A label may be stuck to its date: "EXP08/29", "THRU:08/29".
+            let (prefix, rest) = word.split_at(
+                word.find(|c: char| c.is_ascii_digit())
+                    .unwrap_or(word.len()),
+            );
+            let prefix = letters(prefix);
+            if let Some(date) = parse_date(rest, this_month.year) {
+                let is_labeled = if prefix.is_empty() {
+                    Some(after_label)
+                } else if is_expiry_label(&prefix) {
+                    Some(true)
+                } else {
+                    None // Some other word run into a date ("a8/27"): not a date.
+                };
+                match is_labeled {
+                    Some(true) => labeled = labeled.max(Some(date)),
+                    Some(false) if date >= this_month => latest = latest.max(Some(date)),
+                    _ => {}
                 }
+                after_label = false;
+                continue;
             }
-            previous_word = Some(label_word(word));
+            after_label = is_expiry_label(&letters(word));
         }
     }
     labeled
         .or(latest)
-        .map(|(year, month)| payment::format_expiry(month, year))
+        .map(|date| payment::format_expiry(date.month, date.year))
 }
 
-/// A word as a label to compare: upper case, without its punctuation
-/// ("Exp." → "EXP", "THRU:" → "THRU").
-fn label_word(word: &str) -> String {
-    word.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_uppercase)
-        .collect()
+fn is_expiry_label(word: &str) -> bool {
+    EXPIRY_LABELS.contains(&word)
 }
 
-/// "08/27" or "08/2027" as a plausible expiry: a real month, a year no
-/// more than 20 years away, and not before cards had chips.
-fn parse_date(word: &str, this_year: u32) -> Option<Month> {
-    let word = word.trim_matches(|c: char| !c.is_alphanumeric());
-    let (m, y) = word.split_once('/')?;
+/// A word's letters alone, in upper case, to compare with a list of words
+/// ("Exp." → "EXP", "THRU:" → "THRU"). Digits are left out, and since an O
+/// in a card's digits may be a 0, it's wiped too.
+fn letters(word: &str) -> Zeroizing<String> {
+    Zeroizing::new(
+        word.chars()
+            .filter(|c| c.is_alphabetic())
+            .flat_map(char::to_uppercase)
+            .collect(),
+    )
+}
+
+/// "08/27" or "08/2027", with any punctuation after it, as a plausible
+/// expiry: a real month and a year no more than 20 years away.
+fn parse_date(text: &str, this_year: u32) -> Option<YearMonth> {
+    let text = text.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let (m, y) = text.split_once('/')?;
     let all_digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
     if !(all_digits(m) && all_digits(y) && m.len() <= 2) {
         return None;
     }
-    let (month, year) = payment::parse_expiry(word).ok()?;
-    payment::validate_expiry_in(word, this_year).ok()?;
-    (year >= 2000).then_some((year, month))
-}
-
-/// This month, from the system clock.
-fn today() -> Month {
-    let days = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() / 86_400);
-    month_of_day(days)
-}
-
-/// The month a day falls in, counting days from 1970-01-01. (Howard
-/// Hinnant's civil-from-days algorithm, keeping only what a month needs.)
-fn month_of_day(days: u64) -> Month {
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let day_of_era = z % 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted_month = (5 * day_of_year + 2) / 153;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
-    } else {
-        shifted_month - 9
-    };
-    let year = year_of_era + era * 400 + u64::from(month <= 2);
-    (year as u32, month as u32)
+    let (month, year) = payment::checked_expiry(text, this_year).ok()?;
+    (year >= 2000).then_some(YearMonth { year, month })
 }
 
 // MARK: The cardholder
 
 /// Words on a card that aren't a person's name: networks, card tiers and
-/// products, printed wording, and common issuers. A line with any of them
-/// isn't taken as the name.
+/// products, printed wording, kinds of business, and common issuers. A line
+/// with any of them, or with an [`EXPIRY_LABELS`] word, isn't a name.
 const NOT_NAMES: &[&str] = &[
     // Networks.
     "VISA",
@@ -364,17 +371,10 @@ const NOT_NAMES: &[&str] = &[
     "SECURED",
     // Printed wording.
     "VALID",
-    "THRU",
-    "THROUGH",
     "GOOD",
     "FROM",
-    "UNTIL",
     "MEMBER",
     "SINCE",
-    "EXP",
-    "EXPIRES",
-    "EXPIRY",
-    "EXPIRATION",
     "DATE",
     "MONTH",
     "YEAR",
@@ -396,6 +396,21 @@ const NOT_NAMES: &[&str] = &[
     "NAME",
     "CARDHOLDER",
     "HOLDER",
+    "THANK",
+    "YOU",
+    "WELCOME",
+    // Kinds of business.
+    "INC",
+    "LLC",
+    "LTD",
+    "LIMITED",
+    "CO",
+    "CORP",
+    "CORPORATION",
+    "COMPANY",
+    "GROUP",
+    "PLC",
+    "GMBH",
     // Kinds of issuer, and common issuers.
     "BANK",
     "BANCO",
@@ -434,32 +449,27 @@ const NOT_NAMES: &[&str] = &[
     "CHIME",
 ];
 
-/// The cardholder: the line nearest the card number (after it, on a tie)
-/// that reads as a name, or the last one when there's no number. A name is
-/// 2–4 words of letters, which may have an apostrophe, hyphen, or period
-/// ("J. O'NEIL"), none of them a [`NOT_NAMES`] word.
-fn find_cardholder(lines: &[&str], number_line: Option<usize>) -> Option<String> {
-    let mut names = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| looks_like_name(line));
-    let (_, best) = match number_line {
-        Some(n) => names.min_by_key(|(i, _)| (i.abs_diff(n), *i < n)),
-        None => names.next_back(),
-    }?;
-    Some(best.split_whitespace().collect::<Vec<_>>().join(" "))
+/// The cardholder: the one line that reads as a name, 2–4 words of letters
+/// and nothing else, none of them a [`NOT_NAMES`] or [`EXPIRY_LABELS`] word.
+/// When more than one line does (a business card's company and its holder),
+/// it can't tell which, so it's left blank.
+fn find_cardholder(lines: &[&str]) -> Option<String> {
+    let mut names = lines.iter().filter(|line| looks_like_name(line));
+    let name = names.next()?;
+    if names.next().is_some() {
+        return None;
+    }
+    Some(name.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 fn looks_like_name(line: &str) -> bool {
     let words: Vec<&str> = line.split_whitespace().collect();
     (2..=4).contains(&words.len())
         && words.iter().all(|word| {
-            let letters = word.chars().filter(|c| c.is_alphabetic()).count();
-            letters > 0
-                && word
-                    .chars()
-                    .all(|c| c.is_alphabetic() || matches!(c, '\'' | '’' | '-' | '.'))
-                && !NOT_NAMES.contains(&label_word(word).as_str())
+            word.chars().all(char::is_alphabetic) && {
+                let word = letters(word);
+                !NOT_NAMES.contains(&word.as_str()) && !is_expiry_label(&word)
+            }
         })
 }
 
@@ -467,14 +477,32 @@ fn looks_like_name(line: &str) -> bool {
 mod tests {
     use super::*;
 
-    const TODAY: Month = (2026, 12);
+    const THIS_MONTH: YearMonth = YearMonth {
+        year: 2026,
+        month: 12,
+    };
 
     fn scan(lines: &[&str]) -> ScannedCard {
-        card_from_text_on(lines, TODAY)
+        card_from_text_on(lines, THIS_MONTH)
     }
 
     fn number(card: &ScannedCard) -> Option<&str> {
         card.number.as_deref().map(String::as_str)
+    }
+
+    /// `body` with the Luhn check digit that makes it a valid number.
+    fn with_check_digit(body: &str) -> String {
+        (0..10)
+            .map(|d| format!("{body}{d}"))
+            .find(|n| payment::luhn(n))
+            .unwrap()
+    }
+
+    /// `body` with a check digit that fails Luhn.
+    fn with_wrong_check_digit(body: &str) -> String {
+        let right = with_check_digit(body);
+        let last = right.chars().last().unwrap().to_digit(10).unwrap();
+        format!("{body}{}", (last + 1) % 10)
     }
 
     #[test]
@@ -509,6 +537,18 @@ mod tests {
     }
 
     #[test]
+    fn never_joins_an_amex_front_code_onto_a_misread_number() {
+        // A misread Amex number, and the front code above it, that together
+        // pass the checksum as a 19-digit number.
+        let code = (1000..10_000)
+            .map(|n| n.to_string())
+            .find(|code| payment::validate_card_number(&format!("{code}378282246310009")).is_ok())
+            .unwrap();
+        let card = scan(&[code.as_str(), "3782 822463 10009"]);
+        assert_eq!(card.number, None);
+    }
+
+    #[test]
     fn reads_a_flat_number_printed_without_spaces() {
         let card = scan(&["5555555555554444", "Exp. 11/2031"]);
         assert_eq!(number(&card), Some("5555555555554444"));
@@ -517,7 +557,27 @@ mod tests {
     }
 
     #[test]
-    fn reads_a_vertical_card_with_the_number_over_several_lines() {
+    fn reads_long_numbers() {
+        for length in [17, 18, 19] {
+            let digits = with_check_digit(
+                &"6011"
+                    .chars()
+                    .chain("1".repeat(length - 5).chars())
+                    .collect::<String>(),
+            );
+            assert_eq!(digits.len(), length);
+            let grouped: Vec<String> = digits
+                .as_bytes()
+                .chunks(4)
+                .map(|g| String::from_utf8(g.to_vec()).unwrap())
+                .collect();
+            let card = scan(&[grouped.join(" ").as_str()]);
+            assert_eq!(number(&card), Some(digits.as_str()), "{length} digits");
+        }
+    }
+
+    #[test]
+    fn reads_a_vertical_card_with_the_number_in_rows() {
         let card = scan(&["Ada Lovelace", "6011", "1111", "1111", "1117", "12/28"]);
         assert_eq!(number(&card), Some("6011111111111117"));
         assert_eq!(card.expiry.as_deref(), Some("12/28"));
@@ -528,17 +588,43 @@ mod tests {
     }
 
     #[test]
+    fn reads_every_row_of_a_number_or_none() {
+        // The first three rows pass as a 12-digit number; all four don't.
+        let body = with_check_digit("90031111222");
+        assert!(payment::validate_card_number(&body).is_ok());
+        let rows = [&body[..4], &body[4..8], &body[8..], "0001"];
+        assert!(payment::validate_card_number(&rows.concat()).is_err());
+        assert_eq!(scan(&rows).number, None);
+    }
+
+    #[test]
     fn reads_a_number_that_wraps_onto_the_next_line() {
         let card = scan(&["Card no. 4242 4242", "4242 4242 debit"]);
         assert_eq!(number(&card), Some("4242424242424242"));
+
+        // A 19-digit number wrapping after 16 digits.
+        let long = with_check_digit("601111111111111111");
+        assert!(payment::validate_card_number(&long[..16]).is_err());
+        let card = scan(&[&long[..16], &long[16..]]);
+        assert_eq!(number(&card), Some(long.as_str()));
+    }
+
+    #[test]
+    fn leaves_a_number_blank_when_it_could_be_two() {
+        // A 16-digit number that passes alone, and as a 19-digit number with
+        // the digits on the line below.
+        let long = with_check_digit("424242424242424200");
+        assert!(payment::validate_card_number(&long[..16]).is_ok());
+        let card = scan(&["4242 4242 4242 4242", &long[16..]]);
+        assert_eq!(card.number, None);
     }
 
     #[test]
     fn reads_digits_mistaken_for_letters() {
-        let card = scan(&["4242 4242 4242 4Z42"]);
-        assert_eq!(card.number, None, "only look-alikes of digits");
         let card = scan(&["4000 O566 S566 5SS6"]);
         assert_eq!(number(&card), Some("4000056655665556"));
+        let card = scan(&["4242 4242 4242 4Z42"]);
+        assert_eq!(card.number, None, "only look-alikes of digits");
         assert_eq!(scan(&["VISA SIGNATURE"]).number, None, "words stay words");
     }
 
@@ -546,11 +632,17 @@ mod tests {
     fn never_takes_part_of_a_misread_number() {
         // One digit misread: the whole run fails its checksum, and no
         // shorter run of its groups is offered instead.
-        let card = scan(&["4242 4242 4242 4241"]);
-        assert_eq!(card.number, None);
-        assert!(payment::validate_card_number("100000000008").is_ok());
-        let card = scan(&["1000 0000 0008 4243"]);
-        assert_eq!(card.number, None, "not 1000 0000 0008 alone");
+        assert_eq!(scan(&["4242 4242 4242 4241"]).number, None);
+        let prefix = with_check_digit("10000000000");
+        let misread = with_wrong_check_digit(&format!("{prefix}424"));
+        let grouped = format!(
+            "{} {} {} {}",
+            &misread[..4],
+            &misread[4..8],
+            &misread[8..12],
+            &misread[12..]
+        );
+        assert_eq!(scan(&[grouped.as_str()]).number, None, "not {prefix} alone");
     }
 
     #[test]
@@ -572,6 +664,12 @@ mod tests {
         // A label at the end of the line above.
         let card = scan(&["VALID", "THRU", "05/27", "11/29"]);
         assert_eq!(card.expiry.as_deref(), Some("05/27"));
+
+        // A label stuck to its date.
+        for stuck in ["EXP08/29", "THRU:08/29", "Exp.08/29"] {
+            let card = scan(&[stuck, "11/30"]);
+            assert_eq!(card.expiry.as_deref(), Some("08/29"), "{stuck}");
+        }
     }
 
     #[test]
@@ -588,7 +686,15 @@ mod tests {
 
     #[test]
     fn ignores_dates_that_cant_be_an_expiry() {
-        for bad in ["13/27", "00/27", "08/99", "8/2", "1/2/27", "a8/27"] {
+        for bad in [
+            "13/27",
+            "00/27",
+            "08/99",
+            "8/2",
+            "1/2/27",
+            "a8/27",
+            "FROM08/29",
+        ] {
             assert_eq!(scan(&[bad]).expiry, None, "{bad}");
         }
         assert_eq!(scan(&["(08/29)"]).expiry.as_deref(), Some("08/29"));
@@ -601,14 +707,18 @@ mod tests {
             "WELLS FARGO",
             "VALID THRU",
             "WORLD ELITE",
+            "THANK YOU",
+            "ACME WIDGETS INC",
             "SAMUS",
             "SAMUS ARAN 2",
+            "J. O'NEIL",
+            "MARY-JANE WATSON",
             "THE QUICK BROWN FOX JUMPS",
             "AUTHORIZED SIGNATURE",
         ] {
             assert_eq!(scan(&[not_a_name]).cardholder, None, "{not_a_name}");
         }
-        for name in ["J. O'NEIL", "MARY-JANE WATSON", "José Álvarez Ruiz"] {
+        for name in ["SAMUS ARAN", "José Álvarez Ruiz"] {
             assert_eq!(scan(&[name]).cardholder.as_deref(), Some(name), "{name}");
         }
         assert_eq!(
@@ -619,20 +729,10 @@ mod tests {
     }
 
     #[test]
-    fn takes_the_name_nearest_the_number() {
-        let card = scan(&["ACME WIDGETS INC", "4242 4242 4242 4242", "SAMUS ARAN"]);
-        assert_eq!(
-            card.cardholder.as_deref(),
-            Some("SAMUS ARAN"),
-            "after wins a tie"
-        );
-        let card = scan(&[
-            "SAMUS ARAN",
-            "4242 4242 4242 4242",
-            "VISA",
-            "ACME WIDGETS INC",
-        ]);
-        assert_eq!(card.cardholder.as_deref(), Some("SAMUS ARAN"));
+    fn leaves_the_name_blank_when_two_lines_could_be_it() {
+        let card = scan(&["ACME WIDGETS", "4242 4242 4242 4242", "SAMUS ARAN"]);
+        assert_eq!(card.cardholder, None);
+        assert_eq!(number(&card), Some("4242424242424242"));
     }
 
     #[test]
@@ -655,14 +755,5 @@ mod tests {
             serde_json::to_string(&card).unwrap(),
             r#"{"number":"4242424242424242"}"#
         );
-    }
-
-    #[test]
-    fn knows_what_month_it_is() {
-        assert_eq!(month_of_day(0), (1970, 1));
-        assert_eq!(month_of_day(31), (1970, 2));
-        assert_eq!(month_of_day(11_016), (2000, 2), "2000-02-29");
-        assert_eq!(month_of_day(11_017), (2000, 3));
-        assert_eq!(month_of_day(20_804), (2026, 12), "2026-12-17");
     }
 }

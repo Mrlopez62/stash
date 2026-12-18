@@ -5,7 +5,9 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 ## [Unreleased]
 
 ### Added
-- **Scan a card's front to fill in a new card** (coming to the iPhone and Mac apps). stash's core now reads a card's number, expiry, and cardholder from the text the apps recognize in a picture: `stash_scan_card` for the iPhone and `scan_card` in `stash app-server` for the Mac. It takes only a number that passes the card checks, made of whole printed groups, prefers the date after "VALID THRU", "EXP", and similar labels, and leaves the name blank unless a line clearly reads as one. It never reads the security code, PIN, or ZIP, and it remembers nothing between pictures.
+- **Scan a card on the iPhone.** When adding a card, point the camera at its front to fill in the number, expiry, and name, then check them, add the security code, and save. Nothing is saved until you do, the camera is on only while scanning, and no picture is kept.
+- **Scan a card on the Mac.** When adding a card, use the Mac's camera (or a nearby iPhone, through Continuity Camera), or paste or drop a photo of its front, to fill in the number, expiry, and name. Nothing is saved until you check them and save, and no picture is kept.
+- **Both read cards the same way,** through stash's core: a number only when it passes the card checks using every printed group, the date after "VALID THRU", "EXP", and similar labels (or else the latest one that hasn't passed), and a name only when exactly one line reads as one. Anything the text leaves in doubt is left blank. The security code, PIN, and ZIP are never read.
 - **Recovery codes for logins,** in the Mac and iPhone apps. Paste the backup codes a site gives you with 2FA, one per line, when adding or editing a login. They stay hidden until revealed, and each has its own copy button. From the terminal, `stash://github#recovery-codes` reads them. `stash export --phone --logins` leaves them on your Mac.
 
 ### Changed

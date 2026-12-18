@@ -4,6 +4,7 @@
 
 pub mod card_scan;
 pub mod crypto;
+pub mod date;
 mod edit;
 mod error;
 pub mod field;
