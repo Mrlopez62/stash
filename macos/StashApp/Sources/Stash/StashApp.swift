@@ -342,6 +342,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let codes = try await b.reveal("selftest/github", field: ItemText.recoveryCodes, password: nil)
             say("\(ItemText.codes(in: codes) == ["aaaa-1111", "bbbb-2222"] ? "" : "FAIL: ")after edit, recovery codes kept")
             say("generate: \(try await b.generate(length: 20, symbols: false).count) chars")
+            let scanned = try await b.scanCard(lines: ["VISA", "4242 4242 4242 4242", "VALID THRU 08/29", "SAMUS ARAN"])
+            let expected = ScannedCard(number: "4242424242424242", expiry: "08/29", cardholder: "SAMUS ARAN")
+            say("\(scanned == expected ? "" : "FAIL: ")scan card: \(scanned)")
             try await b.delete("selftest/github")
             // A card needs Touch ID or the master password. Without Touch ID
             // set up (a throwaway vault), the backend asks for the password.

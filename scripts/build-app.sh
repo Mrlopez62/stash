@@ -42,6 +42,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSHumanReadableCopyright</key><string>MIT License</string>
+    <key>NSCameraUsageDescription</key><string>stash uses the camera only while you're scanning a card to add it. No pictures are saved or sent anywhere.</string>
 </dict>
 </plist>
 PLIST

@@ -50,6 +50,9 @@ protocol VaultBackend: AnyObject {
     func edit(_ request: EditRequest, password: String?) async throws
     func delete(_ name: String) async throws
     func generate(length: Int, symbols: Bool) async throws -> String
+    /// The card details the core finds in one picture's text, line by line.
+    /// Needs no unlock; the backend remembers nothing.
+    func scanCard(lines: [String]) async throws -> ScannedCard
     func enableTouchID(password: String) async throws
     func sshGenerate(name: String, comment: String?, password: String?) async throws -> SSHKeyInfo
     func sshImport(name: String, key: String, passphrase: String?, password: String?) async throws -> SSHKeyInfo
@@ -221,6 +224,9 @@ final class RPCBackend: VaultBackend, @unchecked Sendable {
     func generate(length: Int, symbols: Bool) async throws -> String {
         struct Wrapper: Decodable { let password: String }
         return try await call("generate", ["length": length, "symbols": symbols], as: Wrapper.self).password
+    }
+    func scanCard(lines: [String]) async throws -> ScannedCard {
+        try await call("scan_card", ["lines": lines], as: ScannedCard.self)
     }
     func enableTouchID(password: String) async throws { _ = try await call("enable_touch_id", ["password": password]) }
     func sshGenerate(name: String, comment: String?, password: String?) async throws -> SSHKeyInfo {

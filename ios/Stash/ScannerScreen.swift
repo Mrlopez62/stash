@@ -1,26 +1,8 @@
 // The screen both of stash's scanners (2FA QR codes, cards) are drawn in:
-// the camera once it may be used, or else why it can't be, and a way back.
+// the camera once it may be used (CameraAccess, shared with the Mac), or
+// else why it can't be, and a way back.
 
-import AVFoundation
 import SwiftUI
-
-enum CameraAccess {
-    case unknown, allowed, denied, noCamera
-
-    static var current: CameraAccess {
-        guard AVCaptureDevice.default(for: .video) != nil else { return .noCamera }
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
-        case .authorized: return .allowed
-        case .notDetermined: return .unknown
-        default: return .denied
-        }
-    }
-
-    /// Asks, the first time; the answer sticks.
-    static func request() async -> CameraAccess {
-        await AVCaptureDevice.requestAccess(for: .video) ? .allowed : .denied
-    }
-}
 
 /// Which scanner a screen is, and what it says when the camera can't be used.
 enum ScannerKind {

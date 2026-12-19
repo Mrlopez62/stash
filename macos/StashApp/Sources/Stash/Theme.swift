@@ -157,6 +157,17 @@ struct SecondaryButtonStyle: ButtonStyle {
     }
 }
 
+extension View {
+    /// The dashed amber outline that shows a dragged picture will be read here.
+    func dropOutline(_ shown: Bool, cornerRadius: CGFloat, lineWidth: CGFloat = 2, maxWidth: CGFloat? = nil) -> some View {
+        overlay(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(Color.keyholeAmber, style: StrokeStyle(lineWidth: lineWidth, dash: [lineWidth * 3, lineWidth * 2]))
+                .frame(maxWidth: maxWidth)
+                .opacity(shown ? 1 : 0))
+    }
+}
+
 /// A small square icon button (copy, reveal, close).
 struct IconButton: View {
     let symbol: String

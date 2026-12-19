@@ -38,7 +38,6 @@ enum QRScanError: LocalizedError {
     case noCode
     case notTwoFactor
     case needsPermission
-    case unreadableImage
 
     var errorDescription: String? {
         switch self {
@@ -46,7 +45,6 @@ enum QRScanError: LocalizedError {
         case .notTwoFactor: "That QR code isn't a 2FA setup code."
         case .needsPermission:
             "stash needs Screen Recording permission to scan the screen. Allow it in System Settings → Privacy & Security → Screen & System Audio Recording, then try again. Or paste a screenshot instead."
-        case .unreadableImage: "That file isn't an image stash can read."
         }
     }
 }
@@ -113,16 +111,7 @@ enum QRScanner {
         if let text = pb.string(forType: .string), let setup = OTPSetup(uri: text) {
             return setup
         }
-        guard let image = NSImage(pasteboard: pb)?.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            throw QRScanError.noCode
-        }
-        return try setup(in: image)
-    }
-
-    static func fromFile(_ url: URL) throws -> OTPSetup {
-        guard let image = NSImage(contentsOf: url)?.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            throw QRScanError.unreadableImage
-        }
+        guard let image = ImageInput.fromPasteboard() else { throw QRScanError.noCode }
         return try setup(in: image)
     }
 
@@ -132,7 +121,8 @@ enum QRScanner {
         panel.allowedContentTypes = [.image]
         panel.message = "Choose a screenshot of the 2FA QR code"
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
-        return try fromFile(url)
+        guard let image = ImageInput.image(at: url) else { throw ImageInputError.unreadable }
+        return try setup(in: image)
     }
 }
 

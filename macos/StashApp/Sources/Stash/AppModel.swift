@@ -443,6 +443,16 @@ final class AppModel: ObservableObject {
         await call { b, _ in try await b.generate(length: length, symbols: symbols) }
     }
 
+    /// What the core reads in one picture's text. Not through `call`: a
+    /// camera asks several times a second, and this needs no unlock, so
+    /// there's no spinner, prompt, or error banner. A photo that can't be
+    /// read says so (CardScanProblem); a camera picture that can't be is
+    /// skipped, since the next comes a moment later.
+    func scanCard(_ lines: [String]) async throws -> ScannedCard {
+        guard let backend else { throw CardScanProblem.couldNotRead }
+        return try await backend.scanCard(lines: lines)
+    }
+
     // MARK: - Quick Access
 
     /// Copy an item's main value without opening it.
@@ -625,6 +635,12 @@ final class MockBackend: VaultBackend {
     }
     func delete(_ name: String) async throws {}
     func generate(length: Int, symbols: Bool) async throws -> String { "q7#Vd!xP2m@Kz9&Lw4$Rt8" }
+    func scanCard(lines: [String]) async throws -> ScannedCard {
+        // Sample data only: the real reading is the core's.
+        let cardNumberLengths = 12...19
+        let number = lines.lazy.map { $0.filter(\.isNumber) }.first { cardNumberLengths.contains($0.count) }
+        return ScannedCard(number: number)
+    }
     func enableTouchID(password: String) async throws {}
     func sshGenerate(name: String, comment: String?, password: String?) async throws -> SSHKeyInfo {
         if !items.contains(where: { $0.name == name }) {
