@@ -653,6 +653,36 @@ fn a_request_too_long_to_show_in_full_is_refused() {
 }
 
 #[test]
+fn every_prompt_shown_fits_in_full_with_who_asks() {
+    // Requests near the limit: the client's name and the launcher come on
+    // top of the request, and the whole prompt must still fit.
+    let f = Fixture::new();
+    let calls: Vec<Value> = (100..=520)
+        .step_by(6)
+        .map(|n| {
+            run_call(
+                &["echo", &"x".repeat(n)],
+                json!({"T": "stash://github/token"}),
+            )
+        })
+        .collect();
+    let results = f.mcp(&[], &calls);
+    let prompts = f.raw_prompts();
+    assert!(!prompts.is_empty(), "{results:?}");
+    for logged in &prompts {
+        // The fake helper labels each prompt with its mode.
+        let prompt = logged.split_once(": ").unwrap().1;
+        assert!(
+            prompt.chars().count() <= 500,
+            "{} characters: {prompt}",
+            prompt.chars().count()
+        );
+    }
+    let refused = results.iter().filter(|r| r["isError"] == true).count();
+    assert_eq!(refused + prompts.len(), calls.len(), "{results:?}");
+}
+
+#[test]
 fn the_audit_log_has_the_whole_request_but_no_plain_values() {
     let f = Fixture::new();
     let echo = format!("echo {} the-end", "x".repeat(100));

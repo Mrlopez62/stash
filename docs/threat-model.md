@@ -212,7 +212,7 @@ AI agents talk to `stash mcp` over stdio. The design assumes the agent may be co
 
 - **Per-use approval:** every `run_with_secrets` and `request_secret` call needs a Touch ID match.
   - The system dialog shows the client's name and everything the agent chose: the program's full path and arguments, the directory it runs in, every variable it sets, and which variable gets which secret. Characters that can't be seen, or that reorder text, are spelled out (`<U+202E>`). The prompt, the audit log, and the command that runs all come from one description.
-  - Nothing is shortened. A request over 500 characters is refused before any prompt. (With `--no-approval` there's no prompt, so no limit.)
+  - Nothing is shortened. A request whose prompt would be over 500 characters, counting the agent's name and what started it, is refused before any prompt. (With `--no-approval` there's no prompt, so no limit.)
   - The program is found on the *server's* `PATH`, never one the agent sets, and the path shown is the one that runs.
   - For a command that gets secrets, variables known to change which code runs or where it connects are refused: `PATH`, `HOME`, `LD_*`, `DYLD_*`, `NODE_OPTIONS`, `PYTHON*`, `BASH_ENV`, `GIT_SSH_COMMAND`, `GIT_CONFIG*`, proxies, certificate settings, `STASH_*`, and similar. No list can name them all (`OPENAI_BASE_URL`, say), which is why the rest are shown.
   - The first request's unlock prompt counts as its approval, so there's one prompt per request, not two.

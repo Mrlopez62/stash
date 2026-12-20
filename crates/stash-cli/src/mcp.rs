@@ -46,8 +46,9 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_TIMEOUT: Duration = Duration::from_secs(900);
 /// Output kept per stream; beyond this only the tail is returned.
 const MAX_OUTPUT: usize = 64 * 1024;
-/// The longest request (in characters) a prompt is asked to show. A longer
-/// one is refused, never shortened.
+/// The longest prompt (in characters, including who asks and how) a
+/// request may need. A longer one is refused, never shortened. Checked on a
+/// real Mac: about 580 fit in the Touch ID dialog.
 const MAX_SHOWN: usize = 500;
 /// The most of a command the audit log keeps. Anything approved is shorter.
 const MAX_LOGGED: usize = 4000;
@@ -384,8 +385,10 @@ impl<P: Prompt> Server<P> {
         let mut resolved: Vec<(String, Zeroizing<Vec<u8>>)> = Vec::new();
         if !names.is_empty() {
             request.check_variables()?;
-            let purpose = request.describe();
-            let length = purpose.chars().count();
+            // Measure the whole prompt: the client's name and the launcher
+            // chain come on top of the request itself.
+            let reason = self.reason(&request.describe());
+            let length = reason.chars().count();
             if length > MAX_SHOWN && !self.opts.no_approval {
                 return Err(Refusal::new(
                     Outcome::Blocked,
@@ -399,7 +402,6 @@ impl<P: Prompt> Server<P> {
             // values only after approval, so a 2FA code is fresh when the
             // command starts.
             let allow_payments = self.opts.allow_payments;
-            let reason = self.reason(&purpose);
             // A locked vault unlocks on a prompt naming this request, which
             // approves it.
             let mut vault = self
