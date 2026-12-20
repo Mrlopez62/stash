@@ -255,3 +255,44 @@ fn a_trigger_planted_in_the_vault_file_never_changes_an_item() {
     let out = run(&["get", "api/token"], "");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "original");
 }
+
+/// On Linux, another program running as you can't read a stash process's
+/// memory through `/proc` (where the session agent keeps the vault key).
+#[cfg(target_os = "linux")]
+#[test]
+fn other_programs_cant_read_a_stash_processs_memory() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, Instant};
+    // Root can read any process's memory; this guards against your own user.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let (dir, helper) = ready();
+    // `stash mcp` waits for requests, so it stays running.
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_stash"))
+        .arg("mcp")
+        .env("STASH_AI_AGENTS", "stash-test-agent")
+        .env("STASH_VAULT", dir.path().join("vault.db"))
+        .env("STASH_AGENT_SOCK", dir.path().join("agent.sock"))
+        .env("STASH_TOUCHID_HELPER", &helper)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mem = format!("/proc/{}/mem", child.id());
+    // A process that isn't dumpable has its /proc files owned by root.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut owner = None;
+    while Instant::now() < deadline {
+        owner = std::fs::metadata(&mem).ok().map(|m| m.uid());
+        if owner == Some(0) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let readable = std::fs::File::open(&mem).is_ok();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(owner, Some(0), "{mem} is still owned by you");
+    assert!(!readable, "{mem} could be opened");
+}
