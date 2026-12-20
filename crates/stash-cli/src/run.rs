@@ -101,11 +101,14 @@ pub fn run(
         })
         .collect();
     if !references.is_empty() {
+        // Every secret any file asks for, even one a later file overrides:
+        // this unlock approves each file whole.
         let described: Vec<String> = references.iter().map(|(_, r)| r.describe()).collect();
+        let asked = requests.iter().flat_map(|r| r.names.iter());
         let shown_program = text::quoted(&program.to_string_lossy());
         let mut purpose = format!(
             "run {shown_program} with {}",
-            text::secrets(described.iter().map(String::as_str))
+            text::secrets(described.iter().chain(asked).map(String::as_str))
         );
         if !requests.is_empty() {
             let files: Vec<String> = requests.iter().map(|r| text::path(&r.path)).collect();

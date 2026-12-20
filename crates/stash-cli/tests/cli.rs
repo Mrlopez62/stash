@@ -833,9 +833,10 @@ fn a_file_asking_for_too_many_secrets_to_show_lists_them_in_the_terminal() {
 fn an_unlock_cut_short_never_approves_a_file() {
     // Lists of growing length, around where the unlock's dialog (which
     // adds who asks) has to be cut. Whenever it's cut, a second prompt
-    // must ask for the approval.
+    // must ask for the approval, including when the request alone would
+    // have fit and only the added words pushed it over.
     let (dir, helper) = init_with_touch_id();
-    let (mut cut, mut whole) = (0, 0);
+    let (mut cut, mut whole, mut cut_by_wrapping) = (0, 0, 0);
     for count in 1..=30 {
         let env = dir.path().join(format!("{count}.env"));
         let lines: String = (0..count)
@@ -843,7 +844,7 @@ fn an_unlock_cut_short_never_approves_a_file() {
             .collect();
         std::fs::write(&env, lines).unwrap();
         let before = prompt_reasons(&dir).len();
-        stash_interactive(&dir, &helper)
+        let out = stash_interactive(&dir, &helper)
             .env("STASH_SESSION_TIMEOUT", "0")
             .arg("trust")
             .arg(&env)
@@ -852,13 +853,26 @@ fn an_unlock_cut_short_never_approves_a_file() {
         let reasons = prompt_reasons(&dir).split_off(before);
         if reasons[0].contains("full request is in the terminal") {
             cut += 1;
+            // The whole request was printed in the terminal.
+            let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+            let request = stderr
+                .split_once("unlock your vault for “")
+                .and_then(|(_, rest)| rest.split_once("”, requested by "))
+                .map(|(request, _)| request.chars().count())
+                .unwrap_or_else(|| panic!("{count} secrets: {stderr}"));
+            if request <= 500 {
+                cut_by_wrapping += 1;
+            }
             assert_eq!(reasons.len(), 2, "{count} secrets: {reasons:?}");
         } else {
             whole += 1;
             assert_eq!(reasons.len(), 1, "{count} secrets: {reasons:?}");
         }
     }
-    assert!(cut > 0 && whole > 0, "{cut} cut, {whole} whole");
+    assert!(
+        cut > 0 && whole > 0 && cut_by_wrapping > 0,
+        "{cut} cut ({cut_by_wrapping} only by the added words), {whole} whole"
+    );
 }
 
 #[test]
@@ -1073,6 +1087,36 @@ fn run_does_not_hang_on_background_grandchildren() {
         .success()
         .stdout("hi\n");
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn a_secret_a_later_file_overrides_is_still_shown_before_approval() {
+    // The unlock approves each file whole, so its prompt must name the
+    // secret the first file asks for, though the second overrides it.
+    let (dir, helper) = init_with_touch_id();
+    for name in ["prod-db", "harmless"] {
+        stash(&dir)
+            .args(["add", name])
+            .write_stdin("v")
+            .assert()
+            .success();
+    }
+    let first = dir.path().join("a.env");
+    let second = dir.path().join("b.env");
+    std::fs::write(&first, "TOKEN=stash://prod-db\n").unwrap();
+    std::fs::write(&second, "TOKEN=stash://harmless\n").unwrap();
+    stash_interactive(&dir, &helper)
+        .env("STASH_SESSION_TIMEOUT", "0")
+        .args(["run", "--env-file"])
+        .arg(&first)
+        .arg("--env-file")
+        .arg(&second)
+        .args(["--", "true"])
+        .assert()
+        .success();
+    let reasons = prompt_reasons(&dir);
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(reasons[0].contains("prod-db"), "{reasons:?}");
 }
 
 #[test]
