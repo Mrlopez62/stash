@@ -130,7 +130,9 @@ function closeMenu(tabId) {
 /// ours inside a tab), our in-page script, or nobody we answer.
 function senderKind(sender) {
   if (sender.id !== chrome.runtime.id) return null;
-  const ours = (page) => sender.url?.startsWith(chrome.runtime.getURL(page));
+  // Our own address, not `getURL`: for pages a site may frame, newer Chrome
+  // gives `getURL` a random address that the sender's never matches.
+  const ours = (page) => sender.url?.startsWith(`${location.protocol}//${location.host}/${page}`);
   if (ours("popup.html")) return "popup";
   if (ours("menu.html") && sender.tab) return "menu";
   if (ours("save.html") && sender.tab) return "save";

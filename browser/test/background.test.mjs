@@ -8,6 +8,9 @@ import vm from "node:vm";
 const SOURCE = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
 const EXT = "chrome-extension://ext/";
 
+/// Timers that don't keep the tests running: a pending save waits minutes.
+const quietTimeout = (fn, ms) => setTimeout(fn, ms).unref();
+
 /// A fresh background script with a fake browser around it. `host` answers
 /// native-messaging requests; everything the script does is recorded.
 function load(host, tabUrl = "https://shop.example/checkout") {
@@ -26,7 +29,9 @@ function load(host, tabUrl = "https://shop.example/checkout") {
   const chrome = {
     runtime: {
       id: "ext",
-      getURL: (p) => EXT + p,
+      // Chrome hides these two behind a random address (`use_dynamic_url`);
+      // the sender's own address is still the fixed one.
+      getURL: (p) => (/^(menu|save)\.html/.test(p) ? "chrome-extension://0acc3013-74b1/" : EXT) + p,
       connectNative: () => port,
       onMessage: event("message"),
       onConnect: event("connect"),
@@ -50,7 +55,7 @@ function load(host, tabUrl = "https://shop.example/checkout") {
     },
     action: { openPopup: async () => {} },
   };
-  vm.runInNewContext(SOURCE, { chrome, crypto: globalThis.crypto, setTimeout, URL, console });
+  vm.runInNewContext(SOURCE, { chrome, crypto: globalThis.crypto, setTimeout: quietTimeout, URL, console, location: new URL(`${EXT}background.js`) });
   /// Send a message as `sender` would; resolves with the reply, or
   /// `undefined` if the background ignored it.
   const send = (message, sender) =>

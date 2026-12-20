@@ -25,6 +25,7 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 - **A program can't pass itself off as your browser.** On macOS, the check for which browser started `stash native-host` read text printed by `codesign`, which includes the program's path. A program with no Apple-issued signature, in a folder whose name held the right lines, passed as Google Chrome and could ask for your logins. macOS now enforces the rule itself: a Developer ID signature issued by Apple, from a listed maker, for a listed browser. Browser helpers are held to the same rule.
 
 ### Fixed
+- **The menu in sign-in fields and the save prompt work in current Chrome again.** Chrome now gives the extension a random address for those pages, so stash didn't recognize its own menu and it showed "Something went wrong".
 - **A card's expiry is checked against today's calendar year.** Around New Year, stash could count the year from seconds since 1970 and be a day out, so a card expiring this year might be refused or allowed for a day.
 - **Mac app errors no longer vanish.** A failed reveal, copy, or 2FA code in the main window now shows a dismissable message, and Quick Access shows its own. Before, nothing appeared.
 - **A new item follows the same rules as an edit,** from the Mac and iPhone apps, the CLI, and the browser. One with two fields of the same name (`password` and `Password`), or a card color stash doesn't have, is refused, as an edit already refused it. Blank fields are left out. Imports and `stash export --phone` still copy items as they are.
