@@ -172,6 +172,19 @@ test("the host is told where a pick was made, and only a plain yes counts as see
   }
 });
 
+test("the host is told whether the save prompt offered to save or to update", async () => {
+  for (const [state, offered] of [["changed", "update"], ["new", "save"], ["locked", "save"]]) {
+    const host = (m) => (m.type === "check_saved" ? { ok: true, state, host: "shop.example" } : loginHost(m));
+    const b = load(host);
+    await b.send({ type: "captured", username: "me", password: "pw" }, page);
+    await b.settle();
+    const token = b.toTabs.find((t) => t.message.type === "stash-show-save").message.token;
+    await b.send({ type: "save-confirm", token, seen: true }, { url: `${EXT}save.html#${token}`, tab: { id: 1 } });
+    const request = b.toHost.find((m) => m.type === "save_login");
+    assert.equal(request.offered, offered, state);
+  }
+});
+
 test("the host is told whether a save prompt was seen", async () => {
   for (const [seen, expected] of [[true, true], [false, false], [undefined, false]]) {
     const b = load(loginHost);

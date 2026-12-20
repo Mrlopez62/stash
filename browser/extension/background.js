@@ -280,7 +280,7 @@ async function handleSave(message, sender) {
     case "save-confirm": {
       const reply = pending.kind === "card"
         ? await ask({ type: "save_card", url: pending.url, ...pending.card })
-        : await ask({ type: "save_login", url: pending.url, username: pending.username, password: pending.password, ...clickOf(message, true) });
+        : await ask({ type: "save_login", url: pending.url, username: pending.username, password: pending.password, ...clickOf(message, true), offered: pending.state === "changed" ? "update" : "save" });
       if (reply.ok) pendingSaves.delete(tabId);
       return reply;
     }

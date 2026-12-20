@@ -620,16 +620,35 @@ impl<P: Prompt> Host<P> {
         );
         let user = username.as_deref().unwrap_or("");
         // The prompt, if there is one, says what the save would change.
-        let unconfirmed = matches!(Click::of(request), Click::Unconfirmed);
-        let mut needs = if unconfirmed { FRESH } else { Needs::default() };
+        // A click approves only what its prompt offered: "Save" a new login,
+        // or "Update" a password. (stash may have been locked when the prompt
+        // was made, so it couldn't tell which.)
+        let click = Click::of(request);
+        let offered_update = request.get("offered").and_then(Value::as_str) == Some("update");
+        let approves_new = !matches!(click, Click::Unconfirmed);
+        let approves_replace = match click {
+            Click::Toolbar => true,
+            Click::Seen => offered_update,
+            Click::Unconfirmed => false,
+        };
+        let mut needs = if approves_new {
+            Needs::default()
+        } else {
+            FRESH
+        };
         let locked = self.vault().is_none();
         let what = match self.vault() {
             None => format!("unlock your vault to save your login for {host}"),
             Some(vault) => match existing_login(&vault, &url, user).map_err(|e| e.to_string())? {
                 Some((name, item)) => {
-                    if current_password(&item).is_some_and(|p| p.as_str() == password.as_str()) {
-                        needs = Needs::default(); // Nothing will change.
-                    }
+                    let unchanged =
+                        current_password(&item).is_some_and(|p| p.as_str() == password.as_str());
+                    // Nothing will change, or the click offered this change.
+                    needs = if unchanged || approves_replace {
+                        Needs::default()
+                    } else {
+                        FRESH
+                    };
                     format!(
                         "replace the password in “{}” with the one from {host}",
                         text::clean(&name, 40)
@@ -641,7 +660,7 @@ impl<P: Prompt> Host<P> {
         let mut vault = self.open(&format!("{what} in {}", self.browser), needs)?;
         // Locked, the unlock's prompt couldn't say which login the page
         // would change. Replacing a password it didn't name needs its own yes.
-        if locked && unconfirmed {
+        if locked && !approves_replace {
             let replacing = match existing_login(&vault, &url, user).map_err(|e| e.to_string())? {
                 Some((name, item))
                     if !current_password(&item)
@@ -1366,7 +1385,7 @@ mod tests {
         let (_dir, mut host, prompts) = unlocked();
         let save = |user: &str, password: &str, seen: Value| {
             json!({ "id": 1, "type": "save_login", "from": "page", "seen": seen,
-            "url": "https://github.com/", "username": user, "password": password })
+            "offered": "update", "url": "https://github.com/", "username": user, "password": password })
         };
         let r = host.respond(&save("octocat", "seen-pass", true.into()));
         assert_eq!(r["action"], "updated", "{r}");
@@ -1618,6 +1637,49 @@ mod tests {
         let vault = locked.vault().unwrap();
         let saved = vault.item("github").unwrap();
         assert_eq!(saved.labeled(PASSWORD).unwrap().value, "hunter2!");
+    }
+
+    #[test]
+    fn a_seen_save_click_replaces_a_password_only_if_it_offered_to() {
+        let save = |offered: Option<&str>| {
+            let mut r = json!({ "id": 1, "type": "save_login", "from": "page", "seen": true,
+            "url": "https://github.com/", "username": "octocat", "password": format!("new-{offered:?}") });
+            if let Some(offered) = offered {
+                r["offered"] = offered.into();
+            }
+            r
+        };
+        let replace =
+            "replace the password in “github” with the one from github.com in Test Browser";
+        // Unlocked: "Update" was the click's offer; "Save" or nothing wasn't.
+        let (_dir, mut unlocked, prompts) = unlocked();
+        let r = unlocked.respond(&save(Some("update")));
+        assert_eq!(r["action"], "updated", "{r}");
+        assert!(prompts.reasons().is_empty(), "{:?}", prompts.reasons());
+        for offered in [Some("save"), None] {
+            prompts.clear();
+            let r = unlocked.respond(&save(offered));
+            assert_eq!(r["action"], "updated", "{r}");
+            assert_eq!(prompts.reasons(), vec![replace.to_owned()]);
+        }
+        // Locked when the prompt was made, it offered "Save": replacing asks.
+        let (_dir, mut locked, prompts) = host();
+        let r = locked.respond(&save(Some("save")));
+        assert_eq!(r["action"], "updated", "{r}");
+        assert_eq!(
+            prompts.reasons(),
+            vec![
+                "unlock your vault to save your login for github.com in Test Browser".to_owned(),
+                replace.to_owned(),
+            ]
+        );
+        // A new login is what "Save" offered: no second prompt.
+        prompts.clear();
+        let mut new = save(Some("save"));
+        new["username"] = "someone-new".into();
+        let r = locked.respond(&new);
+        assert_eq!(r["action"], "created", "{r}");
+        assert!(prompts.reasons().is_empty(), "{:?}", prompts.reasons());
     }
 
     #[test]
