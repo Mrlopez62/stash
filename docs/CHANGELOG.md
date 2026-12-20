@@ -17,6 +17,9 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 - **The Mac app asks for your master password when Touch ID can't be used** to show, copy, add, change, or import a card, bank account, or SSH key: when Touch ID isn't set up, or after too many failed attempts. The prompt names what it's for, opens in the main window or in Quick Access, and asks again each time. Before, it showed an error and there was no way in.
 - **Locking clears every part of the Mac app.** When the vault locks, Quick Access forgets its item list too, and an open editor or import sheet closes.
 
+### Security
+- **A vault file with anything planted in its structure is refused.** Someone who could write to your vault file, without any key, could add a database trigger that deleted or rolled back items the next time you saved, and stash then signed the result as genuine. stash now opens only a file with exactly the tables it creates, checks again before every write, and never runs triggers. `stash passwd` and `stash rekey` also check that no item went missing before deleting their safety copy.
+
 ### Fixed
 - **A card's expiry is checked against today's calendar year.** Around New Year, stash could count the year from seconds since 1970 and be a day out, so a card expiring this year might be refused or allowed for a day.
 - **Mac app errors no longer vanish.** A failed reveal, copy, or 2FA code in the main window now shows a dismissable message, and Quick Access shows its own. Before, nothing appeared.

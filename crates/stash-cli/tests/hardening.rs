@@ -91,3 +91,52 @@ fn an_impostor_agent_never_gets_the_vault_key() {
         "the impostor was sent a key: {heard:?}"
     );
 }
+
+#[test]
+fn a_trigger_planted_in_the_vault_file_never_changes_an_item() {
+    let dir = TempDir::new().unwrap();
+    let helper = fake_touch_id(dir.path());
+    let run = |args: &[&str], input: &str| {
+        stash(dir.path(), &helper)
+            .env("STASH_PASSWORD", PASSWORD)
+            .args(args)
+            .write_stdin(input)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["init"], "").status.success());
+    assert!(run(&["add", "api/token"], "original").status.success());
+
+    // Someone who can write to the file, but has no key: undo every change
+    // to an item, and delete everything else when one is added.
+    let db = || rusqlite::Connection::open(dir.path().join("vault.db")).unwrap();
+    db().execute_batch(
+        "CREATE TRIGGER undo AFTER UPDATE ON items BEGIN
+           UPDATE items SET blob = OLD.blob WHERE id = OLD.id; END;
+         CREATE TRIGGER wipe AFTER INSERT ON items BEGIN
+           DELETE FROM items WHERE id <> NEW.id; END;",
+    )
+    .unwrap();
+
+    for args in [
+        &["add", "other"][..],
+        &["add", "api/token", "--force"],
+        &["rm", "api/token"],
+        &["rekey"],
+        &["get", "api/token"],
+    ] {
+        let out = run(args, "rotated");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?} went ahead");
+        assert!(
+            stderr.contains("changed outside stash"),
+            "{args:?}: {stderr}"
+        );
+    }
+
+    // Nothing was lost: without the triggers, the vault is as it was.
+    db().execute_batch("DROP TRIGGER undo; DROP TRIGGER wipe;")
+        .unwrap();
+    let out = run(&["get", "api/token"], "");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "original");
+}

@@ -15,8 +15,8 @@ use rusqlite::{Connection, TransactionBehavior};
 use zeroize::Zeroizing;
 
 use super::{
-    FORMAT_VERSION, Keys, Vault, bump_mac, copy_private, decode_item, insert_row, meta,
-    sibling_path, strengthen_target, write_header,
+    FORMAT_VERSION, Keys, Vault, bump_mac, check_structure, copy_private, decode_item, insert_row,
+    meta, sibling_path, strengthen_target, write_header,
 };
 use crate::crypto::{self, SecretKey};
 use crate::{Error, Result};
@@ -29,6 +29,10 @@ pub(super) const KEY_CHECK: &[u8] = b"stash/key-check/v1";
 
 /// The start of a legacy item's associated data (its row id follows).
 pub(super) const ITEM_AAD: &[u8] = b"stash/item/v1";
+
+/// A legacy vault's items table (its `meta` is the same as today's).
+pub(super) const ITEMS_TABLE: &str =
+    "CREATE TABLE items (id BLOB PRIMARY KEY, blob BLOB NOT NULL) STRICT";
 
 /// A legacy row has no sealed secret column.
 pub(super) const ROW_SQL: &str = "SELECT blob, NULL FROM items WHERE id = ?1";
@@ -100,6 +104,7 @@ fn upgrade(
         // Someone else just did it.
         return Ok(None);
     }
+    check_structure(&tx, version)?;
     // Read everything first, so a damaged item stops the upgrade before
     // anything changes.
     let mut items = Vec::new();
@@ -124,10 +129,7 @@ fn upgrade(
         let main = crypto::random_key()?;
         let sensitive = crypto::random_key()?;
         let keys = Keys::new(Zeroizing::new(*main), FORMAT_VERSION);
-        tx.execute_batch(
-            "DROP TABLE items;
-             CREATE TABLE items (id BLOB PRIMARY KEY, blob BLOB NOT NULL, secret BLOB) STRICT;",
-        )?;
+        tx.execute_batch(&format!("DROP TABLE items; {};", super::ITEMS_TABLE))?;
         for (name, stored) in &items {
             insert_row(&tx, &keys, &sensitive, name, stored)?;
         }
@@ -256,6 +258,32 @@ mod tests {
             .unwrap();
         }
         (path, main)
+    }
+
+    #[test]
+    fn a_planted_trigger_stops_the_upgrade() {
+        for version in [1, 2] {
+            let dir = TempDir::new().unwrap();
+            let (path, main) = legacy_vault(&dir, version);
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER t AFTER INSERT ON meta BEGIN DELETE FROM items; END;",
+                )
+                .unwrap();
+            let before = fs::read(&path).unwrap();
+            assert!(matches!(
+                Vault::open(&path, b"correct horse"),
+                Err(Error::Tampered)
+            ));
+            assert!(matches!(
+                Vault::open_with_keys(&path, &VaultKeys::main_only(&main)),
+                Err(Error::Tampered)
+            ));
+            assert_eq!(before, fs::read(&path).unwrap());
+            // Not even a backup was made.
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
     }
 
     #[test]

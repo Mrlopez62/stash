@@ -80,6 +80,7 @@ pub(super) fn publish(conn: &Connection, secret: &[u8; crypto::KEY_LEN]) -> Resu
         return Ok(());
     }
     let tx = conn.unchecked_transaction()?;
+    super::check_structure(&tx, super::FORMAT_VERSION)?;
     let mut set = tx.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")?;
     set.execute(params!["audit_public_key", public.classic.as_slice()])?;
     set.execute(params!["audit_hybrid_key", public.hybrid_record()])?;
