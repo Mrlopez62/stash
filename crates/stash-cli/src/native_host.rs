@@ -621,20 +621,21 @@ impl<P: Prompt> Host<P> {
         let user = username.as_deref().unwrap_or("");
         // The prompt, if there is one, says what the save would change.
         // A click approves only what its prompt offered: "Save" a new login,
-        // or "Update" a password. (stash may have been locked when the prompt
+        // or "Update" a password, and that only on exactly the login's saved
+        // website, as for fills. (stash may have been locked when the prompt
         // was made, so it couldn't tell which.)
         let click = Click::of(request);
         let offered_update = request.get("offered").and_then(Value::as_str) == Some("update");
-        let approves_new = !matches!(click, Click::Unconfirmed);
-        let approves_replace = match click {
+        let approves_replace = |item: &Item| match click {
             Click::Toolbar => true,
-            Click::Seen => offered_update,
+            Click::Seen => {
+                offered_update && websites(item).any(|saved| site::is_exact(&url, saved))
+            }
             Click::Unconfirmed => false,
         };
-        let mut needs = if approves_new {
-            Needs::default()
-        } else {
-            FRESH
+        let mut needs = match click {
+            Click::Unconfirmed => FRESH,
+            Click::Toolbar | Click::Seen => Needs::default(),
         };
         let locked = self.vault().is_none();
         let what = match self.vault() {
@@ -643,8 +644,8 @@ impl<P: Prompt> Host<P> {
                 Some((name, item)) => {
                     let unchanged =
                         current_password(&item).is_some_and(|p| p.as_str() == password.as_str());
-                    // Nothing will change, or the click offered this change.
-                    needs = if unchanged || approves_replace {
+                    // Nothing will change, or the click approved this change.
+                    needs = if unchanged || approves_replace(&item) {
                         Needs::default()
                     } else {
                         FRESH
@@ -659,8 +660,9 @@ impl<P: Prompt> Host<P> {
         };
         let mut vault = self.open(&format!("{what} in {}", self.browser), needs)?;
         // Locked, the unlock's prompt couldn't say which login the page
-        // would change. Replacing a password it didn't name needs its own yes.
-        if locked && !approves_replace {
+        // would change, whatever the page's prompt offered. Replacing a
+        // password it didn't name needs its own yes.
+        if locked && !matches!(click, Click::Toolbar) {
             let replacing = match existing_login(&vault, &url, user).map_err(|e| e.to_string())? {
                 Some((name, item))
                     if !current_password(&item)
@@ -1680,6 +1682,37 @@ mod tests {
         let r = locked.respond(&new);
         assert_eq!(r["action"], "created", "{r}");
         assert!(prompts.reasons().is_empty(), "{:?}", prompts.reasons());
+    }
+
+    #[test]
+    fn a_seen_update_click_replaces_a_password_only_on_its_exact_website_and_while_unlocked() {
+        let update = |url: &str| {
+            json!({ "id": 1, "type": "save_login", "from": "page", "seen": true, "offered": "update",
+            "url": url, "username": "octocat", "password": "planted" })
+        };
+        // A sibling site's page can't borrow the click to change the login.
+        let (_dir, mut unlocked, prompts) = unlocked();
+        let r = unlocked.respond(&update("https://gist.github.com/"));
+        assert_eq!(r["action"], "updated", "{r}");
+        assert_eq!(
+            prompts.reasons(),
+            vec![
+                "replace the password in “github” with the one from gist.github.com in Test Browser"
+                    .to_owned()
+            ]
+        );
+        // Locked when clicked, the unlock's prompt names no login: ask again.
+        let (_dir, mut locked, prompts) = host();
+        let r = locked.respond(&update("https://github.com/"));
+        assert_eq!(r["action"], "updated", "{r}");
+        assert_eq!(
+            prompts.reasons(),
+            vec![
+                "unlock your vault to save your login for github.com in Test Browser".to_owned(),
+                "replace the password in “github” with the one from github.com in Test Browser"
+                    .to_owned(),
+            ]
+        );
     }
 
     #[test]
