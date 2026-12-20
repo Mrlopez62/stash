@@ -256,6 +256,8 @@ Click the stash icon in the toolbar (or press ⌘⇧L) on a page: you'll see the
 
 **Optional: stash in sign-in fields, and saving logins.** In the extension's Settings, turn on *Show stash in sign-in fields*. A stash icon then appears in username and password fields, and after you sign in or sign up, stash offers to save the login (or to update a password you changed, keeping the old one in the item). At checkout, it offers to save a new card (with Touch ID). It's off by default because it needs access to the sites you visit; with it off, stash only touches the tab whose toolbar button you click.
 
+A web page can cover or move things inside it, so stash asks for Touch ID on a login picked in the page unless your browser confirms its menu was in plain view and you're on exactly the website the login is saved for (a login for `example.com` asks on `www.example.com`). Firefox can't confirm that, so there it asks every time. The toolbar button works as before.
+
 ### Logins, notes, and passwords
 
 Items come in three kinds: a single **secret** (an API token), a **login** (username, password, website, optional 2FA), or a **note**.

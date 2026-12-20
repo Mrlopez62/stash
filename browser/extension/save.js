@@ -10,6 +10,10 @@ const yes = document.getElementById("yes");
 const no = document.getElementById("no");
 const send = (message) => chrome.runtime.sendMessage({ ...message, token });
 
+// Whether the browser confirms you could see this prompt (seen.js).
+const sight = globalThis.__stashSight([document.querySelector("header"), title, detail, document.body]);
+sight.watch(yes);
+
 let info = null;
 
 async function load() {
@@ -32,9 +36,10 @@ async function load() {
 
 yes.addEventListener("click", async (event) => {
   if (!event.isTrusted) return;
+  const seen = sight.confirms(yes, event);
   yes.disabled = no.disabled = true;
-  yes.textContent = info?.kind === "card" ? "Waiting for Touch ID…" : "Saving…";
-  const reply = await send({ type: "save-confirm" });
+  yes.textContent = info?.kind === "card" || !seen ? "Waiting for Touch ID…" : "Saving…";
+  const reply = await send({ type: "save-confirm", seen });
   if (reply.ok) {
     title.textContent = reply.action === "unchanged" ? "Already in stash ✓" : "Saved to stash ✓";
     detail.textContent = `As ${reply.name}.`;

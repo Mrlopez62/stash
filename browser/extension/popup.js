@@ -13,6 +13,8 @@ let tabId = null;
 const embedded = document.body.classList.contains("embedded");
 let rows = [];
 let selected = 0;
+// In a page, whether the browser confirms you could see the menu (seen.js).
+const sight = embedded ? globalThis.__stashSight([document.querySelector("header"), document.body]) : null;
 
 // Lets the background know the popup is open (to reopen it after Touch ID).
 if (!embedded) chrome.runtime.connect({ name: "popup" });
@@ -121,13 +123,15 @@ function icon(kind) {
 }
 
 function row(name, detail, kind, badge) {
-  const node = el("button", { class: "row", type: "button", role: "option", "data-kind": kind, onclick: () => pick(node, name, kind) }, [
+  const node = el("button", { class: "row", type: "button", role: "option", "data-kind": kind, onclick: (event) => pick(node, name, kind, event) }, [
     el("span", { class: "icon", "aria-hidden": "true" }, icon(kind)),
     el("span", { class: "text" }, [el("span", { class: "name" }, name), el("span", { class: "detail" }, detail)]),
     badge && el("span", { class: "badge" }, badge),
     kind !== "login" && el("span", { class: "touch", title: "Asks for Touch ID" }, "Touch ID"),
   ]);
   node.dataset.search = `${name} ${detail}`.toLowerCase();
+  node.pick = (event) => pick(node, name, kind, event);
+  sight?.watch(node);
   rows.push(node);
   return node;
 }
@@ -156,12 +160,15 @@ async function unlock() {
   render(await send({ type: "unlock" }));
 }
 
-async function pick(node, name, kind) {
+/// Fill what was picked with `event`, a click or Enter.
+async function pick(node, name, kind, event) {
+  if (node.disabled) return;
+  const seen = sight?.confirms(node, event) ?? false;
   for (const r of rows) r.disabled = true;
   node.classList.add("busy");
   const detail = node.querySelector(".detail");
   detail.textContent = kind === "login" ? "Filling…" : "Waiting for Touch ID…";
-  const reply = await send({ type: "fill", name, kind });
+  const reply = await send({ type: "fill", name, kind, seen });
   if (!reply.ok) {
     if (reply.error === "stash is locked") return load();
     if (reply.error === "not-installed") return notInstalled();
@@ -190,7 +197,7 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && embedded) return close();
   if (event.key === "ArrowDown") select(selected + 1);
   else if (event.key === "ArrowUp") select(selected - 1);
-  else if (event.key === "Enter") visibleRows()[selected]?.click();
+  else if (event.key === "Enter") visibleRows()[selected]?.pick(event);
   else return;
   event.preventDefault();
 });

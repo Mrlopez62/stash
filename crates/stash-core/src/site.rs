@@ -118,6 +118,22 @@ pub fn may_fill(page_url: &str, saved_website: &str) -> Result<bool, Refusal> {
     Ok(website(saved_website).is_some_and(|w| w == page_site))
 }
 
+/// Whether the page is on exactly the saved website's host (and port), not
+/// just on the same site: `gist.github.com` isn't exactly `github.com`.
+pub fn is_exact(page_url: &str, saved_website: &str) -> bool {
+    let (Ok((page, _)), Some(saved)) = (page(page_url), website_url(saved_website)) else {
+        return false;
+    };
+    let host = |url: &Url| {
+        url.host_str()
+            .map(|h| h.trim_end_matches('.').to_owned())
+            .filter(|h| !h.is_empty())
+    };
+    // `port` is `None` for a scheme's default, so a website saved as http
+    // is still exactly its https page.
+    host(&page).is_some() && host(&page) == host(&saved) && page.port() == saved.port()
+}
+
 /// Check the page alone (before looking at any login).
 pub fn check_page(page_url: &str) -> Result<(), Refusal> {
     page(page_url).map(|_| ())
@@ -188,6 +204,31 @@ mod tests {
         ));
         // Saved as http, filled on the https page.
         assert!(fills("https://example.com/", "http://example.com"));
+    }
+
+    #[test]
+    fn exact_means_the_same_host_and_port() {
+        for (page, saved) in [
+            ("https://github.com/login", "https://github.com"),
+            ("https://github.com/login", "github.com"),
+            ("https://GitHub.com./login", "http://github.com/x"),
+            ("https://xn--bcher-kva.de/", "bücher.de"),
+            ("https://git.corp.example:8443/", "git.corp.example:8443"),
+            ("http://localhost:3000/", "localhost:3000"),
+        ] {
+            assert!(is_exact(page, saved), "{page} {saved}");
+        }
+        for (page, saved) in [
+            ("https://gist.github.com/", "github.com"),
+            ("https://www.github.com/", "github.com"),
+            ("https://github.com/", "www.github.com"),
+            ("https://github.com:8443/", "github.com"),
+            ("http://github.com/", "github.com"),
+            ("https://github.com/", ""),
+            ("not a url", "not a url"),
+        ] {
+            assert!(!is_exact(page, saved), "{page} {saved}");
+        }
     }
 
     #[test]

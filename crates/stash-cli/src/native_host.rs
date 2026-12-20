@@ -12,6 +12,13 @@
 //!   it can ask for anything.
 //! - **A login fills only where its website matches the page**
 //!   (`stash_core::site`), checked again on every fill.
+//! - **A click on a page's own ground isn't trusted by itself.** A page can
+//!   cover or move stash's in-page menu to borrow a click. So a login fill
+//!   from a page reuses an unlock only on the login's exact host, and only
+//!   if the browser confirmed the menu was in plain view; anything else
+//!   needs a fresh approval naming the login and the host. Saves from a page
+//!   need the same confirmation or approval. A request that doesn't say
+//!   counts as unconfirmed.
 //! - **Every card or bank fill needs Touch ID**, on a prompt naming the card
 //!   and the site, even while unlocked. Cards fill only on https pages.
 //! - **Values only on demand.** Suggestions carry names, usernames, and card
@@ -26,7 +33,8 @@
 //!   unlocked (a Touch ID prompt naming the site if it isn't).
 //!
 //! Requests: `{"id": 1, "type": "status" | "suggest" | "unlock" | "fill" |
-//! "check_saved" | "save_login" | "lock", "url": "...", "name": "..."}`. Every reply echoes `id` and has
+//! "check_saved" | "save_login" | "lock", "url": "...", "name": "...",
+//! "from": "toolbar" | "page", "seen": true}`. Every reply echoes `id` and has
 //! `ok`, plus either the result or `error`.
 
 #[cfg(target_os = "macos")]
@@ -259,6 +267,35 @@ const PAYMENT: Needs = Needs {
     sensitive: true,
 };
 
+/// What a login fill or save needs when the click can't be trusted.
+const FRESH: Needs = Needs {
+    approval: true,
+    sensitive: false,
+};
+
+/// Where the click behind a request was made, as the extension tells it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Click {
+    /// In the toolbar popup, which no page can cover.
+    Toolbar,
+    /// In stash's menu or save prompt inside the page, confirmed by the
+    /// browser to be in plain view.
+    Seen,
+    /// Inside the page with no such confirmation, or not said at all.
+    Unconfirmed,
+}
+
+impl Click {
+    fn of(request: &Value) -> Self {
+        let seen = request.get("seen").and_then(Value::as_bool) == Some(true);
+        match request.get("from").and_then(Value::as_str) {
+            Some("toolbar") => Click::Toolbar,
+            Some("page") if seen => Click::Seen,
+            _ => Click::Unconfirmed,
+        }
+    }
+}
+
 /// What the extension is told while prompts are paused.
 const PAUSED: &str = "a Touch ID prompt was just declined; try again in a few seconds";
 
@@ -474,7 +511,7 @@ impl<P: Prompt> Host<P> {
             request.get("kind").and_then(Value::as_str),
             Some("card" | "bank")
         );
-        let result = self.fill_values(&url, &host, &name, wants_payment);
+        let result = self.fill_values(&url, &host, &name, wants_payment, Click::of(request));
         entry.finish(self.guard.audit_log(), &result);
         result.map_err(|why| audit::Refusal::reason(&why))
     }
@@ -485,6 +522,7 @@ impl<P: Prompt> Host<P> {
         host: &str,
         name: &str,
         wants_payment: bool,
+        click: Click,
     ) -> Result<Value, FillError> {
         // What kind of item it is decides the rule, so look before asking.
         let kind = match self.vault() {
@@ -497,7 +535,7 @@ impl<P: Prompt> Host<P> {
         match kind {
             None if wants_payment => self.unlock_and_fill_payment(host, name),
             None => Err("stash is locked".into()),
-            Some(Kind::Login) => self.fill_login(url, name),
+            Some(Kind::Login) => self.fill_login(url, host, name, click),
             Some(Kind::Card | Kind::Bank) => {
                 let what = self
                     .vault()
@@ -580,12 +618,28 @@ impl<P: Prompt> Host<P> {
                 .ok_or("there's no password to save")?
                 .to_owned(),
         );
-        let reason = format!(
-            "unlock your vault to save your login for {host} in {}",
-            self.browser
-        );
-        let mut vault = self.open(&reason, Needs::default())?;
         let user = username.as_deref().unwrap_or("");
+        // The prompt, if there is one, says what the save would change.
+        let mut needs = match Click::of(request) {
+            Click::Toolbar | Click::Seen => Needs::default(),
+            Click::Unconfirmed => FRESH,
+        };
+        let what = match self.vault() {
+            None => format!("unlock your vault to save your login for {host}"),
+            Some(vault) => match existing_login(&vault, &url, user).map_err(|e| e.to_string())? {
+                Some((name, item)) => {
+                    if current_password(&item).is_some_and(|p| p.as_str() == password.as_str()) {
+                        needs = Needs::default(); // Nothing will change.
+                    }
+                    format!(
+                        "replace the password in “{}” with the one from {host}",
+                        text::clean(&name, 40)
+                    )
+                }
+                None => format!("save a new login for {host}"),
+            },
+        };
+        let mut vault = self.open(&format!("{what} in {}", self.browser), needs)?;
         let (name, action) = match existing_login(&vault, &url, user).map_err(|e| e.to_string())? {
             Some((name, item))
                 if current_password(&item).is_some_and(|p| p.as_str() == password.as_str()) =>
@@ -689,13 +743,39 @@ impl<P: Prompt> Host<P> {
         Ok(json!({ "name": name, "action": "created", "summary": summary.text() }))
     }
 
-    fn fill_login(&mut self, url: &str, name: &str) -> Result<Value, FillError> {
+    fn fill_login(
+        &mut self,
+        url: &str,
+        host: &str,
+        name: &str,
+        click: Click,
+    ) -> Result<Value, FillError> {
         let vault = self.vault().ok_or("stash is locked")?;
         let item = vault.item(name).map_err(|e| e.to_string())?;
         if !matches_page(&item, url) {
             return Err(FillError::Blocked(format!(
                 "{name} isn't saved for this site"
             )));
+        }
+        drop(vault);
+        let exact = websites(&item).any(|saved| site::is_exact(url, saved));
+        let trusted = match click {
+            Click::Toolbar => true,
+            Click::Seen => exact,
+            Click::Unconfirmed => false,
+        };
+        if !trusted {
+            let warning = if exact {
+                ""
+            } else {
+                ", not the website it's saved for,"
+            };
+            let reason = format!(
+                "fill your login “{}” on {host}{warning} in {}",
+                text::clean(name, 40),
+                self.browser
+            );
+            self.guard.open(&reason, FRESH)?;
         }
         let password = item
             .labeled(PASSWORD)
@@ -876,11 +956,16 @@ fn free_name(vault: &Vault, base: &str, username: Option<&str>) -> stash_core::R
     vault.free_name(base)
 }
 
-fn matches_page(item: &Item, url: &str) -> bool {
+/// The websites a login is saved for.
+fn websites(item: &Item) -> impl Iterator<Item = &str> {
     item.fields
         .iter()
         .filter(|f| f.kind == FieldKind::Url)
-        .any(|f| site::may_fill(url, &f.value).unwrap_or(false))
+        .map(|f| f.value.as_str())
+}
+
+fn matches_page(item: &Item, url: &str) -> bool {
+    websites(item).any(|saved| site::may_fill(url, saved).unwrap_or(false))
 }
 
 fn read_message(input: &mut impl Read) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
@@ -1170,7 +1255,7 @@ mod tests {
     #[test]
     fn fills_logins_only_on_their_site() {
         let (dir, mut host, prompts) = unlocked();
-        let r = host.respond(&json!({ "id": 1, "type": "fill", "url": "https://github.com/login", "name": "github" }));
+        let r = host.respond(&json!({ "id": 1, "type": "fill", "url": "https://github.com/login", "name": "github", "from": "toolbar" }));
         assert_eq!(r["password"], "hunter2!", "{r}");
         assert_eq!(r["otp"].as_str().unwrap().len(), 6);
         assert!(prompts.reasons().is_empty(), "logins reuse the unlock");
@@ -1189,6 +1274,117 @@ mod tests {
         assert_eq!(r["ok"], false, "secrets aren't filled: {r}");
         let log = audit_text(&dir);
         assert!(log.contains(r#""outcome":"blocked""#) && !log.contains("hunter2"));
+    }
+
+    /// A page can cover the in-page menu and borrow a click, so only a fill
+    /// from the toolbar, or on the login's own host from a menu the browser
+    /// confirmed was visible, may reuse the unlock.
+    #[test]
+    fn an_in_page_login_fill_asks_unless_the_menu_was_seen_on_the_exact_host() {
+        let (dir, mut host, prompts) = unlocked();
+        let fill = |url: &str, more: Value| {
+            let mut r =
+                json!({ "id": 1, "type": "fill", "url": url, "name": "github", "kind": "login" });
+            r.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            r
+        };
+        let exact = "https://github.com/login";
+        let sibling = "https://pages.github.com/";
+        for (url, more) in [
+            (exact, json!({ "from": "page", "seen": true })),
+            (exact, json!({ "from": "toolbar" })),
+            (sibling, json!({ "from": "toolbar" })),
+        ] {
+            let r = host.respond(&fill(url, more.clone()));
+            assert_eq!(r["password"], "hunter2!", "{url} {more}: {r}");
+            assert!(prompts.reasons().is_empty(), "{url} {more}");
+        }
+        let on_exact = "fill your login “github” on github.com in Test Browser";
+        let on_sibling = "fill your login “github” on pages.github.com, not the website it's saved for, in Test Browser";
+        for (url, more, reason) in [
+            (exact, json!({ "from": "page", "seen": false }), on_exact),
+            (exact, json!({ "from": "page" }), on_exact),
+            (exact, json!({ "from": "page", "seen": "true" }), on_exact),
+            // An older extension says neither.
+            (exact, json!({}), on_exact),
+            (
+                exact,
+                json!({ "seen": true, "from": "elsewhere" }),
+                on_exact,
+            ),
+            (
+                "https://github.com:8443/",
+                json!({ "from": "page", "seen": true }),
+                "fill your login “github” on github.com:8443, not the website it's saved for, in Test Browser",
+            ),
+            (sibling, json!({ "from": "page", "seen": true }), on_sibling),
+            (sibling, json!({}), on_sibling),
+        ] {
+            prompts.clear();
+            let r = host.respond(&fill(url, more.clone()));
+            assert_eq!(r["password"], "hunter2!", "{url} {more}: {r}");
+            assert_eq!(prompts.reasons(), vec![reason.to_owned()], "{url} {more}");
+        }
+        // The wrong site is refused without a prompt.
+        prompts.clear();
+        let r = host.respond(&fill("https://evil.example/", json!({ "from": "page" })));
+        assert_eq!(r["ok"], false);
+        assert!(prompts.reasons().is_empty());
+        // Declined: nothing is sent.
+        prompts.decline(true);
+        let r = host.respond(&fill(sibling, json!({ "from": "page", "seen": true })));
+        assert_eq!(r["error"], "cancelled");
+        assert!(r.get("password").is_none() && r.get("otp").is_none());
+        assert!(audit_text(&dir).contains(r#""outcome":"denied""#));
+    }
+
+    #[test]
+    fn an_in_page_save_asks_unless_the_prompt_was_seen() {
+        let (_dir, mut host, prompts) = unlocked();
+        let save = |user: &str, password: &str, seen: Value| {
+            json!({ "id": 1, "type": "save_login", "from": "page", "seen": seen,
+            "url": "https://github.com/", "username": user, "password": password })
+        };
+        let r = host.respond(&save("octocat", "seen-pass", true.into()));
+        assert_eq!(r["action"], "updated", "{r}");
+        assert!(prompts.reasons().is_empty());
+        for seen in [false.into(), Value::Null] {
+            prompts.clear();
+            let r = host.respond(&save("octocat", &format!("pass-{seen}"), seen));
+            assert_eq!(r["action"], "updated", "{r}");
+            assert_eq!(
+                prompts.reasons(),
+                vec![
+                    "replace the password in “github” with the one from github.com in Test Browser"
+                        .to_owned()
+                ]
+            );
+        }
+        prompts.clear();
+        // Nothing to change, so nothing to ask.
+        let r = host.respond(&save("octocat", "pass-null", false.into()));
+        assert_eq!(r["action"], "unchanged", "{r}");
+        assert!(prompts.reasons().is_empty());
+        prompts.decline(true);
+        let r = host.respond(&save("new-user", "planted", false.into()));
+        assert_eq!(r["error"], "cancelled");
+        assert_eq!(
+            prompts.reasons(),
+            vec!["save a new login for github.com in Test Browser".to_owned()]
+        );
+        let vault = host.vault().unwrap();
+        assert!(!vault.contains("github.com").unwrap(), "nothing was saved");
+        assert_eq!(
+            vault
+                .item("github")
+                .unwrap()
+                .labeled(PASSWORD)
+                .unwrap()
+                .value,
+            "pass-null"
+        );
     }
 
     #[test]

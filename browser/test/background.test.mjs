@@ -144,3 +144,43 @@ test("a dismissed card is dropped from memory", async () => {
   await b.send({ type: "save-dismiss", token }, prompt);
   assert.equal((await b.send({ type: "save-info", token }, prompt)).ok, false);
 });
+
+/// The menu's and popup's requests as the host gets them.
+function loginHost(message) {
+  if (message.type === "fill") return { ok: true, kind: "login", username: "me", password: "pw" };
+  if (message.type === "check_saved") return { ok: true, state: "new", host: "shop.example" };
+  return { ok: true, name: "shop.example", action: "created" };
+}
+
+test("the host is told where a pick was made, and only a plain yes counts as seen", async () => {
+  const menu = { url: `${EXT}menu.html`, tab: { id: 1 } };
+  const popup = { url: `${EXT}popup.html` };
+  const pick = { type: "fill", name: "shop", kind: "login", tabId: 1 };
+  for (const [message, sender, expected] of [
+    [{ ...pick, seen: true }, menu, { from: "page", seen: true }],
+    [{ ...pick, seen: false }, menu, { from: "page", seen: false }],
+    [pick, menu, { from: "page", seen: false }],
+    [{ ...pick, seen: "yes" }, menu, { from: "page", seen: false }],
+    // The menu can't claim to be the toolbar.
+    [{ ...pick, from: "toolbar" }, menu, { from: "page", seen: false }],
+    [pick, popup, { from: "toolbar", seen: undefined }],
+  ]) {
+    const b = load(loginHost);
+    await b.send(message, sender);
+    const { from, seen } = b.toHost.find((m) => m.type === "fill");
+    assert.deepEqual({ from, seen }, expected, JSON.stringify(message));
+  }
+});
+
+test("the host is told whether a save prompt was seen", async () => {
+  for (const [seen, expected] of [[true, true], [false, false], [undefined, false]]) {
+    const b = load(loginHost);
+    await b.send({ type: "captured", username: "me", password: "pw" }, page);
+    await b.settle();
+    const token = b.toTabs.find((t) => t.message.type === "stash-show-save").message.token;
+    await b.send({ type: "save-confirm", token, seen }, { url: `${EXT}save.html#${token}`, tab: { id: 1 } });
+    const request = b.toHost.find((m) => m.type === "save_login");
+    assert.equal(request.from, "page");
+    assert.equal(request.seen, expected);
+  }
+});

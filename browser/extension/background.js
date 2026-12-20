@@ -65,10 +65,12 @@ async function inject(details) {
   }
 }
 
-async function fill(tabId, name, kind) {
+/// `click` is where the pick was made, and whether the browser confirmed it
+/// could be seen; the native host decides what that allows.
+async function fill(tabId, name, kind, click) {
   const url = await pageOf(tabId);
   const expectedOrigin = new URL(url).origin;
-  const values = await ask({ type: "fill", url, name, kind });
+  const values = await ask({ type: "fill", url, name, kind, ...click });
   if (!values.ok) return values;
   // The page may have changed while Touch ID was up: fill only the page
   // the vault approved.
@@ -111,7 +113,7 @@ async function handle(message, tabId, fromMenu) {
     case "fill":
       // The menu's own frame closes first, so only the page is filled.
       if (fromMenu) await closeMenu(tabId);
-      return fill(tabId, message.name, message.kind);
+      return fill(tabId, message.name, message.kind, clickOf(message, fromMenu));
     case "lock":
       return ask({ type: "lock" });
     case "close-menu":
@@ -120,6 +122,11 @@ async function handle(message, tabId, fromMenu) {
     default:
       return { ok: false, error: "unknown request" };
   }
+}
+
+/// Only our own frames are asked this, so a page can't answer for them.
+function clickOf(message, inPage) {
+  return inPage ? { from: "page", seen: message.seen === true } : { from: "toolbar" };
 }
 
 function closeMenu(tabId) {
@@ -273,7 +280,7 @@ async function handleSave(message, sender) {
     case "save-confirm": {
       const reply = pending.kind === "card"
         ? await ask({ type: "save_card", url: pending.url, ...pending.card })
-        : await ask({ type: "save_login", url: pending.url, username: pending.username, password: pending.password });
+        : await ask({ type: "save_login", url: pending.url, username: pending.username, password: pending.password, ...clickOf(message, true) });
       if (reply.ok) pendingSaves.delete(tabId);
       return reply;
     }
