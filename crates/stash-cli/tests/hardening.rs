@@ -257,7 +257,9 @@ fn a_trigger_planted_in_the_vault_file_never_changes_an_item() {
 }
 
 /// On Linux, another program running as you can't read a stash process's
-/// memory through `/proc` (where the session agent keeps the vault key).
+/// memory through `/proc`. Every stash command hardens itself the same way
+/// at start (the session agent, which keeps the vault key, included); this
+/// checks `stash mcp`, which stays running.
 #[cfg(target_os = "linux")]
 #[test]
 fn other_programs_cant_read_a_stash_processs_memory() {

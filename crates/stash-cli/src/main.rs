@@ -1028,7 +1028,7 @@ pub(crate) struct Unlocked {
     pub approves: bool,
 }
 
-/// [`unlock`], saying whether it was fresh.
+/// [`unlock`], saying whether it approves its purpose (see [`Unlocked`]).
 fn unlock_checked(path: &Path, purpose: &str) -> Result<Unlocked> {
     if std::env::var_os(PASSWORD_ENV).is_some() {
         let vault = unlock_with_password(path, purpose)?;
@@ -1066,10 +1066,7 @@ fn unlock_checked(path: &Path, purpose: &str) -> Result<Unlocked> {
 
     // The master password is typed under the whole request, in the terminal.
     let (vault, approves) = match unlock_with_touch_id(path, &purpose)? {
-        Some(vault) => (
-            vault,
-            text::cut_for_dialog(&text::exact(&purpose)).is_none(),
-        ),
+        Some((vault, shown_in_full)) => (vault, shown_in_full),
         None => (unlock_with_password(path, &purpose)?, true),
     };
     if let Some(idle) = session
@@ -1104,13 +1101,18 @@ fn tell(request: &str) {
 /// A request's wording for the Touch ID dialog. One too long to show in
 /// full is printed in the terminal first, and the dialog says so.
 fn for_dialog(reason: &str) -> String {
+    dialog(reason).0
+}
+
+/// [`for_dialog`], and whether the dialog shows the request in full.
+fn dialog(reason: &str) -> (String, bool) {
     let reason = text::exact(reason);
     match text::cut_for_dialog(&reason) {
         Some(cut) => {
             tell(&reason);
-            cut
+            (cut, false)
         }
-        None => reason,
+        None => (reason, true),
     }
 }
 
@@ -1140,16 +1142,19 @@ fn confirm_fresh(vault: &mut Vault, reason: &str) -> Result<()> {
     Ok(())
 }
 
-/// `Ok(None)` means "fall back to the master password".
-fn unlock_with_touch_id(path: &Path, purpose: &str) -> Result<Option<Vault>> {
+/// The vault, and whether the dialog showed `purpose` in full (measured on
+/// the whole text it shows). `Ok(None)` means "fall back to the master
+/// password".
+fn unlock_with_touch_id(path: &Path, purpose: &str) -> Result<Option<(Vault, bool)>> {
     let reason = format!(
         "unlock your vault for “{purpose}”, requested by {}",
         procinfo::requester_chain(2)
     );
     // A fresh fingerprint: this command may read cards, bank accounts, and
     // SSH keys too. (Only the main key goes to the session agent.)
-    match unlock::touch_id_unlock(&mut unlock::TouchId, path, &for_dialog(&reason)) {
-        Ok(vault) => Ok(Some(vault)),
+    let (shown, in_full) = dialog(&reason);
+    match unlock::touch_id_unlock(&mut unlock::TouchId, path, &shown) {
+        Ok(vault) => Ok(Some((vault, in_full))),
         Err(unlock::Refusal::NotSetUp) => Ok(None),
         Err(why) => {
             eprintln!("stash: {}; using the master password", touch_id_words(&why));

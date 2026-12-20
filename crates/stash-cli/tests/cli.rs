@@ -830,6 +830,38 @@ fn a_file_asking_for_too_many_secrets_to_show_lists_them_in_the_terminal() {
 }
 
 #[test]
+fn an_unlock_cut_short_never_approves_a_file() {
+    // Lists of growing length, around where the unlock's dialog (which
+    // adds who asks) has to be cut. Whenever it's cut, a second prompt
+    // must ask for the approval.
+    let (dir, helper) = init_with_touch_id();
+    let (mut cut, mut whole) = (0, 0);
+    for count in 1..=30 {
+        let env = dir.path().join(format!("{count}.env"));
+        let lines: String = (0..count)
+            .map(|i| format!("V{i}=stash://team/service-{i:02}\n"))
+            .collect();
+        std::fs::write(&env, lines).unwrap();
+        let before = prompt_reasons(&dir).len();
+        stash_interactive(&dir, &helper)
+            .env("STASH_SESSION_TIMEOUT", "0")
+            .arg("trust")
+            .arg(&env)
+            .assert()
+            .success();
+        let reasons = prompt_reasons(&dir).split_off(before);
+        if reasons[0].contains("full request is in the terminal") {
+            cut += 1;
+            assert_eq!(reasons.len(), 2, "{count} secrets: {reasons:?}");
+        } else {
+            whole += 1;
+            assert_eq!(reasons.len(), 1, "{count} secrets: {reasons:?}");
+        }
+    }
+    assert!(cut > 0 && whole > 0, "{cut} cut, {whole} whole");
+}
+
+#[test]
 fn a_file_name_cant_disguise_the_prompt() {
     let (dir, helper) = init_with_touch_id();
     // A link with a plain name, to a file whose name would rewrite the
