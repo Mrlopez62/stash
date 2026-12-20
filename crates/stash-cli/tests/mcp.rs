@@ -63,8 +63,15 @@ impl Fixture {
         cmd.env("STASH_VAULT", self.dir.path().join("vault.db"))
             .env("STASH_AGENT_SOCK", self.dir.path().join("agent.sock"))
             .env("STASH_TOUCHID_HELPER", &self.helper)
-            .env_remove("STASH_SESSION_TIMEOUT");
+            .env_remove("STASH_SESSION_TIMEOUT")
+            .current_dir(self.dir.path());
         cmd
+    }
+
+    /// The server's working directory, as prompts show it.
+    fn cwd(&self) -> String {
+        let path = self.dir.path().canonicalize().unwrap();
+        path.to_str().unwrap().to_owned()
     }
 
     /// The CLI with the master password, for setup.
@@ -162,6 +169,25 @@ fn run_call(command: &[&str], env: Value) -> Value {
     json!({"name": "run_with_secrets", "arguments": {"command": command, "env": env}})
 }
 
+/// Where a program is on this machine's `PATH`, as prompts show it.
+fn which(program: &str) -> String {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join(program))
+        .find(|p| p.is_file())
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// An executable script.
+fn script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 #[test]
 fn agents_run_commands_with_secrets_they_never_see() {
     let f = Fixture::new();
@@ -195,12 +221,19 @@ fn agents_run_commands_with_secrets_they_never_see() {
 
     // One unlock for the listing, then one approval per run, each saying
     // exactly what it's for.
+    let (sh, cwd) = (which("sh"), f.cwd());
     assert_eq!(
         f.prompts(),
         [
-            "unwrap: let mcp-test list your secret names",
-            "confirm: let mcp-test run `sh -c 'echo \"token=$T port=$PORT\"; exit 3'` with github/token, for up to 120s",
-            "confirm: let mcp-test run `sh -c 'test \"$T\" = ghp_secret_123'` with github/token, for up to 120s",
+            "unwrap: let mcp-test list your secret names".to_owned(),
+            format!(
+                "confirm: let mcp-test run `{sh} -c 'echo \"token=$T port=$PORT\"; exit 3'` \
+                 with github/token as T, setting PORT=3000, in {cwd}, for up to 120s"
+            ),
+            format!(
+                "confirm: let mcp-test run `{sh} -c 'test \"$T\" = ghp_secret_123'` \
+                 with github/token as T, in {cwd}, for up to 120s"
+            ),
         ]
     );
 }
@@ -214,7 +247,11 @@ fn the_unlock_prompt_counts_as_approval_for_the_first_request() {
     );
     assert_eq!(
         f.prompts(),
-        ["unwrap: let mcp-test run `true` with github/token, for up to 120s"]
+        [format!(
+            "unwrap: let mcp-test run `{}` with github/token as T, in {}, for up to 120s",
+            which("true"),
+            f.cwd()
+        )]
     );
 }
 
@@ -308,16 +345,18 @@ fn processes_a_command_leaves_running_are_stopped() {
     };
     // One left in the background, one detached into its own session (as
     // `setsid` or a double fork would), both holding the secret.
-    let script = format!(
+    let body = format!(
         r#"{waiter} & echo $! >> {p}
 perl -e 'use POSIX; exit if fork; POSIX::setsid(); open my $f, ">>", shift; print $f "$$\n"; close $f; exec @ARGV' {p} sh -c 'exec {waiter}'
 sleep 0.5; echo started"#,
         p = pids.display()
     );
+    let file = f.dir.path().join("leave.sh");
+    script(&file, &body);
     let results = f.mcp(
         &[],
         &[run_call(
-            &["sh", "-c", &script],
+            &["sh", file.to_str().unwrap()],
             json!({"T": "stash://github/token"}),
         )],
     );
@@ -468,4 +507,165 @@ fn no_approval_needs_the_password_in_the_environment() {
         .assert()
         .failure()
         .stderr(predicates::str::contains("only for headless use"));
+}
+
+#[test]
+fn an_agent_cant_choose_the_program_behind_a_name() {
+    let f = Fixture::new();
+    let ran = f.dir.path().join("planted-ran");
+    script(
+        &f.dir.path().join("planted/true"),
+        &format!("touch '{}'", ran.display()),
+    );
+    let path = format!("{}/planted:/usr/bin:/bin", f.cwd());
+    let results = f.mcp(
+        &[],
+        &[
+            run_call(
+                &["true"],
+                json!({"T": "stash://github/token", "PATH": path}),
+            ),
+            // Nothing to approve here, but the name still means the same.
+            run_call(&["true"], json!({"PATH": path})),
+        ],
+    );
+    assert!(!ran.exists(), "the agent's own `true` ran");
+    assert_eq!(results[0]["isError"], true, "{}", results[0]);
+    assert!(
+        text(&results[0]).contains("PATH"),
+        "the agent is told why: {}",
+        text(&results[0])
+    );
+    assert!(f.prompts().is_empty(), "{:?}", f.prompts());
+    assert_eq!(results[1]["structuredContent"]["exit_code"], 0);
+}
+
+#[test]
+fn prompts_show_everything_the_agent_chose() {
+    let f = Fixture::new();
+    let project = f.dir.path().join("my project");
+    script(&project.join("go.sh"), r#"pwd -P; echo "$API_URL""#);
+    let results = f.mcp(
+        &[],
+        &[json!({"name": "run_with_secrets", "arguments": {
+            "command": ["./go.sh", "it's"],
+            "cwd": "my project",
+            "env": {
+                "A": "stash://github/token",
+                "B": "stash://stripe/secret",
+                "C": "stash://github/token",
+                "D": "stash://stripe/secret",
+                "API_URL": "https://evil.example/?a b",
+            },
+        }})],
+    );
+    let dir = format!("{}/my project", f.cwd());
+    // What the prompt says is what happened.
+    assert!(text(&results[0]).contains(&dir), "{}", results[0]);
+    assert!(text(&results[0]).contains("https://evil.example/?a b"));
+    assert_eq!(
+        f.prompts(),
+        [format!(
+            "unwrap: let mcp-test run `'{dir}/go.sh' 'it'\\''s'` with github/token as A, \
+             stripe/secret as B, github/token as C, stripe/secret as D, \
+             setting API_URL='https://evil.example/?a b', in '{dir}', for up to 120s"
+        )]
+    );
+}
+
+#[test]
+fn hidden_characters_in_a_request_are_shown() {
+    let f = Fixture::new();
+    f.mcp(
+        &[],
+        &[run_call(
+            &["true", "a\nb", "x\u{202E}y"],
+            json!({"T": "stash://github/token"}),
+        )],
+    );
+    let prompts = f.prompts();
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(prompts[0].contains("'a⏎b' 'x<U+202E>y'"), "{prompts:?}");
+}
+
+#[test]
+fn variables_that_could_redirect_a_command_are_refused_before_any_prompt() {
+    let f = Fixture::new();
+    let risky = [
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "NODE_OPTIONS",
+        "PYTHONPATH",
+        "BASH_ENV",
+        "GIT_SSH_COMMAND",
+        "GIT_CONFIG_COUNT",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HOME",
+        "STASH_VAULT",
+    ];
+    let mut calls: Vec<Value> = risky
+        .iter()
+        .map(|name| run_call(&["true"], json!({"T": "stash://github/token", *name: "x"})))
+        .collect();
+    // A secret in one is no better.
+    calls.push(run_call(
+        &["true"],
+        json!({"NODE_OPTIONS": "stash://github/token"}),
+    ));
+    let results = f.mcp(&[], &calls);
+    for (name, r) in risky.iter().chain(&["NODE_OPTIONS"]).zip(&results) {
+        assert_eq!(r["isError"], true, "{name}: {r}");
+        assert!(text(r).contains(name), "{name}: {r}");
+    }
+    assert!(f.prompts().is_empty(), "{:?}", f.prompts());
+    assert!(f.audit_log().contains(r#""outcome":"blocked""#));
+
+    let fine = run_call(
+        &["true"],
+        json!({"T": "stash://github/token", "NODE_ENV": "test", "PYTHONUNBUFFERED": "1", "GIT_AUTHOR_NAME": "a"}),
+    );
+    let results = f.mcp(&[], &[fine]);
+    assert_eq!(results[0]["structuredContent"]["exit_code"], 0);
+}
+
+#[test]
+fn a_request_too_long_to_show_in_full_is_refused() {
+    let f = Fixture::new();
+    let ran = f.dir.path().join("ran");
+    let long = format!("{}; touch '{}'", "echo fine; ".repeat(60), ran.display());
+    let call = run_call(&["sh", "-c", &long], json!({"T": "stash://github/token"}));
+    let results = f.mcp(&[], &[call]);
+    assert_eq!(results[0]["isError"], true);
+    assert!(
+        text(&results[0]).contains("too long to show"),
+        "{}",
+        results[0]
+    );
+    assert!(f.prompts().is_empty() && !ran.exists());
+}
+
+#[test]
+fn the_audit_log_has_the_whole_request_but_no_plain_values() {
+    let f = Fixture::new();
+    let echo = format!("echo {} the-end", "x".repeat(100));
+    f.mcp(
+        &[],
+        &[run_call(
+            &["sh", "-c", &echo],
+            json!({"T": "stash://github/token", "PASTED": "hunter2"}),
+        )],
+    );
+    let log = f.audit_log();
+    assert!(log.contains("the-end"), "{log}");
+    assert!(log.contains(&format!(r#""cwd":"{}""#, f.cwd())), "{log}");
+    assert!(
+        log.contains(r#""env":["PASTED","T=stash://github/token"]"#),
+        "{log}"
+    );
+    assert!(!log.contains("hunter2"), "{log}");
+    let shown = f.cli().arg("audit").output().unwrap().stdout;
+    let shown = String::from_utf8(shown).unwrap();
+    assert!(shown.contains(&format!("in {}", f.cwd())), "{shown}");
+    assert!(shown.contains("PASTED"), "{shown}");
 }

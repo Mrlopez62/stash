@@ -41,9 +41,48 @@ pub fn clean(s: &str, max: usize) -> String {
     }
 }
 
+/// Text from outside, shown exactly: nothing is dropped or cut. Characters
+/// that can't be seen, or change how the rest looks, are spelled out.
+pub fn exact(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => out.push('⏎'),
+            '\u{2028}' | '\u{2029}' => out.push_str(&format!("<U+{:04X}>", c as u32)),
+            c if c.is_control() || is_invisible_format(c) => {
+                out.push_str(&format!("<U+{:04X}>", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// [`exact`], in shell quotes unless it's plainly one word, so where one
+/// argument or value ends is never in doubt.
+pub fn quoted(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:=@%+".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        s.to_owned()
+    } else {
+        format!("'{}'", exact(s).replace('\'', r"'\''"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_text_hides_nothing() {
+        assert_eq!(exact("a\nb\x1b[31m\u{202E}c"), "a⏎b<U+001B>[31m<U+202E>c");
+        assert_eq!(exact("a\u{2028}b café"), "a<U+2028>b café");
+        assert_eq!(quoted("--flag=a/b:c"), "--flag=a/b:c");
+        assert_eq!(quoted(""), "''");
+        assert_eq!(quoted("a b"), "'a b'");
+        assert_eq!(quoted("it's"), r"'it'\''s'");
+        assert_eq!(quoted("a`b"), "'a`b'");
+    }
 
     #[test]
     fn line_separators_cant_fake_a_new_line() {

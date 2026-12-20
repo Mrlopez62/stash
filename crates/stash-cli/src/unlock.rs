@@ -730,6 +730,8 @@ mod tests {
             tool: "test".into(),
             secrets: vec![],
             command: None,
+            cwd: None,
+            env: vec![],
             outcome: "approved".into(),
             exit_code: None,
             detail: None,

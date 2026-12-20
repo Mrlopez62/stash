@@ -41,6 +41,13 @@ pub struct Event {
     pub secrets: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// Where the command ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The variables the client set for the command: names only, or
+    /// `NAME=stash://…` for one filled from a secret. Never plain values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
     /// `approved`, `denied`, `blocked` (outside --allow), or `error`.
     pub outcome: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,6 +94,9 @@ pub struct Request {
     tool: String,
     pub secrets: Vec<String>,
     pub command: Option<String>,
+    pub cwd: Option<String>,
+    /// See [`Event::env`].
+    pub env: Vec<String>,
     pub exit_code: Option<i32>,
     /// What was asked: `fill on github.com`. A refusal's reason follows it.
     pub detail: Option<String>,
@@ -99,6 +109,8 @@ impl Request {
             tool: tool.into(),
             secrets: Vec::new(),
             command: None,
+            cwd: None,
+            env: Vec::new(),
             exit_code: None,
             detail: None,
         }
@@ -140,6 +152,8 @@ impl Request {
             tool: self.tool,
             secrets: self.secrets,
             command: self.command,
+            cwd: self.cwd,
+            env: self.env,
             outcome: outcome.as_str().into(),
             exit_code: self.exit_code,
             detail,
@@ -206,6 +220,8 @@ pub fn record(log: &Log, event: &Event) -> Result<()> {
         None => serde_json::to_vec(&Line::Plain(Event {
             secrets: Vec::new(),
             command: None,
+            cwd: None,
+            env: Vec::new(),
             detail: Some("details withheld: unlock stash once to turn on the encrypted log".into()),
             ..event.clone()
         }))?,
@@ -385,6 +401,12 @@ pub fn describe(e: &Event) -> String {
     if !e.secrets.is_empty() {
         line.push_str(&format!(" [{}]", e.secrets.join(", ")));
     }
+    if !e.env.is_empty() {
+        line.push_str(&format!(" env {}", e.env.join(" ")));
+    }
+    if let Some(cwd) = &e.cwd {
+        line.push_str(&format!(" in {cwd}"));
+    }
     if let Some(code) = e.exit_code {
         line.push_str(&format!(" exit {code}"));
     }
@@ -414,6 +436,8 @@ mod tests {
             tool: "get_secret".into(),
             secrets: vec![secret.into()],
             command: Some("deploy".into()),
+            cwd: None,
+            env: Vec::new(),
             outcome: "approved".into(),
             exit_code: None,
             detail: Some("from example.com".into()),

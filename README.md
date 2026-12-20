@@ -320,7 +320,7 @@ claude mcp add stash -- stash mcp --allow 'github/*' --allow 'openai/*'
 | `run_with_secrets` | Runs a command with `stash://` env vars filled in, and gets back the exit code and output, with secret values replaced by `<concealed by stash>` |
 | `request_secret` | A raw value. Only offered with `--allow-reveal` |
 
-**You approve every use with your fingerprint.** Each `run_with_secrets` call (and each reveal) shows a Touch ID prompt naming the exact command and secrets, for example: *stash is trying to let claude-code run \`npm test\` with github/token*. The agent can't answer or fake that dialog. Cancel it, and the command never runs.
+**You approve every use with your fingerprint.** Each `run_with_secrets` call (and each reveal) shows a Touch ID prompt with the whole request, for example: *stash is trying to let claude-code run \`/opt/homebrew/bin/npm test\` with github/token as GITHUB_TOKEN, in /Users/you/app, for up to 120s*. That includes the program's full path, the directory, and every variable the agent sets. Requests too long to show in full are refused, and so are variables like `PATH` or `NODE_OPTIONS` that could quietly change what runs. The agent can't answer or fake that dialog. Cancel it, and the command never runs.
 
 | Option | What it does |
 |---|---|

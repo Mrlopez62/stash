@@ -18,6 +18,7 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 - **Locking clears every part of the Mac app.** When the vault locks, Quick Access forgets its item list too, and an open editor or import sheet closes.
 
 ### Security
+- **AI agent approvals show the whole request.** The `run_with_secrets` prompt left out the directory and the plain variables an agent set, so an agent could make a harmless-looking command run its own program or send your token elsewhere. The prompt now shows the program's full path, every argument and variable, the directory, and which variable gets which secret, with hidden characters spelled out. The program is found on the server's `PATH`, never the agent's. With secrets, a request over 500 characters is refused instead of shortened, and so are variables like `PATH`, `NODE_OPTIONS`, and `HTTPS_PROXY`. The audit log keeps the full command, directory, and variable names.
 - **A vault file with anything planted in its structure is refused.** Someone who could write to your vault file, without any key, could add a database trigger that deleted or rolled back items the next time you saved, and stash then signed the result as genuine. stash now opens only a file with exactly the tables it creates, checks again before every write, and never runs triggers. `stash passwd` and `stash rekey` also check that no item went missing before deleting their safety copy.
 
 ### Fixed

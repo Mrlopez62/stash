@@ -209,7 +209,10 @@ The iPhone holds a separate vault with your cards and bank accounts, written by 
 AI agents talk to `stash mcp` over stdio. The design assumes the agent may be confused or manipulated, for example by prompt injection in a file it reads. So the agent is never the authority on what it may do. The user's fingerprint is.
 
 - **Per-use approval:** every `run_with_secrets` and `request_secret` call needs a Touch ID match.
-  - The system dialog shows the client's name, the exact command (sanitized and shortened), and the secret names.
+  - The system dialog shows the client's name and everything the agent chose: the program's full path and arguments, the directory it runs in, every variable it sets, and which variable gets which secret. Characters that can't be seen, or that reorder text, are spelled out (`<U+202E>`). The prompt, the audit log, and the command that runs all come from one description.
+  - Nothing is shortened. A request over 500 characters is refused before any prompt. (With `--no-approval` there's no prompt, so no limit.)
+  - The program is found on the *server's* `PATH`, never one the agent sets, and the path shown is the one that runs.
+  - For a command that gets secrets, variables known to change which code runs or where it connects are refused: `PATH`, `HOME`, `LD_*`, `DYLD_*`, `NODE_OPTIONS`, `PYTHON*`, `BASH_ENV`, `GIT_SSH_COMMAND`, `GIT_CONFIG*`, proxies, certificate settings, `STASH_*`, and similar. No list can name them all (`OPENAI_BASE_URL`, say), which is why the rest are shown.
   - The first request's unlock prompt counts as its approval, so there's one prompt per request, not two.
   - A declined request never starts its command.
 - **Declining pauses requests.** For 10 seconds after a declined prompt, every request that would prompt is refused without one (logged as `blocked`). An agent can retry on its own, so without this a confused or manipulated agent could keep asking until a prompt is approved out of habit.
@@ -218,16 +221,17 @@ AI agents talk to `stash mcp` over stdio. The design assumes the agent may be co
 - **No shell sessions:** the server never creates or reuses agent sessions. It keeps the key in its own memory, which isn't reachable from the agent's shell commands, and forgets it after the idle timeout.
 - **Bounded commands:** commands get no stdin, no `STASH_PASSWORD`, and their own process group, which is killed after the timeout. Output is capped at 64 KB per stream.
 - **Nothing left running:** each command's environment carries a random marker (`STASH_MCP_RUN`), which every process it starts inherits. When the command ends (or times out), stash stops every process still carrying it, including ones that detached with `setsid`, `nohup`, or a double fork, then kills what's left in its process group. Limits: a process that clears its environment isn't found, and macOS hides the environment of its own system programs (`/bin/sh`, `/bin/sleep`, `/usr/bin/perl`), so one of those detached on purpose can outlive the command there. Third-party programs (node, python, your builds) are always found, as is everything on Linux.
-- **Audit log:** `audit.log` next to the vault, mode `0600`, one JSON line per request, with names and outcomes but never values.
+- **Audit log:** `audit.log` next to the vault, mode `0600`, one JSON line per request, with the full command, its directory, the names of the variables it set, and the outcome, but never a secret's value or a plain variable's.
 
 | Threat | Protected? | How |
 |---|---|---|
-| A prompt-injected agent quietly using secrets | ✅ | Every use needs a fingerprint, on a dialog that shows the command and secrets. |
+| A prompt-injected agent quietly using secrets | ✅ | Every use needs a fingerprint, on a dialog that shows the whole request: program path, arguments, directory, variables, and secrets. |
+| What a program or script named in the prompt does | ❌ | The prompt names files, not what's in them. An agent that can write to your project can change the script that `npm test` runs, before or after you approve. Check the directory, and review an agent's changes before giving its commands secrets. |
 | An agent reading values from a command's output | Partial | Exact matches are masked. A command written to *transform* the secret (base64, reversing it) can leak it in that form, so read the command in the prompt before approving. |
 | An agent using payment cards or bank accounts | ✅ | Refused unless the server is started with `--allow-payments`. They're also left out of `list_secrets`, and the refusal comes before any approval prompt, so you're never asked to approve a payment use you didn't expect. |
 | An agent using secrets it shouldn't need | ✅ | `--allow` patterns. They work per **item**: allowing `github` also allows `github#notes`, `github#recovery-codes`, custom fields, and live `#otp` codes. Keep 2FA and sensitive notes in separate items if an agent shouldn't reach them. |
 | An agent reading the vault through its own shell | ✅ | Its shell commands have no session (see sessions above), and any `stash` call they make shows its own prompt naming the process chain. |
-| Approving a request without reading it | ❌ | The prompt can only inform you. Check the command, especially `sh -c` scripts. |
+| Approving a request without reading it | ❌ | The prompt can only inform you. Check the command, especially `sh -c` scripts, and any address in the variables. |
 | `--no-approval` | ❌ | It turns off the main protection. It exists only for headless setups with `STASH_PASSWORD`. |
 
 ## The SSH agent (`stash ssh agent`)
