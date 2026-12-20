@@ -803,14 +803,25 @@ fn a_file_asking_for_too_many_secrets_to_show_lists_them_in_the_terminal() {
         .arg(&env)
         .assert()
         .success();
-    let reason = prompt_reasons(&dir).pop().unwrap();
-    assert!(reason.contains("60 secrets: "), "{reason}");
+    // The unlock's dialog couldn't list them all, so it doesn't count as
+    // the approval: a second prompt asks for it.
+    let reasons = prompt_reasons(&dir);
+    assert_eq!(reasons.len(), 2, "{reasons:?}");
+    assert!(reasons[0].contains("/.env”, requested by "), "{reasons:?}");
     assert!(
-        reason.contains("full request is in the terminal"),
-        "{reason}"
+        reasons[1].starts_with("give secrets to commands: "),
+        "{reasons:?}"
     );
-    assert!(reason.contains("/.env”, requested by "), "{reason}");
-    assert!(reason.chars().count() <= 500, "{reason}");
+    for reason in &reasons {
+        assert!(reason.contains("60 secrets: "), "{reason}");
+        assert!(
+            reason.contains("full request is in the terminal"),
+            "{reason}"
+        );
+        assert!(reason.contains("/.env"), "{reason}");
+        assert!(reason.contains(", requested by "), "{reason}");
+        assert!(reason.chars().count() <= 500, "{reason}");
+    }
     let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
     let before = stderr.split("Allowed").next().unwrap();
     for name in &names {

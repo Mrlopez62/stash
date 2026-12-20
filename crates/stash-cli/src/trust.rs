@@ -113,9 +113,9 @@ impl Request {
 }
 
 /// Make sure every file is approved. Files that are new or changed need a
-/// fresh approval, which is then remembered: the unlock itself, if it was
-/// fresh (its prompt must have named the files), or else `approve`, given
-/// the prompt's wording.
+/// fresh approval, which is then remembered: the unlock itself, if its
+/// prompt named the files in full, or else `approve`, given the prompt's
+/// wording.
 pub fn ensure(
     unlocked: &mut Unlocked,
     requests: &[Request],
@@ -132,7 +132,7 @@ pub fn ensure(
     if new.is_empty() {
         return Ok(());
     }
-    if !unlocked.fresh {
+    if !unlocked.approves {
         let files: Vec<String> = new.iter().map(|r| r.describe()).collect();
         approve(vault, &format!("{action}: {}", files.join("; ")))
             .context("not allowed (approve it once with Touch ID or your master password, or run `stash trust <file>`)")?;

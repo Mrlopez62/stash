@@ -78,7 +78,7 @@ pub fn export_phone(
     let purpose = format!("copy your {what} to {}", crate::text::path(&opts.file));
     let mut unlocked = unlock(&purpose)?;
     // Every card at once, into a new file: a session isn't enough.
-    if !unlocked.fresh {
+    if !unlocked.approves {
         approve(&mut unlocked.vault, &format!("allow stash to {purpose}"))?;
     }
     let mut vault = unlocked.vault;

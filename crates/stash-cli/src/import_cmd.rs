@@ -95,7 +95,7 @@ pub fn import(
     let purpose = format!("import {summary} from {}", crate::text::path(&opts.file));
     let mut unlocked = unlock(&purpose)?;
     // Many items at once, from a file: a session isn't enough.
-    if !unlocked.fresh {
+    if !unlocked.approves {
         approve(&mut unlocked.vault, &format!("allow stash to {purpose}"))?;
     }
     let mut vault = unlocked.vault;
