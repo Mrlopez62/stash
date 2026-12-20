@@ -58,7 +58,7 @@ const MAX_REQUEST_LEN: u64 = 8 * 1024;
 const MAX_SOCKET_PATH_LEN: usize = 103;
 
 /// What session sockets are named after (see [`session_socket`]). Versions
-/// before 0.21 listened here, with one agent for every session.
+/// before 0.20 listened here, with one agent for every session.
 pub fn default_socket() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("STASH_AGENT_SOCK") {
         return Ok(PathBuf::from(path));
@@ -501,7 +501,7 @@ fn hand_over(channel: &UnixStream, session: &str) -> Result<()> {
     expect("OK")
 }
 
-/// End every session, and those of an agent from before 0.21. Returns
+/// End every session, and those of an agent from before 0.20. Returns
 /// whether there were any.
 pub fn lock(base: &Path) -> bool {
     let mut sockets = session_sockets(base);

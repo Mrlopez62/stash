@@ -162,7 +162,7 @@ fn a_listener_disguised_as_stash_never_gets_the_vault_key() {
     let (dir, helper) = ready();
     let log = dir.path().join("heard");
     let heard = || std::fs::read_to_string(&log).unwrap_or_default();
-    // Where versions before 0.21 kept every session.
+    // Where versions before 0.20 kept every session.
     let old = Disguised::listen(&dir.path().join("agent.sock"), &log);
     get_demo(dir.path(), &helper);
     assert_no_key(&heard());
