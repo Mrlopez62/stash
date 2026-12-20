@@ -226,6 +226,123 @@ fn session_reuses_one_unlock_until_locked() {
     run(&["lock"]); // stop the agent
 }
 
+/// A shell that stays open, so it can own a session.
+struct Shell {
+    child: std::process::Child,
+    out: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Shell {
+    fn open(dir: &TempDir, helper: &std::path::Path) -> Self {
+        let mut child = std::process::Command::new("sh")
+            .env("STASH", assert_cmd::cargo::cargo_bin("stash"))
+            .env("STASH_AI_AGENTS", "stash-test-agent")
+            .env("STASH_VAULT", dir.path().join("vault.db"))
+            .env("STASH_AGENT_SOCK", dir.path().join("agent.sock"))
+            .env("STASH_TOUCHID_HELPER", helper)
+            .env("STASH_SESSION_TIMEOUT", "60")
+            .env_remove("STASH_PASSWORD")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = std::io::BufReader::new(child.stdout.take().unwrap());
+        Self { child, out }
+    }
+
+    fn get_k(&mut self) {
+        use std::io::{BufRead, Write};
+        let stdin = self.child.stdin.as_mut().unwrap();
+        writeln!(stdin, r#""$STASH" get k </dev/null; echo " done""#).unwrap();
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        assert_eq!(line, "v done\n");
+    }
+
+    fn close(mut self) {
+        drop(self.child.stdin.take());
+        self.child.wait().unwrap();
+    }
+}
+
+fn session_sockets(dir: &TempDir) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().contains("agent.sock-"))
+        .collect()
+}
+
+#[test]
+fn each_shell_has_its_own_session_and_lock_ends_them_all() {
+    let (dir, helper) = init_with_touch_id();
+    let (mut a, mut b) = (Shell::open(&dir, &helper), Shell::open(&dir, &helper));
+    a.get_k();
+    b.get_k();
+    assert_eq!(
+        prompts(&dir),
+        2,
+        "unlocking one shell doesn't unlock another"
+    );
+    a.get_k();
+    b.get_k();
+    assert_eq!(prompts(&dir), 2, "each session covers its own shell");
+    assert_eq!(session_sockets(&dir).len(), 2);
+
+    // An agent left by an older version is told to lock too.
+    use std::io::{BufRead, Write};
+    let old = std::os::unix::net::UnixListener::bind(dir.path().join("agent.sock")).unwrap();
+    let told = std::thread::spawn(move || {
+        let (stream, _) = old.accept().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(&stream)
+            .read_line(&mut line)
+            .unwrap();
+        (&stream).write_all(b"OK\n").unwrap();
+        line
+    });
+    stash_interactive(&dir, &helper)
+        .arg("lock")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Locked"));
+    assert_eq!(told.join().unwrap(), "LOCK\n");
+    a.get_k();
+    b.get_k();
+    assert_eq!(prompts(&dir), 4, "both sessions had ended");
+
+    // A closed shell's agent doesn't linger.
+    a.close();
+    b.close();
+    let gone = (0..250).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        session_sockets(&dir).is_empty()
+    });
+    assert!(gone, "{:?}", session_sockets(&dir));
+}
+
+#[test]
+fn a_socket_left_by_a_killed_agent_is_replaced() {
+    let (dir, helper) = init_with_touch_id();
+    let mut shell = Shell::open(&dir, &helper);
+    shell.get_k();
+    let socket = session_sockets(&dir).pop().unwrap();
+    let killed = std::process::Command::new("pkill")
+        .args(["-9", "-f"])
+        .arg(format!("agent --socket {}", socket.display()))
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    assert!(socket.exists());
+    shell.get_k();
+    shell.get_k();
+    assert_eq!(prompts(&dir), 2, "one new unlock, then its session");
+    stash_interactive(&dir, &helper)
+        .arg("lock")
+        .assert()
+        .success();
+}
+
 #[test]
 fn touch_id_status_and_disable() {
     let (dir, helper) = init_with_touch_id();

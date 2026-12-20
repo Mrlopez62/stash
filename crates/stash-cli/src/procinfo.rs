@@ -147,22 +147,6 @@ pub fn exe_path(pid: i32) -> Option<std::path::PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/exe")).ok()
 }
 
-/// Whether the process on the other end of `stream` runs this same
-/// executable. Used before trusting a socket with a key: any program can
-/// listen on a path, but only stash runs the stash binary.
-pub fn peer_is_this_program(stream: &UnixStream) -> bool {
-    let Some(peer) = peer_pid(stream).and_then(exe_path) else {
-        return false;
-    };
-    let Some(me) = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.canonicalize().ok())
-    else {
-        return false;
-    };
-    peer == me
-}
-
 /// "sh ← stash ← zsh": who started this process, for unlock prompts.
 pub fn requester_chain(depth: usize) -> String {
     let mut names = Vec::new();

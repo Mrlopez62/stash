@@ -48,13 +48,13 @@ The vault is a single SQLite file, `~/.stash/vault.db` by default.
 
 The most likely attacker on a developer's Mac isn't a stranger: it's a program running *as you*. That includes an AI coding agent with a shell, possibly steered by prompt injection, or a malicious package script. stash can't stop such a program from running commands, but it makes sure the vault key never reaches it without a prompt that tells the truth about who's asking.
 
-- **No key for impostors.** Before handing the vault key to the session agent, `stash` asks the kernel which program is listening on the socket and refuses unless it's the same `stash` executable. A look-alike listener on `~/.stash/agent.sock` gets nothing (`an_impostor_agent_never_gets_the_vault_key`).
+- **No key for impostors.** The command that unlocks starts the session agent itself and passes it the main key over a private channel. The key never goes to a listener found by its path, whatever program that listener appears to be (`an_impostor_agent_never_gets_the_vault_key`, `a_listener_disguised_as_stash_never_gets_the_vault_key`).
 - **The Touch ID helper can't be swapped.** Release builds use only the `stash-touchid.app` bundle installed next to `stash` (or a bare `stash-touchid` from before v0.16), never `$PATH` or `$STASH_TOUCHID_HELPER` (honored only in debug builds, for tests). The helper itself serves only the `stash` next to it (next to its bundle), so no other program can show a stash Touch ID prompt or receive a key from it.
 - **Prompts are recognizably stash's.** macOS shows the icon and name of the program asking for a fingerprint. The helper is a small app bundle named "stash" with the stash icon, so every prompt (from the CLI, the app, the SSH agent, the browser, or an AI agent's request) shows the stash logo and reads "stash is trying to…", followed by what's being asked and who's asking.
 - **Backends serve only their owners.** `stash app-server`, which can read the whole vault once unlocked, refuses to run unless it was started by the stash app it ships inside. The Mac app runs only the backend sealed in its own bundle.
 - **Prompts name the real requester.** Requester names come from the kernel, not from what a program says about itself. `stash mcp` prompts show both the client's self-chosen name and the process chain that started the server, plus risky options in effect (`--allow-reveal on`). Invisible Unicode formatting characters (bidirectional overrides, zero-width characters) are stripped from everything shown in a prompt, so a command can't be disguised.
 - **`stash mcp --no-approval` needs `STASH_PASSWORD`.** Otherwise an agent that edits its own MCP configuration could turn off approvals.
-- **No debuggers or core dumps.** Every `stash` process denies debugger attach (`PT_DENY_ATTACH` on macOS, `PR_SET_DUMPABLE=0` on Linux) and disables core dumps, so another program running as you can't read keys from its memory. One exception on Linux: the session agent stays dumpable, because that's what lets `stash` confirm it's really stash before handing it a key; there it relies on the kernel's Yama ptrace restrictions (on by default on Ubuntu and Fedora).
+- **No debuggers or core dumps.** Every `stash` process denies debugger attach (`PT_DENY_ATTACH` on macOS, `PR_SET_DUMPABLE=0` on Linux) and disables core dumps, so another program running as you can't read keys from its memory.
 
 What stays possible for a program running as you, and how to limit it:
 
@@ -94,19 +94,21 @@ To unlock, the helper asks for a fingerprint and then has the Secure Enclave do 
 
 ## Unlocked sessions (the agent)
 
-After an unlock, `stash` starts `stash agent` in the background. The agent keeps the vault key in memory so one fingerprint covers several commands, but only for the process that unlocked.
+After an unlock, `stash` starts `stash agent` in the background. The agent keeps the vault's main key in memory so one fingerprint covers several commands, but only for the process that unlocked. Each session (a vault, and the shell that unlocked it) has its own agent.
 
-- **Socket:** `~/.stash/agent.sock`, mode `0600`, inside the `0700` directory `~/.stash`.
+- **The key is handed over privately.** The unlocking command starts the agent and passes the key over an unnamed socket pair that only the two of them hold. The agent's own socket has no request that stores a key.
+- **Socket:** `~/.stash/agent.sock-<hash of the vault and shell>`, mode `0600`, inside the `0700` directory `~/.stash`. It only answers requests to read the session or to lock.
 - **Same-user check:** the agent checks every connection's user id (`getpeereid` / `SO_PEERCRED`) and ignores other users.
-- **Sessions are scoped to the unlocking process's parent.** When `stash` hands the agent a key, the agent asks the kernel which process connected (`LOCAL_PEERPID` / `SO_PEERCRED`). It records that process's parent, usually your shell, by pid *and* start time. A later request gets the key only if the requester's parent is that same process. A recycled pid doesn't match, because its start time differs. Callers never state who they are: it all comes from the kernel.
+- **Sessions are scoped to the unlocking process's parent,** usually your shell, by pid *and* start time, read from the kernel by the command that unlocked. A later request gets the key only if the kernel says the requester's parent is that same process (`LOCAL_PEERPID` / `SO_PEERCRED`). A recycled pid doesn't match, because its start time differs. Callers never state who they are.
 - **Anyone else unlocks for themselves.** The prompt names the request and the process chain behind it, so an unexpected prompt is visible.
-- **Timeout:** each key is forgotten after 10 minutes without use (`STASH_SESSION_TIMEOUT`). `stash lock` forgets all keys immediately. The agent exits once it holds no keys.
+- **Timeout:** a session ends after 10 minutes without use (`STASH_SESSION_TIMEOUT`), or when its shell exits. `stash lock` ends every session immediately, including one left by an older version. An agent exits as soon as its session ends, or if its socket is removed or replaced, so none is ever out of reach of `stash lock`.
 - **Memory only:** keys are never written to disk and are wiped from memory when dropped.
 - **Only the main key.** Sessions never hold the sensitive key, so a program that reaches a session (see below) still can't read cards, bank accounts, or SSH private keys: those always prompt.
-- **Only to the real agent:** `stash` hands a key only to a listener running the same `stash` executable, so a program listening on the socket path in its place never gets one.
+- **A program listening in an agent's place learns only the vault's path.** A key it answers with is checked against the vault. stash warns about it and carries on without a session, so it can't stop you unlocking either.
 
 | Threat | Protected? | How |
 |---|---|---|
+| A program posing as the session agent | ✅ | Keys are never sent to a socket found by its path. |
 | Other user accounts | ✅ | Socket permissions plus the user id check on every connection. |
 | A command launched by `stash run` reading other secrets | ✅ | It isn't a child of your shell, so it gets no session. Any `stash` call it makes triggers a prompt naming it (e.g. `sh ← stash`). Covered by the `run_children_cannot_ride_the_session` test. |
 | Scripts, other terminals, and AI agents' shells | ✅ | Each has a different parent, so each must unlock with its own prompt. If you approve one, the new session belongs to that process. |

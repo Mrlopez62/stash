@@ -432,7 +432,7 @@ const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    harden::process(matches!(cli.command, Command::Agent { .. }));
+    harden::process();
     match run(cli) {
         Ok(code) => code,
         Err(err) => {
@@ -445,7 +445,7 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<ExitCode> {
     match &cli.command {
         Command::Agent { socket } => {
-            agent::serve(socket)?;
+            agent::serve_from_stdin(socket)?;
             return Ok(ExitCode::SUCCESS);
         }
         Command::ClipboardClear { after } => {

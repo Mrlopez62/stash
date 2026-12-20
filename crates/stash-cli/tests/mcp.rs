@@ -424,7 +424,14 @@ fn the_audit_log_records_requests_but_never_values() {
 fn the_mcp_server_never_creates_a_shell_session() {
     let f = Fixture::new();
     f.mcp(&[], &[json!({"name": "list_secrets", "arguments": {}})]);
-    assert!(!f.dir.path().join("agent.sock").exists());
+    let sockets = std::fs::read_dir(f.dir.path())
+        .unwrap()
+        .filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("agent.sock")
+        })
+        .count();
+    assert_eq!(sockets, 0);
 }
 
 #[test]
