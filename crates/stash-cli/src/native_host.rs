@@ -620,10 +620,9 @@ impl<P: Prompt> Host<P> {
         );
         let user = username.as_deref().unwrap_or("");
         // The prompt, if there is one, says what the save would change.
-        let mut needs = match Click::of(request) {
-            Click::Toolbar | Click::Seen => Needs::default(),
-            Click::Unconfirmed => FRESH,
-        };
+        let unconfirmed = matches!(Click::of(request), Click::Unconfirmed);
+        let mut needs = if unconfirmed { FRESH } else { Needs::default() };
+        let locked = self.vault().is_none();
         let what = match self.vault() {
             None => format!("unlock your vault to save your login for {host}"),
             Some(vault) => match existing_login(&vault, &url, user).map_err(|e| e.to_string())? {
@@ -640,6 +639,28 @@ impl<P: Prompt> Host<P> {
             },
         };
         let mut vault = self.open(&format!("{what} in {}", self.browser), needs)?;
+        // Locked, the unlock's prompt couldn't say which login the page
+        // would change. Replacing a password it didn't name needs its own yes.
+        if locked && unconfirmed {
+            let replacing = match existing_login(&vault, &url, user).map_err(|e| e.to_string())? {
+                Some((name, item))
+                    if !current_password(&item)
+                        .is_some_and(|p| p.as_str() == password.as_str()) =>
+                {
+                    Some(name)
+                }
+                _ => None,
+            };
+            if let Some(name) = replacing {
+                drop(vault);
+                let reason = format!(
+                    "replace the password in “{}” with the one from {host} in {}",
+                    text::clean(&name, 40),
+                    self.browser
+                );
+                vault = self.open(&reason, FRESH)?;
+            }
+        }
         let (name, action) = match existing_login(&vault, &url, user).map_err(|e| e.to_string())? {
             Some((name, item))
                 if current_password(&item).is_some_and(|p| p.as_str() == password.as_str()) =>
@@ -1567,6 +1588,36 @@ mod tests {
                 "unlock your vault to save your login for shop.example in Test Browser".to_owned()
             ]
         );
+    }
+
+    #[test]
+    fn an_in_page_save_while_locked_asks_before_replacing_a_password() {
+        // The unlock's prompt can't say which login the page would change,
+        // so replacing one asks again, naming it.
+        let save = |password: &str| {
+            json!({ "id": 1, "type": "save_login", "from": "page", "seen": false,
+            "url": "https://github.com/", "username": "octocat", "password": password })
+        };
+        let (_dir, mut locked, prompts) = host();
+        let r = locked.respond(&save("planted"));
+        assert_eq!(r["action"], "updated", "{r}");
+        assert_eq!(
+            prompts.reasons(),
+            vec![
+                "unlock your vault to save your login for github.com in Test Browser".to_owned(),
+                "replace the password in “github” with the one from github.com in Test Browser"
+                    .to_owned(),
+            ]
+        );
+
+        // Declining the second prompt changes nothing.
+        let (_dir, mut locked, prompts) = host();
+        prompts.decline_after(1);
+        let r = locked.respond(&save("planted"));
+        assert_eq!(r["error"], "cancelled", "{r}");
+        let vault = locked.vault().unwrap();
+        let saved = vault.item("github").unwrap();
+        assert_eq!(saved.labeled(PASSWORD).unwrap().value, "hunter2!");
     }
 
     #[test]
