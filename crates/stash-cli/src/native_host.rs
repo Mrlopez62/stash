@@ -29,6 +29,8 @@
 //! "check_saved" | "save_login" | "lock", "url": "...", "name": "..."}`. Every reply echoes `id` and has
 //! `ok`, plus either the result or `error`.
 
+#[cfg(target_os = "macos")]
+use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -109,69 +111,77 @@ pub fn caller_is_allowed(args: &[String]) -> bool {
         .any(|a| *a == chrome || *a == FIREFOX_EXTENSION_ID)
 }
 
-/// A `Key=value` line from `codesign -dv` output.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn codesign_field<'a>(output: &'a str, key: &str) -> Option<&'a str> {
-    output
+/// The app identifier `target` claims in its code signature. Only a claim:
+/// anyone can sign a program under any identifier, and `codesign` prints the
+/// program's path too, which can hold lines that look like its output. So
+/// this picks which browser to check for, and [`is_signed_as`] decides.
+#[cfg(target_os = "macos")]
+fn claimed_identifier(target: &OsStr) -> Option<String> {
+    let out = codesign().arg("-dv").arg(target).output().ok()?;
+    String::from_utf8_lossy(&out.stderr)
         .lines()
-        .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
-        .map(str::trim)
-        .filter(|t| !t.is_empty() && *t != "not set")
+        .find_map(|l| l.strip_prefix("Identifier="))
+        .map(str::to_owned)
 }
 
-/// The verified code signature of a running process or an app: (Team ID,
-/// app identifier). Checking the *running* code, not a file, covers
-/// browsers that run from a private copy of their app (Chrome does, to
-/// survive updates) and can't be fooled by swapping files on disk.
+/// Whether macOS confirms that `target` (a running process, or an app) has
+/// a valid Developer ID signature, issued by Apple to `team`, for the app
+/// `id`. Checking the *running* code, not a file, covers browsers that run
+/// from a private copy of their app (Chrome does, to survive updates) and
+/// can't be fooled by swapping files on disk.
 #[cfg(target_os = "macos")]
-fn signature(target: &std::ffi::OsStr) -> Result<(String, String), String> {
-    use std::process::Command;
-    // From `/`, so a number can only ever mean a process, never a file.
-    let verify = Command::new("/usr/bin/codesign")
-        .current_dir("/")
-        .arg("--verify")
-        .arg(target)
-        .output()
-        .map_err(|e| format!("couldn't run codesign: {e}"))?;
-    if !verify.status.success() {
-        return Err("its code signature isn't valid".to_owned());
+fn is_signed_as(target: &OsStr, team: &str, id: &str) -> bool {
+    // Both go inside quotes in the requirement.
+    let plain = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    };
+    if !plain(team) || !plain(id) {
+        return false;
     }
-    let info = Command::new("/usr/bin/codesign")
-        .current_dir("/")
-        .args(["-dv", "--verbose=2"])
+    // The two fields are Apple's markers for its Developer ID authority and
+    // for the certificates that authority issues.
+    let requirement = format!(
+        "=identifier \"{id}\" and anchor apple generic \
+         and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
+         and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
+         and certificate leaf[subject.OU] = \"{team}\""
+    );
+    codesign()
+        .args(["--verify", "-R", &requirement])
         .arg(target)
         .output()
-        .map_err(|e| format!("couldn't run codesign: {e}"))?;
-    let details = String::from_utf8_lossy(&info.stderr);
-    let team = codesign_field(&details, "TeamIdentifier").unwrap_or("none");
-    let id = codesign_field(&details, "Identifier").unwrap_or("none");
-    Ok((team.to_owned(), id.to_owned()))
+        .is_ok_and(|out| out.status.success())
 }
 
 #[cfg(target_os = "macos")]
-fn signature_of(pid: i32) -> Result<(String, String), String> {
-    signature(std::ffi::OsStr::new(&pid.to_string()))
+fn codesign() -> std::process::Command {
+    let mut cmd = std::process::Command::new("/usr/bin/codesign");
+    // From `/`, so a number can only ever mean a process, never a file.
+    cmd.current_dir("/");
+    cmd
+}
+
+/// The listed browser `target` is, if macOS confirms it.
+#[cfg(target_os = "macos")]
+fn known_browser(target: &OsStr) -> Option<BrowserApp> {
+    let claimed = claimed_identifier(target)?;
+    let (team, id, name) = BROWSERS.iter().find(|(_, id, _)| *id == claimed)?;
+    is_signed_as(target, team, id).then(|| BrowserApp {
+        name: (*name).to_owned(),
+        id: ((*team).to_owned(), (*id).to_owned()),
+    })
 }
 
 /// Process `pid`, if it's an allowed browser.
 #[cfg(target_os = "macos")]
 fn verified_browser(pid: i32) -> Result<BrowserApp, String> {
-    let describe = || {
-        procinfo::exe_path(pid)
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| format!("process {pid}"))
-    };
-    let (team, id) = signature_of(pid).map_err(|why| format!("{}: {why}", describe()))?;
-    match BROWSERS.iter().find(|(t, i, _)| *t == team && *i == id) {
-        Some((_, _, name)) => Ok(BrowserApp {
-            name: (*name).to_owned(),
-            id: (team, id),
-        }),
-        None => Err(format!(
-            "{} ({id}, Team ID {team}) isn't a supported browser",
-            describe()
-        )),
-    }
+    known_browser(OsStr::new(&pid.to_string())).ok_or_else(|| {
+        let program = procinfo::exe_path(pid)
+            .map(|p| text::path(&p))
+            .unwrap_or_else(|| format!("process {pid}"));
+        format!("{program} isn't a supported browser, signed by its maker")
+    })
 }
 
 /// Process `pid` is one of `browser`'s own helpers: signed by the same
@@ -179,7 +189,11 @@ fn verified_browser(pid: i32) -> Result<BrowserApp, String> {
 #[cfg(target_os = "macos")]
 fn is_helper_of(pid: i32, browser: &BrowserApp) -> bool {
     let (team, id) = &browser.id;
-    signature_of(pid).is_ok_and(|(t, i)| t == *team && i.starts_with(&format!("{id}.")))
+    let target = pid.to_string();
+    let target = OsStr::new(&target);
+    claimed_identifier(target).is_some_and(|claimed| {
+        claimed.starts_with(&format!("{id}.")) && is_signed_as(target, team, &claimed)
+    })
 }
 
 /// On Linux there are no code signatures to check; a browser installed by
@@ -1013,13 +1027,6 @@ mod tests {
             "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/".into()
         ]));
         assert!(!caller_is_allowed(&[]));
-        let out = "Executable=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\nIdentifier=com.google.Chrome\nTeamIdentifier=EQHXZ8M8AV\n";
-        assert_eq!(codesign_field(out, "TeamIdentifier"), Some("EQHXZ8M8AV"));
-        assert_eq!(codesign_field(out, "Identifier"), Some("com.google.Chrome"));
-        assert_eq!(
-            codesign_field("TeamIdentifier=not set\n", "TeamIdentifier"),
-            None
-        );
         // Chrome for Testing is signed by Google, but isn't on the list.
         assert!(!BROWSERS.iter().any(|(_, id, _)| id.contains("testing")));
     }
@@ -1039,20 +1046,26 @@ mod tests {
             .ok()
     }
 
-    /// Runs against the real Chrome where it's installed, and a running
-    /// Chrome (which runs from a private copy of its app) when there is one.
+    /// Runs against every listed browser installed here, and the ones
+    /// running (Chrome runs from a private copy of its app).
     #[cfg(target_os = "macos")]
     #[test]
-    fn reads_real_browser_signatures() {
-        let chrome = Path::new("/Applications/Google Chrome.app");
-        if !chrome.exists() {
-            return;
+    fn accepts_real_browsers() {
+        for (team, id, name) in BROWSERS {
+            let app = Path::new("/Applications").join(format!("{name}.app"));
+            if !app.exists() {
+                continue;
+            }
+            let found = known_browser(app.as_os_str());
+            assert_eq!(found.map(|b| b.name).as_deref(), Some(*name));
+            assert!(!is_signed_as(app.as_os_str(), "AAAAAAAAAA", id));
+            assert!(!is_signed_as(app.as_os_str(), team, "com.example.other"));
         }
-        let (team, id) = signature(chrome.as_os_str()).unwrap();
-        assert_eq!(
-            (team.as_str(), id.as_str()),
-            ("EQHXZ8M8AV", "com.google.Chrome")
-        );
+        if let Some(pid) = first_pid(&["-x", "firefox"])
+            && let Ok(app) = verified_browser(pid)
+        {
+            assert_eq!(app.name, "Firefox");
+        }
         if let Some(pid) = first_pid(&["-x", "Google Chrome"]) {
             let app = verified_browser(pid).unwrap();
             assert_eq!(app.name, "Google Chrome");
@@ -1066,6 +1079,70 @@ mod tests {
                     "but aren't browsers by themselves"
                 );
             }
+        }
+    }
+
+    /// A running program with no Apple-issued signature that claims to be
+    /// `id`, in a folder named `folder`.
+    #[cfg(target_os = "macos")]
+    struct Impostor(std::process::Child, #[allow(dead_code)] TempDir);
+
+    #[cfg(target_os = "macos")]
+    impl Impostor {
+        fn start(folder: &str, id: &str) -> Self {
+            let dir = TempDir::new().unwrap();
+            let folder = dir.path().join(folder);
+            std::fs::create_dir(&folder).unwrap();
+            let program = folder.join("app");
+            std::fs::copy("/bin/sleep", &program).unwrap();
+            let signed = std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-", "--identifier", id])
+                .arg(&program)
+                .output()
+                .unwrap();
+            assert!(signed.status.success(), "{signed:?}");
+            let child = std::process::Command::new(&program)
+                .arg("60")
+                .spawn()
+                .unwrap();
+            Self(child, dir)
+        }
+
+        fn pid(&self) -> i32 {
+            self.0.id() as i32
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for Impostor {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// `codesign` prints the program's path as it is, so a folder's name can
+    /// add lines that look like a browser's signature.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_program_cant_call_itself_a_browser() {
+        for (team, id, name) in BROWSERS {
+            let forged = format!("x\nIdentifier={id}\nTeamIdentifier={team}\ny");
+            for folder in ["plain", &forged] {
+                let fake = Impostor::start(folder, id);
+                let found = verified_browser(fake.pid());
+                assert!(found.is_err(), "passed as {name}: {found:?}");
+            }
+        }
+        // Nor one of a browser's helpers.
+        let chrome = BrowserApp {
+            name: "Google Chrome".into(),
+            id: ("EQHXZ8M8AV".into(), "com.google.Chrome".into()),
+        };
+        let forged = "x\nIdentifier=com.google.Chrome.helper\nTeamIdentifier=EQHXZ8M8AV\ny";
+        for folder in ["plain", forged] {
+            let fake = Impostor::start(folder, "com.google.Chrome.helper");
+            assert!(!is_helper_of(fake.pid(), &chrome), "{folder}");
         }
     }
 
