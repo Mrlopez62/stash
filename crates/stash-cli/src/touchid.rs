@@ -23,6 +23,8 @@ use stash_core::VaultKeys;
 use stash_core::crypto;
 use zeroize::Zeroizing;
 
+use crate::text;
+
 const HELPER_NAME: &str = "stash-touchid";
 const V1_PREFIX: &str = "stash-touchid-v1:";
 const V2_PREFIX: &str = "stash-touchid-v2:";
@@ -199,7 +201,8 @@ pub fn disable(vault: &Path) -> Result<bool> {
 pub fn unlock(helper: &Path, vault: &Path, reason: &str) -> Result<VaultKeys, UnlockError> {
     let blob = fs::read_to_string(blob_path(vault))
         .map_err(|e| UnlockError::Failed(format!("could not read Touch ID data: {e}")))?;
-    let out = run(helper, &["unwrap", reason], &blob)
+    // Cleaned here, where every prompt is shown, so no caller can forget.
+    let out = run(helper, &["unwrap", &text::exact(reason)], &blob)
         .map_err(|e| UnlockError::Unavailable(format!("{e:#}")))?;
     let malformed = || UnlockError::Failed("helper returned a malformed key".into());
     let keys = match out.code {
@@ -217,7 +220,7 @@ pub fn unlock(helper: &Path, vault: &Path, reason: &str) -> Result<VaultKeys, Un
 /// Ask for a fingerprint to approve an action, without unwrapping anything.
 /// `reason` finishes the sentence "stash-touchid is trying to …".
 pub fn confirm(helper: &Path, reason: &str) -> Result<(), UnlockError> {
-    let out = run(helper, &["confirm", reason], "")
+    let out = run(helper, &["confirm", &text::exact(reason)], "")
         .map_err(|e| UnlockError::Unavailable(format!("{e:#}")))?;
     match out.code {
         Some(0) => Ok(()),

@@ -526,9 +526,12 @@ fn new_or_changed_env_files_and_templates_need_a_fresh_approval_even_in_a_sessio
     run().assert().success().stdout("v");
     assert_eq!(prompts(&dir), 2);
     let reason = prompt_reasons(&dir).pop().unwrap();
-    assert!(reason.starts_with("allow "), "{reason}");
+    let path = env.canonicalize().unwrap();
     assert!(
-        reason.contains(".env (k) to give secrets to sh"),
+        reason.starts_with(&format!(
+            "give secrets to sh: k from {}, requested by ",
+            path.display()
+        )),
         "{reason}"
     );
 
@@ -600,7 +603,7 @@ fn stash_trust_names_the_files_on_its_prompt_and_reports_unreadable_ones() {
     assert_eq!(prompts(&dir), 1);
     let reason = prompt_reasons(&dir).pop().unwrap();
     assert!(
-        reason.contains(".env (k) to give secrets to commands"),
+        reason.contains("“give secrets to commands: k from /") && reason.contains("/.env”"),
         "{reason}"
     );
 
@@ -617,6 +620,124 @@ fn stash_trust_names_the_files_on_its_prompt_and_reports_unreadable_ones() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("could not read"));
+}
+
+#[test]
+fn a_file_cant_hide_a_secret_behind_others() {
+    let (dir, helper) = init_with_touch_id();
+    stash(&dir)
+        .args(["add", "stripe/secret"])
+        .write_stdin("sk_live")
+        .assert()
+        .success();
+    let env = dir.path().join(".env");
+    std::fs::write(
+        &env,
+        "A=stash://k\nB=stash://k\nC=stash://k\nD=stash://k\nZ=stash://stripe/secret\n",
+    )
+    .unwrap();
+    // The unlock is the approval, so its prompt has to name them all.
+    stash_interactive(&dir, &helper)
+        .env("STASH_SESSION_TIMEOUT", "0")
+        .args(["run", "--env-file"])
+        .arg(&env)
+        .args(["--", "true"])
+        .assert()
+        .success();
+    let reason = prompt_reasons(&dir).pop().unwrap();
+    assert!(
+        reason.contains("run true with k, stripe/secret from /"),
+        "{reason}"
+    );
+
+    let tpl = dir.path().join("config.tpl");
+    std::fs::write(
+        &tpl,
+        "{{ stash://k }} {{ stash://k }} {{ stash://k }} {{ stash://stripe/secret }}",
+    )
+    .unwrap();
+    stash_interactive(&dir, &helper)
+        .env("STASH_SESSION_TIMEOUT", "0")
+        .args(["inject", "-i"])
+        .arg(&tpl)
+        .assert()
+        .success();
+    let reason = prompt_reasons(&dir).pop().unwrap();
+    assert!(
+        reason.contains("inject k, stripe/secret into stdout from /"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_file_asking_for_too_many_secrets_to_show_lists_them_in_the_terminal() {
+    let (dir, helper) = init_with_touch_id();
+    let env = dir.path().join(".env");
+    let names: Vec<String> = (0..60).map(|i| format!("team/service-{i:02}")).collect();
+    let lines: String = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!("V{i}=stash://{name}\n"))
+        .collect();
+    std::fs::write(&env, lines).unwrap();
+    let out = stash_interactive(&dir, &helper)
+        .env("STASH_SESSION_TIMEOUT", "0")
+        .arg("trust")
+        .arg(&env)
+        .assert()
+        .success();
+    let reason = prompt_reasons(&dir).pop().unwrap();
+    assert!(reason.contains("60 secrets: "), "{reason}");
+    assert!(
+        reason.contains("full request is in the terminal"),
+        "{reason}"
+    );
+    assert!(reason.contains("/.env”, requested by "), "{reason}");
+    assert!(reason.chars().count() <= 500, "{reason}");
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    let before = stderr.split("Allowed").next().unwrap();
+    for name in &names {
+        assert!(before.contains(name), "{name} is missing: {stderr}");
+    }
+}
+
+#[test]
+fn a_file_name_cant_disguise_the_prompt() {
+    let (dir, helper) = init_with_touch_id();
+    // A link with a plain name, to a file whose name would rewrite the
+    // prompt: a new line, an escape code, reversed text, a fake ending.
+    let target = dir
+        .path()
+        .join("x\n\u{1b}[2K\u{202E}y to run ls, requested by zsh");
+    std::fs::write(&target, "T=stash://k\n").unwrap();
+    let env = dir.path().join(".env");
+    std::os::unix::fs::symlink(&target, &env).unwrap();
+    let check = |shown: &str| {
+        assert!(
+            shown.contains("/x⏎<U+001B>[2K<U+202E>y to run ls, requested by zsh'"),
+            "{shown}"
+        );
+        assert!(!shown.contains(['\u{1b}', '\u{202E}']), "{shown}");
+    };
+    let out = stash_interactive(&dir, &helper)
+        .env("STASH_SESSION_TIMEOUT", "0")
+        .arg("trust")
+        .arg(&env)
+        .assert()
+        .success();
+    assert_eq!(prompts(&dir), 1, "one line: {:?}", prompt_reasons(&dir));
+    check(&prompt_reasons(&dir)[0]);
+    check(&String::from_utf8_lossy(&out.get_output().stderr));
+
+    stash_interactive(&dir, &helper)
+        .env("STASH_SESSION_TIMEOUT", "0")
+        .args(["run", "--env-file"])
+        .arg(&env)
+        .args(["--", "true"])
+        .assert()
+        .success();
+    assert_eq!(prompts(&dir), 2, "{:?}", prompt_reasons(&dir));
+    check(&prompt_reasons(&dir)[1]);
 }
 
 #[test]

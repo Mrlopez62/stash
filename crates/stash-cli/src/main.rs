@@ -707,7 +707,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 let vault = unlock(&path, "withdraw approvals")?;
                 for request in &requests {
                     if trust::forget(&vault, request)? {
-                        eprintln!("Withdrew {}", request.path.display());
+                        eprintln!("Withdrew {}", text::path(&request.path));
                     }
                 }
             } else {
@@ -716,7 +716,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 let described: Vec<String> = requests.iter().map(|r| r.describe()).collect();
                 let mut unlocked = unlock_checked(
                     &path,
-                    &format!("allow {} to give secrets to commands", described.join("; ")),
+                    &format!("give secrets to commands: {}", described.join("; ")),
                 )?;
                 trust::ensure(
                     &mut unlocked,
@@ -1087,6 +1087,25 @@ fn session_vault(path: &Path) -> Option<Vault> {
 /// agents run.
 const SESSIONS_WITH_AGENTS: &str = "sessions-with-ai-agents";
 
+/// Say what a request is for in the terminal, where the master password is
+/// typed. Cleaned like the Touch ID dialog's text.
+fn tell(request: &str) {
+    eprintln!("stash: {}", text::exact(request));
+}
+
+/// A request's wording for the Touch ID dialog. One too long to show in
+/// full is printed in the terminal first, and the dialog says so.
+fn for_dialog(reason: &str) -> String {
+    let reason = text::exact(reason);
+    match text::cut_for_dialog(&reason) {
+        Some(cut) => {
+            tell(&reason);
+            cut
+        }
+        None => reason,
+    }
+}
+
 /// A fresh approval: Touch ID or the master password, never a session.
 /// `reason` is shown on the prompt. `STASH_PASSWORD` (scripts and CI)
 /// counts as holding the password.
@@ -1096,12 +1115,12 @@ fn confirm_fresh(vault: &mut Vault, reason: &str) -> Result<()> {
     }
     let chain = procinfo::requester_chain(2);
     let prompt = format!("{reason}, requested by {chain}");
-    match unlock::approve(&mut unlock::TouchId, vault, &prompt, false) {
+    match unlock::approve(&mut unlock::TouchId, vault, &for_dialog(&prompt), false) {
         Ok(()) => return Ok(()),
         Err(unlock::Refusal::Declined) => bail!("Touch ID was cancelled"),
         Err(why) => explain_touch_id(&why),
     }
-    eprintln!("stash: {reason}, requested by {chain}");
+    tell(&prompt);
     let password = Zeroizing::new(rpassword::prompt_password("Master password: ")?);
     // Checking the password unwraps the sensitive key; keep it only if
     // this command already had it.
@@ -1121,7 +1140,7 @@ fn unlock_with_touch_id(path: &Path, purpose: &str) -> Result<Option<Vault>> {
     );
     // A fresh fingerprint: this command may read cards, bank accounts, and
     // SSH keys too. (Only the main key goes to the session agent.)
-    match unlock::touch_id_unlock(&mut unlock::TouchId, path, &reason) {
+    match unlock::touch_id_unlock(&mut unlock::TouchId, path, &for_dialog(&reason)) {
         Ok(vault) => Ok(Some(vault)),
         Err(unlock::Refusal::NotSetUp) => Ok(None),
         Err(why) => {
@@ -1161,10 +1180,10 @@ fn unlock_with_password(path: &Path, purpose: &str) -> Result<Vault> {
             if !path.exists() {
                 return Err(stash_core::Error::VaultMissing(path.to_owned()).into());
             }
-            eprintln!(
-                "stash: unlocking for “{purpose}”, requested by {}",
+            tell(&format!(
+                "unlocking for “{purpose}”, requested by {}",
                 procinfo::requester_chain(2)
-            );
+            ));
             Zeroizing::new(rpassword::prompt_password("Master password: ")?)
         }
     };
@@ -1206,15 +1225,15 @@ pub(crate) fn ensure_sensitive(vault: &mut Vault, purpose: &str) -> Result<()> {
         "use a card, bank account, or SSH key for “{purpose}”, requested by {}",
         procinfo::requester_chain(2)
     );
-    match unlock::approve(&mut unlock::TouchId, vault, &reason, true) {
+    match unlock::approve(&mut unlock::TouchId, vault, &for_dialog(&reason), true) {
         Ok(()) => return Ok(()),
         Err(unlock::Refusal::Declined) => bail!("Touch ID was cancelled"),
         Err(why) => explain_touch_id(&why),
     }
-    eprintln!(
-        "stash: “{purpose}” uses a card, bank account, or SSH key, requested by {}",
+    tell(&format!(
+        "“{purpose}” uses a card, bank account, or SSH key, requested by {}",
         procinfo::requester_chain(2)
-    );
+    ));
     let password = Zeroizing::new(rpassword::prompt_password("Master password: ")?);
     Ok(vault.unlock_sensitive(password.as_bytes())?)
 }
@@ -1227,10 +1246,10 @@ fn read_password(path: &Path, purpose: &str) -> Result<Zeroizing<String>> {
     if !path.exists() {
         return Err(stash_core::Error::VaultMissing(path.to_owned()).into());
     }
-    eprintln!(
-        "stash: “{purpose}” needs your master password, requested by {}",
+    tell(&format!(
+        "“{purpose}” needs your master password, requested by {}",
         procinfo::requester_chain(2)
-    );
+    ));
     Ok(Zeroizing::new(rpassword::prompt_password(
         "Master password: ",
     )?))

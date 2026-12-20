@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use stash_core::{Vault, reference};
 use zeroize::Zeroizing;
 
-use crate::{Unlocked, trust, ui};
+use crate::{Unlocked, text, trust, ui};
 
 pub struct Options {
     pub input: Option<PathBuf>,
@@ -54,19 +54,21 @@ pub fn inject(
             .iter()
             .map(|p| p.reference.describe())
             .collect();
-        let names: Vec<&str> = described.iter().map(String::as_str).collect();
         let target = opts
             .output
             .as_ref()
-            .map_or("stdout".to_owned(), |p| p.display().to_string());
+            .map_or("stdout".to_owned(), |p| text::path(p));
         // A template file (not stdin) may come from someone else's repo.
         let request = match &opts.input {
             Some(path) => trust::Request::new(trust::Kind::Template, path, &template)?,
             None => None,
         };
-        let mut purpose = format!("inject {} into {target}", crate::run::summarize(&names));
+        let mut purpose = format!(
+            "inject {} into {target}",
+            text::secrets(described.iter().map(String::as_str))
+        );
         if let Some(request) = &request {
-            purpose.push_str(&format!(" from {}", request.path.display()));
+            purpose.push_str(&format!(" from {}", text::path(&request.path)));
         }
         let mut unlocked = unlock(&purpose)?;
         let requests: Vec<_> = request.into_iter().collect();

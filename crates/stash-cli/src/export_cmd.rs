@@ -75,10 +75,7 @@ pub fn export_phone(
         bail!("STASH_NEW_PASSWORD only works together with STASH_PASSWORD");
     }
 
-    let purpose = format!(
-        "copy your {what} to {}",
-        crate::text::clean(&opts.file.display().to_string(), 200)
-    );
+    let purpose = format!("copy your {what} to {}", crate::text::path(&opts.file));
     let mut unlocked = unlock(&purpose)?;
     // Every card at once, into a new file: a session isn't enough.
     if !unlocked.fresh {

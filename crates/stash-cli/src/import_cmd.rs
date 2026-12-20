@@ -92,10 +92,7 @@ pub fn import(
     }
 
     // The path goes in an approval prompt, so it can't be allowed to disguise itself.
-    let purpose = format!(
-        "import {summary} from {}",
-        crate::text::clean(&opts.file.display().to_string(), 200)
-    );
+    let purpose = format!("import {summary} from {}", crate::text::path(&opts.file));
     let mut unlocked = unlock(&purpose)?;
     // Many items at once, from a file: a session isn't enough.
     if !unlocked.fresh {
