@@ -129,9 +129,15 @@ pub fn is_exact(page_url: &str, saved_website: &str) -> bool {
             .map(|h| h.trim_end_matches('.').to_owned())
             .filter(|h| !h.is_empty())
     };
-    // `port` is `None` for a scheme's default, so a website saved as http
-    // is still exactly its https page.
-    host(&page).is_some() && host(&page) == host(&saved) && page.port() == saved.port()
+    // Away from this computer pages are https, and a website saved as http
+    // is still exactly its https page (`port` is `None` for a scheme's
+    // default). On it, as in `site_of`, http and https are different
+    // services: `http://localhost` isn't exactly `https://localhost`.
+    let same_port = match page.host() {
+        Some(h) if is_local(&h) => page.port_or_known_default() == saved.port_or_known_default(),
+        _ => page.port() == saved.port(),
+    };
+    host(&page).is_some() && host(&page) == host(&saved) && same_port
 }
 
 /// Check the page alone (before looking at any login).
@@ -215,6 +221,8 @@ mod tests {
             ("https://xn--bcher-kva.de/", "bücher.de"),
             ("https://git.corp.example:8443/", "git.corp.example:8443"),
             ("http://localhost:3000/", "localhost:3000"),
+            ("http://localhost/", "http://localhost"),
+            ("https://127.0.0.1/", "127.0.0.1"),
         ] {
             assert!(is_exact(page, saved), "{page} {saved}");
         }
@@ -224,6 +232,11 @@ mod tests {
             ("https://github.com/", "www.github.com"),
             ("https://github.com:8443/", "github.com"),
             ("http://github.com/", "github.com"),
+            // On this computer http and https are different services.
+            ("http://localhost/", "localhost"),
+            ("http://localhost/", "https://localhost"),
+            ("https://localhost/", "http://localhost"),
+            ("http://127.0.0.1/", "127.0.0.1"),
             ("https://github.com/", ""),
             ("not a url", "not a url"),
         ] {
