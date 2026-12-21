@@ -24,7 +24,7 @@ pub enum Error {
     #[error("this vault couldn't be upgraded: {0}")]
     UpgradeFailed(String),
     #[error(
-        "the vault file was changed outside stash (items were added, removed, or rolled back), so stash won't trust it. Restore it from a backup you trust"
+        "the vault file was changed outside stash (items were added, removed, or rolled back, or its structure was altered), so stash won't trust it and left it as it is. Restore it from a backup you trust"
     )]
     Tampered,
     #[error(

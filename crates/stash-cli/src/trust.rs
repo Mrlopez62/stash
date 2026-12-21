@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use stash_core::{Vault, reference};
 
-use crate::{Unlocked, envfile, filelock};
+use crate::{Unlocked, envfile, filelock, text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -102,20 +102,20 @@ impl Request {
         Ok(tag.iter().map(|b| format!("{b:02x}")).collect())
     }
 
-    /// The approval prompt's wording.
+    /// The approval prompt's wording: every secret, then the file.
     pub fn describe(&self) -> String {
         format!(
-            "{} ({})",
-            self.path.display(),
-            crate::run::summarize(&self.names.iter().map(String::as_str).collect::<Vec<_>>())
+            "{} from {}",
+            text::secrets(self.names.iter().map(String::as_str)),
+            text::path(&self.path)
         )
     }
 }
 
 /// Make sure every file is approved. Files that are new or changed need a
-/// fresh approval, which is then remembered: the unlock itself, if it was
-/// fresh (its prompt must have named the files), or else `approve`, given
-/// the prompt's wording.
+/// fresh approval, which is then remembered: the unlock itself, if its
+/// prompt named the files in full, or else `approve`, given the prompt's
+/// wording.
 pub fn ensure(
     unlocked: &mut Unlocked,
     requests: &[Request],
@@ -132,9 +132,9 @@ pub fn ensure(
     if new.is_empty() {
         return Ok(());
     }
-    if !unlocked.fresh {
+    if !unlocked.approves {
         let files: Vec<String> = new.iter().map(|r| r.describe()).collect();
-        approve(vault, &format!("allow {} to {action}", files.join("; ")))
+        approve(vault, &format!("{action}: {}", files.join("; ")))
             .context("not allowed (approve it once with Touch ID or your master password, or run `stash trust <file>`)")?;
     }
     for request in new {

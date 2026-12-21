@@ -20,7 +20,7 @@ use stash_core::reference::{self, ReferenceBuf};
 use zeroize::Zeroizing;
 
 use crate::mask::Masker;
-use crate::{PASSWORD_ENV, Unlocked, envfile, trust, ui};
+use crate::{PASSWORD_ENV, Unlocked, envfile, text, trust, ui};
 
 pub struct Options {
     pub env_files: Vec<PathBuf>,
@@ -102,21 +102,20 @@ pub fn run(
         .collect();
     if !references.is_empty() {
         let described: Vec<String> = references.iter().map(|(_, r)| r.describe()).collect();
-        let names: Vec<&str> = described.iter().map(String::as_str).collect();
+        // Every secret any file asks for, even one a later file overrides:
+        // this unlock approves each file whole.
+        let asked = requests.iter().flat_map(|r| r.names.iter());
+        let shown_program = text::quoted(&program.to_string_lossy());
         let mut purpose = format!(
-            "run {} with {}",
-            program.to_string_lossy(),
-            summarize(&names)
+            "run {shown_program} with {}",
+            text::secrets(described.iter().chain(asked).map(String::as_str))
         );
         if !requests.is_empty() {
-            let files: Vec<String> = requests
-                .iter()
-                .map(|r| r.path.display().to_string())
-                .collect();
+            let files: Vec<String> = requests.iter().map(|r| text::path(&r.path)).collect();
             purpose.push_str(&format!(" from {}", files.join(", ")));
         }
         let mut unlocked = unlock(&purpose)?;
-        let action = format!("give secrets to {}", program.to_string_lossy());
+        let action = format!("give secrets to {shown_program}");
         trust::ensure(&mut unlocked, &requests, &action, approve)?;
         let mut vault = unlocked.vault;
         if crate::needs_sensitive(&vault, references.iter().map(|(_, r)| r.name.as_str()))? {
@@ -215,21 +214,6 @@ pub fn run(
 
 /// How long to keep relaying output after the command exits.
 const OUTPUT_GRACE: Duration = Duration::from_millis(500);
-
-/// "a, b, and 3 more" — keeps prompts readable.
-pub(crate) fn summarize(names: &[&str]) -> String {
-    const SHOWN: usize = 3;
-    let mut list = names
-        .iter()
-        .take(SHOWN)
-        .copied()
-        .collect::<Vec<_>>()
-        .join(", ");
-    if names.len() > SHOWN {
-        list.push_str(&format!(", and {} more", names.len() - SHOWN));
-    }
-    list
-}
 
 /// Mirror the child's exit: its code, or 128 + signal number like a shell.
 fn exit_code(status: ExitStatus) -> ExitCode {

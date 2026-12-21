@@ -41,9 +41,105 @@ pub fn clean(s: &str, max: usize) -> String {
     }
 }
 
+/// Text from outside, shown exactly: nothing is dropped or cut. Characters
+/// that can't be seen, or change how the rest looks, are spelled out.
+pub fn exact(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => out.push('⏎'),
+            '\u{2028}' | '\u{2029}' => out.push_str(&format!("<U+{:04X}>", c as u32)),
+            c if c.is_control() || is_invisible_format(c) => {
+                out.push_str(&format!("<U+{:04X}>", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// [`exact`], in shell quotes unless it's plainly one word, so where one
+/// argument or value ends is never in doubt.
+pub fn quoted(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:=@%+".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        s.to_owned()
+    } else {
+        format!("'{}'", exact(s).replace('\'', r"'\''"))
+    }
+}
+
+/// A path, as prompts show it.
+pub fn path(path: &std::path::Path) -> String {
+    quoted(&path.to_string_lossy())
+}
+
+/// Secret names, as prompts show them: each once, all of them, with the
+/// total first when there are more than a few.
+pub fn secrets<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    const FEW: usize = 3;
+    let names: std::collections::BTreeSet<&str> = names.into_iter().collect();
+    let list = names.iter().copied().collect::<Vec<_>>().join(", ");
+    if names.len() > FEW {
+        format!("{} secrets: {list}", names.len())
+    } else {
+        list
+    }
+}
+
+/// The most characters the Touch ID dialog is asked to show.
+const DIALOG: usize = 500;
+
+/// `reason` as the dialog shows it, if it's too long to show in full: the
+/// start and the end, saying so. The caller prints all of it in the
+/// terminal first.
+pub fn cut_for_dialog(reason: &str) -> Option<String> {
+    const NOTE: &str = " … [cut: the full request is in the terminal] … ";
+    /// Enough of the end for the file and who is asking.
+    const END: usize = 220;
+    let chars: Vec<char> = reason.chars().collect();
+    if chars.len() <= DIALOG {
+        return None;
+    }
+    let start = DIALOG - END - NOTE.chars().count();
+    let text = |part: &[char]| part.iter().collect::<String>();
+    Some(format!(
+        "{}{NOTE}{}",
+        text(&chars[..start]),
+        text(&chars[chars.len() - END..])
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_text_hides_nothing() {
+        assert_eq!(exact("a\nb\x1b[31m\u{202E}c"), "a⏎b<U+001B>[31m<U+202E>c");
+        assert_eq!(exact("a\u{2028}b café"), "a<U+2028>b café");
+        assert_eq!(quoted("--flag=a/b:c"), "--flag=a/b:c");
+        assert_eq!(quoted(""), "''");
+        assert_eq!(quoted("a b"), "'a b'");
+        assert_eq!(quoted("it's"), r"'it'\''s'");
+        assert_eq!(quoted("a`b"), "'a`b'");
+    }
+
+    #[test]
+    fn every_secret_is_listed_once() {
+        assert_eq!(secrets(["b", "a", "b", "b", "b"]), "a, b");
+        assert_eq!(secrets(["d", "c", "b", "a"]), "4 secrets: a, b, c, d");
+    }
+
+    #[test]
+    fn a_cut_reason_says_so_and_keeps_both_ends() {
+        assert_eq!(cut_for_dialog(&"é".repeat(DIALOG)), None);
+        let long = format!("start {} end", "é".repeat(DIALOG));
+        let cut = cut_for_dialog(&long).unwrap();
+        assert_eq!(cut.chars().count(), DIALOG);
+        assert!(cut.starts_with("start ") && cut.ends_with(" end"));
+        assert!(cut.contains("the full request is in the terminal"));
+    }
 
     #[test]
     fn line_separators_cant_fake_a_new_line() {

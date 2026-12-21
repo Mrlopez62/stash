@@ -14,7 +14,7 @@
 
 A free, open-source password and secrets manager for macOS, built for developers. Unlock with Touch ID, fill passwords and cards in your browser, sign git commits with keys kept inside the encrypted vault instead of `~/.ssh`, pass API tokens into commands safely, and let AI agents use your secrets with your approval each time, without the values going into their context.
 
-> **Status: early development (v0.19).** Everything below works today:
+> **Status: early development (v0.20).** Everything below works today:
 > - **The stash Mac app:** menu bar, Quick Access (⇧⌘Space), vault browser and editor
 > - **Items:** logins with 2FA codes, secrets, notes, **payment cards and bank accounts**, **SSH keys**
 > - **Browser autofill** in Chrome, Brave, Edge, Arc, and Firefox, with saving new logins and cards
@@ -105,7 +105,7 @@ stash lock                            # end the unlocked session now
 
 How unlocking works:
 - **The first command unlocks the vault.** With Touch ID turned on, that's a fingerprint prompt. Otherwise you type the master password. If Touch ID is cancelled or unavailable (for example, the lid is closed), stash asks for the master password instead.
-- **Then a session starts, for that terminal only.** stash commands you run from the same shell in the next **10 minutes** don't ask again, and each use restarts the 10-minute timer. A small background agent holds the session, like `ssh-agent`. Run `stash lock` to end it early.
+- **Then a session starts, for that terminal only.** stash commands you run from the same shell in the next **10 minutes** don't ask again, and each use restarts the 10-minute timer. A small background agent holds the session, like `ssh-agent`. It ends when you close the shell, too. Run `stash lock` to end every session early.
 - **Everything else has to ask.** That includes commands started by `stash run`, scripts, other terminals, and AI agents. They all get their own Touch ID prompt, which says what they want and who is asking, for example: *stash is trying to unlock your vault for “get stripe/secret”, requested by sh ← stash*, next to the stash icon.
 - **Sessions pause while an AI agent runs.** An AI coding agent that's allowed to script your terminal app could type `stash` commands into your unlocked shell. So while one is running (Claude Code, Codex, Gemini CLI, Cursor's agent, Aider, and others), every command asks for Touch ID again, and the prompt says why. `stash agents` shows what's running. If you'd rather keep sessions, `stash agents --allow-sessions` turns this off after a Touch ID check (`--pause-sessions` turns it back on).
 
@@ -187,7 +187,7 @@ stash run --env-file .env -- npm start
 - **Output masking:** if the command prints a secret, stash replaces it with `<concealed by stash>`. Use `--no-masking` to turn this off. Values shorter than 4 characters aren't masked.
 - **Ctrl-C and exit codes:** both behave as if you ran the command directly.
 - **No unlock without references:** if no references are found, stash runs the command without unlocking anything.
-- **New `.env` files ask first:** a `.env` file in a repository you cloned was written by someone else, and it chooses which of your secrets the command gets. So the first time a file asks for secrets, and whenever the secrets it asks for change, stash asks for Touch ID (or your master password) naming the file and the secrets, even in an unlocked session. Changing plain values like `PORT` doesn't ask again. Approve ahead of time with `stash trust .env`, and withdraw with `stash trust --remove .env` (or `stash trust --reset` for all). Templates for `stash inject -i` work the same way. With `STASH_PASSWORD` set (scripts and CI), files aren't asked about.
+- **New `.env` files ask first:** a `.env` file in a repository you cloned was written by someone else, and it chooses which of your secrets the command gets. So the first time a file asks for secrets, and whenever the secrets it asks for change, stash asks for Touch ID (or your master password) naming the file and every secret, even in an unlocked session. (A list too long for the prompt is printed in your terminal first.) Changing plain values like `PORT` doesn't ask again. Approve ahead of time with `stash trust .env`, and withdraw with `stash trust --remove .env` (or `stash trust --reset` for all). Templates for `stash inject -i` work the same way. With `STASH_PASSWORD` set (scripts and CI), files aren't asked about.
 
 ### `stash inject`: fill in config templates
 
@@ -256,6 +256,8 @@ Click the stash icon in the toolbar (or press ⌘⇧L) on a page: you'll see the
 
 **Optional: stash in sign-in fields, and saving logins.** In the extension's Settings, turn on *Show stash in sign-in fields*. A stash icon then appears in username and password fields, and after you sign in or sign up, stash offers to save the login (or to update a password you changed, keeping the old one in the item). At checkout, it offers to save a new card (with Touch ID). It's off by default because it needs access to the sites you visit; with it off, stash only touches the tab whose toolbar button you click.
 
+A web page can cover or move things inside it, so stash asks for Touch ID on a login picked in the page unless your browser confirms its menu was in plain view and you're on exactly the website the login is saved for (a login for `example.com` asks on `www.example.com`). Firefox can't confirm that, so there it asks every time. The toolbar button works as before.
+
 ### Logins, notes, and passwords
 
 Items come in three kinds: a single **secret** (an API token), a **login** (username, password, website, optional 2FA), or a **note**.
@@ -320,7 +322,7 @@ claude mcp add stash -- stash mcp --allow 'github/*' --allow 'openai/*'
 | `run_with_secrets` | Runs a command with `stash://` env vars filled in, and gets back the exit code and output, with secret values replaced by `<concealed by stash>` |
 | `request_secret` | A raw value. Only offered with `--allow-reveal` |
 
-**You approve every use with your fingerprint.** Each `run_with_secrets` call (and each reveal) shows a Touch ID prompt naming the exact command and secrets, for example: *stash is trying to let claude-code run \`npm test\` with github/token*. The agent can't answer or fake that dialog. Cancel it, and the command never runs.
+**You approve every use with your fingerprint.** Each `run_with_secrets` call (and each reveal) shows a Touch ID prompt with the whole request, for example: *stash is trying to let claude-code run \`/opt/homebrew/bin/npm test\` with github/token as GITHUB_TOKEN, in /Users/you/app, for up to 120s*. That includes the program's full path, the directory, and every variable the agent sets. Requests too long to show in full are refused, and so are variables like `PATH` or `NODE_OPTIONS` that could quietly change what runs. The agent can't answer or fake that dialog. Cancel it, and the command never runs.
 
 | Option | What it does |
 |---|---|
@@ -341,7 +343,7 @@ More safeguards:
 - **Keys:** the master password goes through Argon2id (256 MiB) to produce a key-encryption key. That wraps two random 256-bit keys: the *main key* for everyday items, and a *sensitive key* that alone can read card numbers, CVVs, PINs, bank account numbers, and SSH private keys. Sessions only ever hold the main key, so those always need a fresh Touch ID or the master password.
 - **Changing keys:** `stash passwd` changes the master password and replaces both keys (re-encrypting everything), so an old copy of the vault with an old password opens nothing current. `stash rekey` replaces the keys alone.
 - **Touch ID:** the vault's keys are encrypted to a Secure Enclave key that only works after a fingerprint match (`biometryCurrentSet`). The Secure Enclave key never leaves the chip, and no Keychain entitlements or code signing are needed. If someone adds or removes a fingerprint, Touch ID unlock stops working until you run `stash touchid enable` again.
-- **Sessions:** the agent keeps the main key only in memory, and only hands it to the real stash agent. It answers only processes running as your user, over a `0600` socket, and exits once it holds no keys.
+- **Sessions:** each unlocked shell gets its own small agent, started by the unlock itself and given the main key over a private channel, never through a socket another program could listen on. It keeps the key only in memory, answers only that shell's commands, and exits when the session ends.
 - **Memory:** secrets are wiped from memory after use (`zeroize`) and never logged.
 - **Audit log:** requests from AI agents, the browser, and SSH clients are logged by name, never by value, and each entry is encrypted so only an unlocked vault can read it.
 - **Files from other people:** a `.env` file or template that asks for secrets needs your approval the first time, so a cloned repository can't choose which of your secrets it gets.
@@ -388,7 +390,8 @@ Rust handles everything that is security-critical: the vault, keys, and every de
 | v0.17 ✅ | A new item always shows up: if the list you're on wouldn't show it, the app switches to its category |
 | v0.18 ✅ | Import from Chrome, Safari, Firefox, 1Password, Bitwarden, and other password managers (`stash import`, File → Import in the app) |
 | v0.19 ✅ | **The stash iPhone app:** your logins, cards, and bank accounts on your iPhone, with Face ID, 2FA codes, and QR setup (`stash export --phone`, or make a vault on the phone) |
-| v0.20 | Safari (needs a signed release); syncing the phone with the Mac |
+| v0.20 ✅ | **Security fixes** for sessions, AI agent approvals, the vault file, `.env` approvals, and the browser (see the [advisory](https://github.com/Mrlopez62/stash/security/advisories/GHSA-g37r-wj8h-88m5)); scan a card with the Mac or iPhone camera; recovery codes |
+| v0.21 | Safari (needs a signed release); syncing the phone with the Mac |
 | v0.x | A configurable Quick Access shortcut, launch at login, a signed and notarized download |
 | Later | Encrypted sync (iCloud Drive or Git), Linux support |
 

@@ -8,6 +8,9 @@ import vm from "node:vm";
 const SOURCE = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
 const EXT = "chrome-extension://ext/";
 
+/// Timers that don't keep the tests running: a pending save waits minutes.
+const quietTimeout = (fn, ms) => setTimeout(fn, ms).unref();
+
 /// A fresh background script with a fake browser around it. `host` answers
 /// native-messaging requests; everything the script does is recorded.
 function load(host, tabUrl = "https://shop.example/checkout") {
@@ -26,7 +29,9 @@ function load(host, tabUrl = "https://shop.example/checkout") {
   const chrome = {
     runtime: {
       id: "ext",
-      getURL: (p) => EXT + p,
+      // Chrome hides these two behind a random address (`use_dynamic_url`);
+      // the sender's own address is still the fixed one.
+      getURL: (p) => (/^(menu|save)\.html/.test(p) ? "chrome-extension://0acc3013-74b1/" : EXT) + p,
       connectNative: () => port,
       onMessage: event("message"),
       onConnect: event("connect"),
@@ -50,7 +55,7 @@ function load(host, tabUrl = "https://shop.example/checkout") {
     },
     action: { openPopup: async () => {} },
   };
-  vm.runInNewContext(SOURCE, { chrome, crypto: globalThis.crypto, setTimeout, URL, console });
+  vm.runInNewContext(SOURCE, { chrome, crypto: globalThis.crypto, setTimeout: quietTimeout, URL, console, location: new URL(`${EXT}background.js`) });
   /// Send a message as `sender` would; resolves with the reply, or
   /// `undefined` if the background ignored it.
   const send = (message, sender) =>
@@ -138,4 +143,57 @@ test("a dismissed card is dropped from memory", async () => {
   const prompt = { url: `${EXT}save.html#${token}`, tab: { id: 1 } };
   await b.send({ type: "save-dismiss", token }, prompt);
   assert.equal((await b.send({ type: "save-info", token }, prompt)).ok, false);
+});
+
+/// The menu's and popup's requests as the host gets them.
+function loginHost(message) {
+  if (message.type === "fill") return { ok: true, kind: "login", username: "me", password: "pw" };
+  if (message.type === "check_saved") return { ok: true, state: "new", host: "shop.example" };
+  return { ok: true, name: "shop.example", action: "created" };
+}
+
+test("the host is told where a pick was made, and only a plain yes counts as seen", async () => {
+  const menu = { url: `${EXT}menu.html`, tab: { id: 1 } };
+  const popup = { url: `${EXT}popup.html` };
+  const pick = { type: "fill", name: "shop", kind: "login", tabId: 1 };
+  for (const [message, sender, expected] of [
+    [{ ...pick, seen: true }, menu, { from: "page", seen: true }],
+    [{ ...pick, seen: false }, menu, { from: "page", seen: false }],
+    [pick, menu, { from: "page", seen: false }],
+    [{ ...pick, seen: "yes" }, menu, { from: "page", seen: false }],
+    // The menu can't claim to be the toolbar.
+    [{ ...pick, from: "toolbar" }, menu, { from: "page", seen: false }],
+    [pick, popup, { from: "toolbar", seen: undefined }],
+  ]) {
+    const b = load(loginHost);
+    await b.send(message, sender);
+    const { from, seen } = b.toHost.find((m) => m.type === "fill");
+    assert.deepEqual({ from, seen }, expected, JSON.stringify(message));
+  }
+});
+
+test("the host is told whether the save prompt offered to save or to update", async () => {
+  for (const [state, offered] of [["changed", "update"], ["new", "save"], ["locked", "save"]]) {
+    const host = (m) => (m.type === "check_saved" ? { ok: true, state, host: "shop.example" } : loginHost(m));
+    const b = load(host);
+    await b.send({ type: "captured", username: "me", password: "pw" }, page);
+    await b.settle();
+    const token = b.toTabs.find((t) => t.message.type === "stash-show-save").message.token;
+    await b.send({ type: "save-confirm", token, seen: true }, { url: `${EXT}save.html#${token}`, tab: { id: 1 } });
+    const request = b.toHost.find((m) => m.type === "save_login");
+    assert.equal(request.offered, offered, state);
+  }
+});
+
+test("the host is told whether a save prompt was seen", async () => {
+  for (const [seen, expected] of [[true, true], [false, false], [undefined, false]]) {
+    const b = load(loginHost);
+    await b.send({ type: "captured", username: "me", password: "pw" }, page);
+    await b.settle();
+    const token = b.toTabs.find((t) => t.message.type === "stash-show-save").message.token;
+    await b.send({ type: "save-confirm", token, seen }, { url: `${EXT}save.html#${token}`, tab: { id: 1 } });
+    const request = b.toHost.find((m) => m.type === "save_login");
+    assert.equal(request.from, "page");
+    assert.equal(request.seen, expected);
+  }
 });

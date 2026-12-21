@@ -501,6 +501,8 @@ pub mod testing {
     #[derive(Default)]
     struct State {
         decline: bool,
+        /// Approve this many prompts, then decline.
+        decline_after: Option<usize>,
         stale: bool,
         not_set_up: bool,
         password: Option<String>,
@@ -510,6 +512,11 @@ pub mod testing {
     impl TestPrompt {
         pub fn decline(&self, decline: bool) {
             self.0.lock().unwrap().decline = decline;
+        }
+        /// Approve the next `approved` prompts, then decline the rest.
+        pub fn decline_after(&self, approved: usize) {
+            let mut s = self.0.lock().unwrap();
+            s.decline_after = Some(s.reasons.len() + approved);
         }
         /// Answer with keys that don't belong to the vault.
         pub fn stale(&self, stale: bool) {
@@ -552,7 +559,7 @@ pub mod testing {
         fn confirm(&mut self, reason: &str) -> Result<(), Refusal> {
             let mut s = self.0.lock().unwrap();
             s.reasons.push(reason.to_owned());
-            if s.decline {
+            if s.decline || s.decline_after.is_some_and(|n| s.reasons.len() > n) {
                 return Err(Refusal::Declined);
             }
             Ok(())
@@ -730,6 +737,8 @@ mod tests {
             tool: "test".into(),
             secrets: vec![],
             command: None,
+            cwd: None,
+            env: vec![],
             outcome: "approved".into(),
             exit_code: None,
             detail: None,

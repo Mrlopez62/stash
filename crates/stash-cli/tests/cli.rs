@@ -226,6 +226,123 @@ fn session_reuses_one_unlock_until_locked() {
     run(&["lock"]); // stop the agent
 }
 
+/// A shell that stays open, so it can own a session.
+struct Shell {
+    child: std::process::Child,
+    out: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Shell {
+    fn open(dir: &TempDir, helper: &std::path::Path) -> Self {
+        let mut child = std::process::Command::new("sh")
+            .env("STASH", assert_cmd::cargo::cargo_bin("stash"))
+            .env("STASH_AI_AGENTS", "stash-test-agent")
+            .env("STASH_VAULT", dir.path().join("vault.db"))
+            .env("STASH_AGENT_SOCK", dir.path().join("agent.sock"))
+            .env("STASH_TOUCHID_HELPER", helper)
+            .env("STASH_SESSION_TIMEOUT", "60")
+            .env_remove("STASH_PASSWORD")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = std::io::BufReader::new(child.stdout.take().unwrap());
+        Self { child, out }
+    }
+
+    fn get_k(&mut self) {
+        use std::io::{BufRead, Write};
+        let stdin = self.child.stdin.as_mut().unwrap();
+        writeln!(stdin, r#""$STASH" get k </dev/null; echo " done""#).unwrap();
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        assert_eq!(line, "v done\n");
+    }
+
+    fn close(mut self) {
+        drop(self.child.stdin.take());
+        self.child.wait().unwrap();
+    }
+}
+
+fn session_sockets(dir: &TempDir) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().contains("agent.sock-"))
+        .collect()
+}
+
+#[test]
+fn each_shell_has_its_own_session_and_lock_ends_them_all() {
+    let (dir, helper) = init_with_touch_id();
+    let (mut a, mut b) = (Shell::open(&dir, &helper), Shell::open(&dir, &helper));
+    a.get_k();
+    b.get_k();
+    assert_eq!(
+        prompts(&dir),
+        2,
+        "unlocking one shell doesn't unlock another"
+    );
+    a.get_k();
+    b.get_k();
+    assert_eq!(prompts(&dir), 2, "each session covers its own shell");
+    assert_eq!(session_sockets(&dir).len(), 2);
+
+    // An agent left by an older version is told to lock too.
+    use std::io::{BufRead, Write};
+    let old = std::os::unix::net::UnixListener::bind(dir.path().join("agent.sock")).unwrap();
+    let told = std::thread::spawn(move || {
+        let (stream, _) = old.accept().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(&stream)
+            .read_line(&mut line)
+            .unwrap();
+        (&stream).write_all(b"OK\n").unwrap();
+        line
+    });
+    stash_interactive(&dir, &helper)
+        .arg("lock")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Locked"));
+    assert_eq!(told.join().unwrap(), "LOCK\n");
+    a.get_k();
+    b.get_k();
+    assert_eq!(prompts(&dir), 4, "both sessions had ended");
+
+    // A closed shell's agent doesn't linger.
+    a.close();
+    b.close();
+    let gone = (0..250).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        session_sockets(&dir).is_empty()
+    });
+    assert!(gone, "{:?}", session_sockets(&dir));
+}
+
+#[test]
+fn a_socket_left_by_a_killed_agent_is_replaced() {
+    let (dir, helper) = init_with_touch_id();
+    let mut shell = Shell::open(&dir, &helper);
+    shell.get_k();
+    let socket = session_sockets(&dir).pop().unwrap();
+    let killed = std::process::Command::new("pkill")
+        .args(["-9", "-f"])
+        .arg(format!("agent --socket {}", socket.display()))
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    assert!(socket.exists());
+    shell.get_k();
+    shell.get_k();
+    assert_eq!(prompts(&dir), 2, "one new unlock, then its session");
+    stash_interactive(&dir, &helper)
+        .arg("lock")
+        .assert()
+        .success();
+}
+
 #[test]
 fn touch_id_status_and_disable() {
     let (dir, helper) = init_with_touch_id();
@@ -526,9 +643,12 @@ fn new_or_changed_env_files_and_templates_need_a_fresh_approval_even_in_a_sessio
     run().assert().success().stdout("v");
     assert_eq!(prompts(&dir), 2);
     let reason = prompt_reasons(&dir).pop().unwrap();
-    assert!(reason.starts_with("allow "), "{reason}");
+    let path = env.canonicalize().unwrap();
     assert!(
-        reason.contains(".env (k) to give secrets to sh"),
+        reason.starts_with(&format!(
+            "give secrets to sh: k from {}, requested by ",
+            path.display()
+        )),
         "{reason}"
     );
 
@@ -600,7 +720,7 @@ fn stash_trust_names_the_files_on_its_prompt_and_reports_unreadable_ones() {
     assert_eq!(prompts(&dir), 1);
     let reason = prompt_reasons(&dir).pop().unwrap();
     assert!(
-        reason.contains(".env (k) to give secrets to commands"),
+        reason.contains("“give secrets to commands: k from /") && reason.contains("/.env”"),
         "{reason}"
     );
 
@@ -617,6 +737,181 @@ fn stash_trust_names_the_files_on_its_prompt_and_reports_unreadable_ones() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("could not read"));
+}
+
+#[test]
+fn a_file_cant_hide_a_secret_behind_others() {
+    let (dir, helper) = init_with_touch_id();
+    stash(&dir)
+        .args(["add", "stripe/secret"])
+        .write_stdin("sk_live")
+        .assert()
+        .success();
+    let env = dir.path().join(".env");
+    std::fs::write(
+        &env,
+        "A=stash://k\nB=stash://k\nC=stash://k\nD=stash://k\nZ=stash://stripe/secret\n",
+    )
+    .unwrap();
+    // The unlock is the approval, so its prompt has to name them all.
+    stash_interactive(&dir, &helper)
+        .env("STASH_SESSION_TIMEOUT", "0")
+        .args(["run", "--env-file"])
+        .arg(&env)
+        .args(["--", "true"])
+        .assert()
+        .success();
+    let reason = prompt_reasons(&dir).pop().unwrap();
+    assert!(
+        reason.contains("run true with k, stripe/secret from /"),
+        "{reason}"
+    );
+
+    let tpl = dir.path().join("config.tpl");
+    std::fs::write(
+        &tpl,
+        "{{ stash://k }} {{ stash://k }} {{ stash://k }} {{ stash://stripe/secret }}",
+    )
+    .unwrap();
+    stash_interactive(&dir, &helper)
+        .env("STASH_SESSION_TIMEOUT", "0")
+        .args(["inject", "-i"])
+        .arg(&tpl)
+        .assert()
+        .success();
+    let reason = prompt_reasons(&dir).pop().unwrap();
+    assert!(
+        reason.contains("inject k, stripe/secret into stdout from /"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_file_asking_for_too_many_secrets_to_show_lists_them_in_the_terminal() {
+    let (dir, helper) = init_with_touch_id();
+    let env = dir.path().join(".env");
+    let names: Vec<String> = (0..60).map(|i| format!("team/service-{i:02}")).collect();
+    let lines: String = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!("V{i}=stash://{name}\n"))
+        .collect();
+    std::fs::write(&env, lines).unwrap();
+    let out = stash_interactive(&dir, &helper)
+        .env("STASH_SESSION_TIMEOUT", "0")
+        .arg("trust")
+        .arg(&env)
+        .assert()
+        .success();
+    // The unlock's dialog couldn't list them all, so it doesn't count as
+    // the approval: a second prompt asks for it.
+    let reasons = prompt_reasons(&dir);
+    assert_eq!(reasons.len(), 2, "{reasons:?}");
+    assert!(reasons[0].contains("/.env”, requested by "), "{reasons:?}");
+    assert!(
+        reasons[1].starts_with("give secrets to commands: "),
+        "{reasons:?}"
+    );
+    for reason in &reasons {
+        assert!(reason.contains("60 secrets: "), "{reason}");
+        assert!(
+            reason.contains("full request is in the terminal"),
+            "{reason}"
+        );
+        assert!(reason.contains("/.env"), "{reason}");
+        assert!(reason.contains(", requested by "), "{reason}");
+        assert!(reason.chars().count() <= 500, "{reason}");
+    }
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    let before = stderr.split("Allowed").next().unwrap();
+    for name in &names {
+        assert!(before.contains(name), "{name} is missing: {stderr}");
+    }
+}
+
+#[test]
+fn an_unlock_cut_short_never_approves_a_file() {
+    // Lists of growing length, around where the unlock's dialog (which
+    // adds who asks) has to be cut. Whenever it's cut, a second prompt
+    // must ask for the approval, including when the request alone would
+    // have fit and only the added words pushed it over.
+    let (dir, helper) = init_with_touch_id();
+    let (mut cut, mut whole, mut cut_by_wrapping) = (0, 0, 0);
+    for count in 1..=30 {
+        let env = dir.path().join(format!("{count}.env"));
+        let lines: String = (0..count)
+            .map(|i| format!("V{i}=stash://team/service-{i:02}\n"))
+            .collect();
+        std::fs::write(&env, lines).unwrap();
+        let before = prompt_reasons(&dir).len();
+        let out = stash_interactive(&dir, &helper)
+            .env("STASH_SESSION_TIMEOUT", "0")
+            .arg("trust")
+            .arg(&env)
+            .assert()
+            .success();
+        let reasons = prompt_reasons(&dir).split_off(before);
+        if reasons[0].contains("full request is in the terminal") {
+            cut += 1;
+            // The whole request was printed in the terminal.
+            let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+            let request = stderr
+                .split_once("unlock your vault for “")
+                .and_then(|(_, rest)| rest.split_once("”, requested by "))
+                .map(|(request, _)| request.chars().count())
+                .unwrap_or_else(|| panic!("{count} secrets: {stderr}"));
+            if request <= 500 {
+                cut_by_wrapping += 1;
+            }
+            assert_eq!(reasons.len(), 2, "{count} secrets: {reasons:?}");
+        } else {
+            whole += 1;
+            assert_eq!(reasons.len(), 1, "{count} secrets: {reasons:?}");
+        }
+    }
+    assert!(
+        cut > 0 && whole > 0 && cut_by_wrapping > 0,
+        "{cut} cut ({cut_by_wrapping} only by the added words), {whole} whole"
+    );
+}
+
+#[test]
+fn a_file_name_cant_disguise_the_prompt() {
+    let (dir, helper) = init_with_touch_id();
+    // A link with a plain name, to a file whose name would rewrite the
+    // prompt: a new line, an escape code, reversed text, a fake ending.
+    let target = dir
+        .path()
+        .join("x\n\u{1b}[2K\u{202E}y to run ls, requested by zsh");
+    std::fs::write(&target, "T=stash://k\n").unwrap();
+    let env = dir.path().join(".env");
+    std::os::unix::fs::symlink(&target, &env).unwrap();
+    let check = |shown: &str| {
+        assert!(
+            shown.contains("/x⏎<U+001B>[2K<U+202E>y to run ls, requested by zsh'"),
+            "{shown}"
+        );
+        assert!(!shown.contains(['\u{1b}', '\u{202E}']), "{shown}");
+    };
+    let out = stash_interactive(&dir, &helper)
+        .env("STASH_SESSION_TIMEOUT", "0")
+        .arg("trust")
+        .arg(&env)
+        .assert()
+        .success();
+    assert_eq!(prompts(&dir), 1, "one line: {:?}", prompt_reasons(&dir));
+    check(&prompt_reasons(&dir)[0]);
+    check(&String::from_utf8_lossy(&out.get_output().stderr));
+
+    stash_interactive(&dir, &helper)
+        .env("STASH_SESSION_TIMEOUT", "0")
+        .args(["run", "--env-file"])
+        .arg(&env)
+        .args(["--", "true"])
+        .assert()
+        .success();
+    assert_eq!(prompts(&dir), 2, "{:?}", prompt_reasons(&dir));
+    check(&prompt_reasons(&dir)[1]);
 }
 
 #[test]
@@ -792,6 +1087,36 @@ fn run_does_not_hang_on_background_grandchildren() {
         .success()
         .stdout("hi\n");
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn a_secret_a_later_file_overrides_is_still_shown_before_approval() {
+    // The unlock approves each file whole, so its prompt must name the
+    // secret the first file asks for, though the second overrides it.
+    let (dir, helper) = init_with_touch_id();
+    for name in ["prod-db", "harmless"] {
+        stash(&dir)
+            .args(["add", name])
+            .write_stdin("v")
+            .assert()
+            .success();
+    }
+    let first = dir.path().join("a.env");
+    let second = dir.path().join("b.env");
+    std::fs::write(&first, "TOKEN=stash://prod-db\n").unwrap();
+    std::fs::write(&second, "TOKEN=stash://harmless\n").unwrap();
+    stash_interactive(&dir, &helper)
+        .env("STASH_SESSION_TIMEOUT", "0")
+        .args(["run", "--env-file"])
+        .arg(&first)
+        .arg("--env-file")
+        .arg(&second)
+        .args(["--", "true"])
+        .assert()
+        .success();
+    let reasons = prompt_reasons(&dir);
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(reasons[0].contains("prod-db"), "{reasons:?}");
 }
 
 #[test]

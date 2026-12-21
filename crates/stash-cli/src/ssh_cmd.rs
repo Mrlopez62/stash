@@ -38,7 +38,7 @@ pub fn import(vault: &mut Vault, name: &str, file: &Path, force: bool) -> Result
         Err(stash_core::Error::SshPassphrase) => {
             let passphrase = Zeroizing::new(rpassword::prompt_password(format!(
                 "Passphrase for {}: ",
-                file.display()
+                crate::text::path(file)
             ))?);
             KeyPair::from_openssh(&text, Some(passphrase.as_bytes()))?
         }

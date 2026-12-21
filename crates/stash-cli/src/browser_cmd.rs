@@ -34,6 +34,7 @@ pub(crate) const EXTENSION: &[(&str, &[u8])] = extension_files![
     "popup.css",
     "popup.js",
     "menu.html",
+    "seen.js",
     "inline.js",
     "save.html",
     "save.js",

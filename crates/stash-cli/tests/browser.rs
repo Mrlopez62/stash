@@ -173,7 +173,7 @@ fn unlocks_suggests_and_fills_a_login() {
         &[
             json!({ "id": 1, "type": "suggest", "url": url }),
             json!({ "id": 2, "type": "unlock", "url": url }),
-            json!({ "id": 3, "type": "fill", "url": url, "name": "github", "kind": "login" }),
+            json!({ "id": 3, "type": "fill", "url": url, "name": "github", "kind": "login", "from": "toolbar" }),
             json!({ "id": 4, "type": "fill", "url": "https://github.com.evil.io/", "name": "github", "kind": "login" }),
         ],
     );

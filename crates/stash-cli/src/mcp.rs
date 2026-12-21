@@ -4,7 +4,9 @@
 //! Trust model:
 //! - **Touch ID is the authority, not the agent.** Every `run_with_secrets`
 //!   and `request_secret` call needs a fingerprint, and the system dialog
-//!   names the exact command and secrets. The agent can't answer or fake it.
+//!   shows everything the agent chose: the program's full path and
+//!   arguments, the directory, every variable, and where each secret goes.
+//!   What it can't show in full is refused. The agent can't answer or fake it.
 //! - **No shell sessions.** The server never reads or creates agent sessions.
 //!   It holds the vault key in its own memory, forgets it after the idle
 //!   timeout, and never hands it to anything.
@@ -20,8 +22,9 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{self, BufRead, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -35,7 +38,7 @@ use zeroize::Zeroizing;
 use crate::audit::{self, Outcome};
 use crate::mask::Masker;
 use crate::unlock::{self, Guard, Needs, Password, Policy, Prompt, TouchId};
-use crate::{PASSWORD_ENV, procinfo};
+use crate::{PASSWORD_ENV, procinfo, text};
 
 /// Protocol revisions this server speaks, newest first.
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -43,6 +46,12 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_TIMEOUT: Duration = Duration::from_secs(900);
 /// Output kept per stream; beyond this only the tail is returned.
 const MAX_OUTPUT: usize = 64 * 1024;
+/// The longest prompt (in characters, including who asks and how) a
+/// request may need. A longer one is refused, never shortened. Checked on a
+/// real Mac: about 580 fit in the Touch ID dialog.
+const MAX_SHOWN: usize = 500;
+/// The most of a command the audit log keeps. Anything approved is shorter.
+const MAX_LOGGED: usize = 4000;
 
 pub struct Options {
     /// Glob patterns (`*` matches anything) of secrets agents may use.
@@ -214,8 +223,11 @@ impl<P: Prompt> Server<P> {
                 "description": "Run a command with secrets in its environment. Set env values to \
                     \"stash://<name>\" to inject an item's main value (a login's password), or \
                     \"stash://<name>#<field>\" for one field, e.g. #username or #otp for the current \
-                    2FA code; other values are passed as-is. The user \
-                    approves each call with Touch ID. Returns the exit code and stdout/stderr, with \
+                    2FA code; other values are passed as-is, and shown to the user. The user \
+                    approves each call with Touch ID, on a prompt that shows the whole request, so \
+                    keep it short: with secrets, long requests are refused, and so are variables \
+                    that change which code runs or where it connects (PATH, NODE_OPTIONS, \
+                    HTTPS_PROXY, HOME and the like). Returns the exit code and stdout/stderr, with \
                     any injected secret value replaced by <concealed by stash>. No shell is used: \
                     pass [\"sh\", \"-c\", \"...\"] if you need one.",
                 "inputSchema": {
@@ -364,23 +376,32 @@ impl<P: Prompt> Server<P> {
             .iter()
             .map(|(_, r)| r.describe())
             .collect();
-        entry.secrets = described.clone();
-        entry.command = Some(request.display.clone());
+        entry.secrets = described;
+        entry.command = Some(sanitize(&request.display, MAX_LOGGED));
+        entry.cwd = Some(crate::text::exact(&request.cwd.to_string_lossy()));
+        entry.env = request.variables();
         self.check_allowed(&names)?;
 
         let mut resolved: Vec<(String, Zeroizing<Vec<u8>>)> = Vec::new();
         if !names.is_empty() {
-            let purpose = format!(
-                "run `{}` with {}, for up to {}s",
-                request.display,
-                crate::run::summarize(&described.iter().map(String::as_str).collect::<Vec<_>>()),
-                request.timeout.as_secs()
-            );
+            request.check_variables()?;
+            // Measure the whole prompt: the client's name and the launcher
+            // chain come on top of the request itself.
+            let reason = self.reason(&request.describe());
+            let length = reason.chars().count();
+            if length > MAX_SHOWN && !self.opts.no_approval {
+                return Err(Refusal::new(
+                    Outcome::Blocked,
+                    format!(
+                        "this request is too long to show the user in full ({length} characters, \
+                         at most {MAX_SHOWN}). Shorten it, or put the script in a file and run that."
+                    ),
+                ));
+            }
             // Fail on missing items before bothering the user, but produce
             // values only after approval, so a 2FA code is fresh when the
             // command starts.
             let allow_payments = self.opts.allow_payments;
-            let reason = self.reason(&purpose);
             // A locked vault unlocks on a prompt naming this request, which
             // approves it.
             let mut vault = self
@@ -580,13 +601,136 @@ fn glob(pattern: &str, name: &str) -> bool {
     }
 }
 
+/// Variables an agent can't set for a command that gets secrets: they
+/// change which code runs, or where it connects, behind a command that
+/// looks harmless. The prompt shows every other one, since no list could
+/// name them all. Compared without case (`https_proxy` works too).
+fn is_risky_variable(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        // Which programs and settings files are found.
+        "PATH",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CONFIG_DIRS",
+        "CURL_HOME",
+        // Shells.
+        "BASH_ENV",
+        "ENV",
+        "ZDOTDIR",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PS4",
+        "PROMPT_COMMAND",
+        "IFS",
+        "CDPATH",
+        // Interpreters.
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "NODE_EXTRA_CA_CERTS",
+        "NODE_TLS_REJECT_UNAUTHORIZED",
+        "PERL5LIB",
+        "PERLLIB",
+        "PERL5OPT",
+        "PERL5DB",
+        "RUBYOPT",
+        "RUBYLIB",
+        "GEM_HOME",
+        "GEM_PATH",
+        "BUNDLE_GEMFILE",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "CLASSPATH",
+        "PHPRC",
+        "PHP_INI_SCAN_DIR",
+        "LUA_INIT",
+        "LUA_PATH",
+        "LUA_CPATH",
+        // Git, and programs that others start.
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_EXEC_PATH",
+        "GIT_PROXY_COMMAND",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PAGER",
+        "GIT_EDITOR",
+        "GIT_SEQUENCE_EDITOR",
+        "GIT_TEMPLATE_DIR",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_SSL_NO_VERIFY",
+        "GIT_SSL_CAINFO",
+        "GIT_SSL_CAPATH",
+        "PAGER",
+        "EDITOR",
+        "VISUAL",
+        "BROWSER",
+        // Where connections go, and who they trust.
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "FTP_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CURL_CA_BUNDLE",
+        "REQUESTS_CA_BUNDLE",
+    ];
+    const PREFIXES: &[&str] = &[
+        "LD_",
+        "DYLD_",
+        "BASH_FUNC_",
+        "PYTHON",
+        "GIT_CONFIG",
+        "NPM_CONFIG_",
+        "STASH_",
+    ];
+    /// Python settings that only change its output.
+    const HARMLESS: &[&str] = &[
+        "PYTHONUNBUFFERED",
+        "PYTHONDONTWRITEBYTECODE",
+        "PYTHONIOENCODING",
+        "PYTHONUTF8",
+    ];
+    let name = name.to_ascii_uppercase();
+    !HARMLESS.contains(&&*name)
+        && (NAMES.contains(&&*name) || PREFIXES.iter().any(|p| name.starts_with(p)))
+}
+
+/// The program `name` means, as an absolute path: by its own path (from
+/// `cwd`), or found on *this server's* `PATH`, never one the agent chose.
+fn find_program(name: &str, cwd: &Path) -> Result<PathBuf> {
+    if name.contains('/') {
+        // Through `components`, so `./x` shows as `/dir/x`.
+        return Ok(cwd.join(name).components().collect());
+    }
+    let runnable = |p: &PathBuf| {
+        p.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    std::env::split_paths(&path)
+        // A relative entry would mean something in the agent's directory.
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(runnable)
+        .ok_or_else(|| anyhow!("command not found: {name}"))
+}
+
+/// A command an agent asked for. The prompt, the audit log, and what runs
+/// all come from this.
 struct RunRequest {
-    argv: Vec<String>,
+    /// What runs: an absolute path (see [`find_program`]).
+    program: PathBuf,
+    args: Vec<String>,
     plain: BTreeMap<String, String>,
     references: Vec<(String, ReferenceBuf)>,
-    cwd: Option<PathBuf>,
+    /// Absolute, with symlinks resolved.
+    cwd: PathBuf,
     timeout: Duration,
-    /// For prompts and the audit log.
+    /// The whole command, for prompts and the audit log.
     display: String,
 }
 
@@ -632,30 +776,25 @@ impl RunRequest {
                 Duration::from_secs(secs).min(MAX_TIMEOUT)
             }
         };
-        let cwd = args
-            .get("cwd")
-            .map(|v| {
-                v.as_str()
-                    .map(PathBuf::from)
-                    .context("`cwd` must be a string")
-            })
-            .transpose()?;
-        let display = sanitize(
-            &argv
-                .iter()
-                .map(|a| {
-                    if a.is_empty() || a.contains(char::is_whitespace) {
-                        format!("'{a}'")
-                    } else {
-                        a.clone()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" "),
-            80,
-        );
+        let cwd = match args.get("cwd") {
+            None => PathBuf::from("."),
+            Some(v) => PathBuf::from(v.as_str().context("`cwd` must be a string")?),
+        };
+        let cwd = cwd
+            .canonicalize()
+            .ok()
+            .filter(|dir| dir.is_dir())
+            .with_context(|| format!("no such directory: {}", cwd.display()))?;
+        let program = find_program(&argv[0], &cwd)?;
+        let args = argv[1..].to_vec();
+        let display = std::iter::once(quoted_path(&program)?)
+            .chain(args.iter().map(|a| text::quoted(a)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        quoted_path(&cwd)?;
         Ok(Self {
-            argv,
+            program,
+            args,
             plain,
             references,
             cwd,
@@ -663,6 +802,73 @@ impl RunRequest {
             display,
         })
     }
+
+    /// Everything the agent chose, for the prompt: "run `/usr/bin/gh api
+    /// user` with github/token as GH_TOKEN, setting DEBUG=1, in /work, for
+    /// up to 120s". Nothing is left out or shortened.
+    fn describe(&self) -> String {
+        let list = |items: Vec<String>| items.join(", ");
+        let mut out = format!("run `{}`", self.display);
+        if !self.references.is_empty() {
+            let secrets = self
+                .references
+                .iter()
+                .map(|(key, r)| format!("{} as {}", r.describe(), text::quoted(key)));
+            out.push_str(&format!(" with {}", list(secrets.collect())));
+        }
+        if !self.plain.is_empty() {
+            let plain = self
+                .plain
+                .iter()
+                .map(|(key, value)| format!("{}={}", text::quoted(key), text::quoted(value)));
+            out.push_str(&format!(", setting {}", list(plain.collect())));
+        }
+        out.push_str(&format!(
+            ", in {}, for up to {}s",
+            text::quoted(&self.cwd.to_string_lossy()),
+            self.timeout.as_secs()
+        ));
+        out
+    }
+
+    /// For the audit log: see [`audit::Event::env`].
+    fn variables(&self) -> Vec<String> {
+        let plain = self.plain.keys().map(|key| text::quoted(key));
+        let secrets = self
+            .references
+            .iter()
+            .map(|(key, r)| format!("{}=stash://{}", text::quoted(key), r.describe()));
+        plain.chain(secrets).collect()
+    }
+
+    fn check_variables(&self) -> Result<(), Refusal> {
+        let risky: Vec<String> = self
+            .plain
+            .keys()
+            .chain(self.references.iter().map(|(key, _)| key))
+            .filter(|key| is_risky_variable(key))
+            .map(|key| text::quoted(key))
+            .collect();
+        if risky.is_empty() {
+            return Ok(());
+        }
+        Err(Refusal::new(
+            Outcome::Blocked,
+            format!(
+                "can't set {} for a command that gets secrets: it could change which code runs \
+                 or where it connects. Leave it out and try again.",
+                risky.join(", ")
+            ),
+        ))
+    }
+}
+
+/// A path as prompts show it. One that isn't text can't be shown exactly.
+fn quoted_path(path: &Path) -> Result<String> {
+    let path = path
+        .to_str()
+        .with_context(|| format!("{} isn't a text path", path.display()))?;
+    Ok(text::quoted(path))
 }
 
 struct Output {
@@ -719,8 +925,9 @@ fn execute(request: &RunRequest, resolved: &[(String, Zeroizing<Vec<u8>>)]) -> R
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let mut cmd = Command::new(&request.argv[0]);
-    cmd.args(&request.argv[1..])
+    let mut cmd = Command::new(&request.program);
+    cmd.args(&request.args)
+        .current_dir(&request.cwd)
         .env_remove(PASSWORD_ENV)
         .envs(&request.plain)
         .env(RUN_MARKER, &marker)
@@ -732,12 +939,9 @@ fn execute(request: &RunRequest, resolved: &[(String, Zeroizing<Vec<u8>>)]) -> R
     for (key, value) in resolved {
         cmd.env(key, OsStr::from_bytes(value));
     }
-    if let Some(cwd) = &request.cwd {
-        cmd.current_dir(cwd);
-    }
     let mut child = cmd.spawn().map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => anyhow!("command not found: {}", request.argv[0]),
-        _ => anyhow!(e).context(format!("could not run {}", request.argv[0])),
+        io::ErrorKind::NotFound => anyhow!("command not found: {}", request.program.display()),
+        _ => anyhow!(e).context(format!("could not run {}", request.program.display())),
     })?;
 
     let masker = Arc::new(Masker::new(resolved.iter().map(|(_, v)| v.as_slice())));
@@ -870,7 +1074,8 @@ mod tests {
     #[test]
     fn parses_run_requests() {
         let r = RunRequest::parse(&json!({
-            "command": ["npm", "run", "a b"],
+            "command": ["sh", "run", "a b"],
+            "cwd": "/",
             "env": { "TOKEN": "stash://github/token", "PORT": "3000" },
             "timeout_seconds": 5000,
         }))
@@ -880,7 +1085,9 @@ mod tests {
         assert_eq!(r.references[0].1.describe(), "github/token");
         assert_eq!(r.plain.get("PORT").unwrap(), "3000");
         assert_eq!(r.timeout, MAX_TIMEOUT);
-        assert_eq!(r.display, "npm run 'a b'");
+        assert!(r.program.is_absolute() && r.program.ends_with("sh"));
+        assert_eq!(r.cwd, Path::new("/"));
+        assert_eq!(r.display, format!("{} run 'a b'", r.program.display()));
     }
 
     #[test]
@@ -889,10 +1096,12 @@ mod tests {
             json!({}),
             json!({ "command": [] }),
             json!({ "command": "npm test" }),
-            json!({ "command": ["x"], "env": { "A": 1 } }),
-            json!({ "command": ["x"], "env": { "A=B": "v" } }),
-            json!({ "command": ["x"], "env": { "A": "stash://bad name" } }),
-            json!({ "command": ["x"], "timeout_seconds": 0 }),
+            json!({ "command": ["sh"], "env": { "A": 1 } }),
+            json!({ "command": ["sh"], "env": { "A=B": "v" } }),
+            json!({ "command": ["sh"], "env": { "A": "stash://bad name" } }),
+            json!({ "command": ["sh"], "timeout_seconds": 0 }),
+            json!({ "command": ["sh"], "cwd": "/no/such/dir" }),
+            json!({ "command": ["no-such-program-anywhere"] }),
         ] {
             assert!(RunRequest::parse(&bad).is_err(), "{bad}");
         }

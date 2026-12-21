@@ -65,10 +65,12 @@ async function inject(details) {
   }
 }
 
-async function fill(tabId, name, kind) {
+/// `click` is where the pick was made, and whether the browser confirmed it
+/// could be seen; the native host decides what that allows.
+async function fill(tabId, name, kind, click) {
   const url = await pageOf(tabId);
   const expectedOrigin = new URL(url).origin;
-  const values = await ask({ type: "fill", url, name, kind });
+  const values = await ask({ type: "fill", url, name, kind, ...click });
   if (!values.ok) return values;
   // The page may have changed while Touch ID was up: fill only the page
   // the vault approved.
@@ -111,7 +113,7 @@ async function handle(message, tabId, fromMenu) {
     case "fill":
       // The menu's own frame closes first, so only the page is filled.
       if (fromMenu) await closeMenu(tabId);
-      return fill(tabId, message.name, message.kind);
+      return fill(tabId, message.name, message.kind, clickOf(message, fromMenu));
     case "lock":
       return ask({ type: "lock" });
     case "close-menu":
@@ -122,6 +124,11 @@ async function handle(message, tabId, fromMenu) {
   }
 }
 
+/// Only our own frames are asked this, so a page can't answer for them.
+function clickOf(message, inPage) {
+  return inPage ? { from: "page", seen: message.seen === true } : { from: "toolbar" };
+}
+
 function closeMenu(tabId) {
   return chrome.tabs.sendMessage(tabId, { type: "stash-close-menu" }).catch(() => {});
 }
@@ -130,7 +137,9 @@ function closeMenu(tabId) {
 /// ours inside a tab), our in-page script, or nobody we answer.
 function senderKind(sender) {
   if (sender.id !== chrome.runtime.id) return null;
-  const ours = (page) => sender.url?.startsWith(chrome.runtime.getURL(page));
+  // Our own address, not `getURL`: for pages a site may frame, newer Chrome
+  // gives `getURL` a random address that the sender's never matches.
+  const ours = (page) => sender.url?.startsWith(`${location.protocol}//${location.host}/${page}`);
   if (ours("popup.html")) return "popup";
   if (ours("menu.html") && sender.tab) return "menu";
   if (ours("save.html") && sender.tab) return "save";
@@ -271,7 +280,7 @@ async function handleSave(message, sender) {
     case "save-confirm": {
       const reply = pending.kind === "card"
         ? await ask({ type: "save_card", url: pending.url, ...pending.card })
-        : await ask({ type: "save_login", url: pending.url, username: pending.username, password: pending.password });
+        : await ask({ type: "save_login", url: pending.url, username: pending.username, password: pending.password, ...clickOf(message, true), offered: pending.state === "changed" ? "update" : "save" });
       if (reply.ok) pendingSaves.delete(tabId);
       return reply;
     }

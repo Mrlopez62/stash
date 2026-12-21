@@ -85,7 +85,7 @@ CI runs these same checks, so run them locally first:
 cargo fmt --all
 cargo clippy --all-targets -- -D warnings
 cargo test
-node --test browser/test/fill.test.mjs browser/test/background.test.mjs
+node --test browser/test/fill.test.mjs browser/test/background.test.mjs browser/test/seen.test.mjs
 ```
 
 - **Run tests in debug builds** (plain `cargo test`, not `--release`). Release builds ignore the test-only overrides (`STASH_TOUCHID_HELPER`, `STASH_AI_AGENTS`), so with an AI agent such as Claude Code running on your machine, sessions would pause and the session tests would fail.

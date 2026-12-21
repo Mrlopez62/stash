@@ -12,6 +12,13 @@
 //!   it can ask for anything.
 //! - **A login fills only where its website matches the page**
 //!   (`stash_core::site`), checked again on every fill.
+//! - **A click on a page's own ground isn't trusted by itself.** A page can
+//!   cover or move stash's in-page menu to borrow a click. So a login fill
+//!   from a page reuses an unlock only on the login's exact host, and only
+//!   if the browser confirmed the menu was in plain view; anything else
+//!   needs a fresh approval naming the login and the host. Saves from a page
+//!   need the same confirmation or approval. A request that doesn't say
+//!   counts as unconfirmed.
 //! - **Every card or bank fill needs Touch ID**, on a prompt naming the card
 //!   and the site, even while unlocked. Cards fill only on https pages.
 //! - **Values only on demand.** Suggestions carry names, usernames, and card
@@ -26,9 +33,12 @@
 //!   unlocked (a Touch ID prompt naming the site if it isn't).
 //!
 //! Requests: `{"id": 1, "type": "status" | "suggest" | "unlock" | "fill" |
-//! "check_saved" | "save_login" | "lock", "url": "...", "name": "..."}`. Every reply echoes `id` and has
+//! "check_saved" | "save_login" | "lock", "url": "...", "name": "...",
+//! "from": "toolbar" | "page", "seen": true}`. Every reply echoes `id` and has
 //! `ok`, plus either the result or `error`.
 
+#[cfg(target_os = "macos")]
+use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -109,69 +119,77 @@ pub fn caller_is_allowed(args: &[String]) -> bool {
         .any(|a| *a == chrome || *a == FIREFOX_EXTENSION_ID)
 }
 
-/// A `Key=value` line from `codesign -dv` output.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn codesign_field<'a>(output: &'a str, key: &str) -> Option<&'a str> {
-    output
+/// The app identifier `target` claims in its code signature. Only a claim:
+/// anyone can sign a program under any identifier, and `codesign` prints the
+/// program's path too, which can hold lines that look like its output. So
+/// this picks which browser to check for, and [`is_signed_as`] decides.
+#[cfg(target_os = "macos")]
+fn claimed_identifier(target: &OsStr) -> Option<String> {
+    let out = codesign().arg("-dv").arg(target).output().ok()?;
+    String::from_utf8_lossy(&out.stderr)
         .lines()
-        .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
-        .map(str::trim)
-        .filter(|t| !t.is_empty() && *t != "not set")
+        .find_map(|l| l.strip_prefix("Identifier="))
+        .map(str::to_owned)
 }
 
-/// The verified code signature of a running process or an app: (Team ID,
-/// app identifier). Checking the *running* code, not a file, covers
-/// browsers that run from a private copy of their app (Chrome does, to
-/// survive updates) and can't be fooled by swapping files on disk.
+/// Whether macOS confirms that `target` (a running process, or an app) has
+/// a valid Developer ID signature, issued by Apple to `team`, for the app
+/// `id`. Checking the *running* code, not a file, covers browsers that run
+/// from a private copy of their app (Chrome does, to survive updates) and
+/// can't be fooled by swapping files on disk.
 #[cfg(target_os = "macos")]
-fn signature(target: &std::ffi::OsStr) -> Result<(String, String), String> {
-    use std::process::Command;
-    // From `/`, so a number can only ever mean a process, never a file.
-    let verify = Command::new("/usr/bin/codesign")
-        .current_dir("/")
-        .arg("--verify")
-        .arg(target)
-        .output()
-        .map_err(|e| format!("couldn't run codesign: {e}"))?;
-    if !verify.status.success() {
-        return Err("its code signature isn't valid".to_owned());
+fn is_signed_as(target: &OsStr, team: &str, id: &str) -> bool {
+    // Both go inside quotes in the requirement.
+    let plain = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    };
+    if !plain(team) || !plain(id) {
+        return false;
     }
-    let info = Command::new("/usr/bin/codesign")
-        .current_dir("/")
-        .args(["-dv", "--verbose=2"])
+    // The two fields are Apple's markers for its Developer ID authority and
+    // for the certificates that authority issues.
+    let requirement = format!(
+        "=identifier \"{id}\" and anchor apple generic \
+         and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
+         and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
+         and certificate leaf[subject.OU] = \"{team}\""
+    );
+    codesign()
+        .args(["--verify", "-R", &requirement])
         .arg(target)
         .output()
-        .map_err(|e| format!("couldn't run codesign: {e}"))?;
-    let details = String::from_utf8_lossy(&info.stderr);
-    let team = codesign_field(&details, "TeamIdentifier").unwrap_or("none");
-    let id = codesign_field(&details, "Identifier").unwrap_or("none");
-    Ok((team.to_owned(), id.to_owned()))
+        .is_ok_and(|out| out.status.success())
 }
 
 #[cfg(target_os = "macos")]
-fn signature_of(pid: i32) -> Result<(String, String), String> {
-    signature(std::ffi::OsStr::new(&pid.to_string()))
+fn codesign() -> std::process::Command {
+    let mut cmd = std::process::Command::new("/usr/bin/codesign");
+    // From `/`, so a number can only ever mean a process, never a file.
+    cmd.current_dir("/");
+    cmd
+}
+
+/// The listed browser `target` is, if macOS confirms it.
+#[cfg(target_os = "macos")]
+fn known_browser(target: &OsStr) -> Option<BrowserApp> {
+    let claimed = claimed_identifier(target)?;
+    let (team, id, name) = BROWSERS.iter().find(|(_, id, _)| *id == claimed)?;
+    is_signed_as(target, team, id).then(|| BrowserApp {
+        name: (*name).to_owned(),
+        id: ((*team).to_owned(), (*id).to_owned()),
+    })
 }
 
 /// Process `pid`, if it's an allowed browser.
 #[cfg(target_os = "macos")]
 fn verified_browser(pid: i32) -> Result<BrowserApp, String> {
-    let describe = || {
-        procinfo::exe_path(pid)
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| format!("process {pid}"))
-    };
-    let (team, id) = signature_of(pid).map_err(|why| format!("{}: {why}", describe()))?;
-    match BROWSERS.iter().find(|(t, i, _)| *t == team && *i == id) {
-        Some((_, _, name)) => Ok(BrowserApp {
-            name: (*name).to_owned(),
-            id: (team, id),
-        }),
-        None => Err(format!(
-            "{} ({id}, Team ID {team}) isn't a supported browser",
-            describe()
-        )),
-    }
+    known_browser(OsStr::new(&pid.to_string())).ok_or_else(|| {
+        let program = procinfo::exe_path(pid)
+            .map(|p| text::path(&p))
+            .unwrap_or_else(|| format!("process {pid}"));
+        format!("{program} isn't a supported browser, signed by its maker")
+    })
 }
 
 /// Process `pid` is one of `browser`'s own helpers: signed by the same
@@ -179,7 +197,11 @@ fn verified_browser(pid: i32) -> Result<BrowserApp, String> {
 #[cfg(target_os = "macos")]
 fn is_helper_of(pid: i32, browser: &BrowserApp) -> bool {
     let (team, id) = &browser.id;
-    signature_of(pid).is_ok_and(|(t, i)| t == *team && i.starts_with(&format!("{id}.")))
+    let target = pid.to_string();
+    let target = OsStr::new(&target);
+    claimed_identifier(target).is_some_and(|claimed| {
+        claimed.starts_with(&format!("{id}.")) && is_signed_as(target, team, &claimed)
+    })
 }
 
 /// On Linux there are no code signatures to check; a browser installed by
@@ -244,6 +266,35 @@ const PAYMENT: Needs = Needs {
     approval: true,
     sensitive: true,
 };
+
+/// What a login fill or save needs when the click can't be trusted.
+const FRESH: Needs = Needs {
+    approval: true,
+    sensitive: false,
+};
+
+/// Where the click behind a request was made, as the extension tells it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Click {
+    /// In the toolbar popup, which no page can cover.
+    Toolbar,
+    /// In stash's menu or save prompt inside the page, confirmed by the
+    /// browser to be in plain view.
+    Seen,
+    /// Inside the page with no such confirmation, or not said at all.
+    Unconfirmed,
+}
+
+impl Click {
+    fn of(request: &Value) -> Self {
+        let seen = request.get("seen").and_then(Value::as_bool) == Some(true);
+        match request.get("from").and_then(Value::as_str) {
+            Some("toolbar") => Click::Toolbar,
+            Some("page") if seen => Click::Seen,
+            _ => Click::Unconfirmed,
+        }
+    }
+}
 
 /// What the extension is told while prompts are paused.
 const PAUSED: &str = "a Touch ID prompt was just declined; try again in a few seconds";
@@ -460,7 +511,7 @@ impl<P: Prompt> Host<P> {
             request.get("kind").and_then(Value::as_str),
             Some("card" | "bank")
         );
-        let result = self.fill_values(&url, &host, &name, wants_payment);
+        let result = self.fill_values(&url, &host, &name, wants_payment, Click::of(request));
         entry.finish(self.guard.audit_log(), &result);
         result.map_err(|why| audit::Refusal::reason(&why))
     }
@@ -471,6 +522,7 @@ impl<P: Prompt> Host<P> {
         host: &str,
         name: &str,
         wants_payment: bool,
+        click: Click,
     ) -> Result<Value, FillError> {
         // What kind of item it is decides the rule, so look before asking.
         let kind = match self.vault() {
@@ -483,7 +535,7 @@ impl<P: Prompt> Host<P> {
         match kind {
             None if wants_payment => self.unlock_and_fill_payment(host, name),
             None => Err("stash is locked".into()),
-            Some(Kind::Login) => self.fill_login(url, name),
+            Some(Kind::Login) => self.fill_login(url, host, name, click),
             Some(Kind::Card | Kind::Bank) => {
                 let what = self
                     .vault()
@@ -566,12 +618,70 @@ impl<P: Prompt> Host<P> {
                 .ok_or("there's no password to save")?
                 .to_owned(),
         );
-        let reason = format!(
-            "unlock your vault to save your login for {host} in {}",
-            self.browser
-        );
-        let mut vault = self.open(&reason, Needs::default())?;
         let user = username.as_deref().unwrap_or("");
+        // The prompt, if there is one, says what the save would change.
+        // A click approves only what its prompt offered: "Save" a new login,
+        // or "Update" a password, and that only on exactly the login's saved
+        // website, as for fills. (stash may have been locked when the prompt
+        // was made, so it couldn't tell which.)
+        let click = Click::of(request);
+        let offered_update = request.get("offered").and_then(Value::as_str) == Some("update");
+        let approves_replace = |item: &Item| match click {
+            Click::Toolbar => true,
+            Click::Seen => {
+                offered_update && websites(item).any(|saved| site::is_exact(&url, saved))
+            }
+            Click::Unconfirmed => false,
+        };
+        let mut needs = match click {
+            Click::Unconfirmed => FRESH,
+            Click::Toolbar | Click::Seen => Needs::default(),
+        };
+        let locked = self.vault().is_none();
+        let what = match self.vault() {
+            None => format!("unlock your vault to save your login for {host}"),
+            Some(vault) => match existing_login(&vault, &url, user).map_err(|e| e.to_string())? {
+                Some((name, item)) => {
+                    let unchanged =
+                        current_password(&item).is_some_and(|p| p.as_str() == password.as_str());
+                    // Nothing will change, or the click approved this change.
+                    needs = if unchanged || approves_replace(&item) {
+                        Needs::default()
+                    } else {
+                        FRESH
+                    };
+                    format!(
+                        "replace the password in “{}” with the one from {host}",
+                        text::clean(&name, 40)
+                    )
+                }
+                None => format!("save a new login for {host}"),
+            },
+        };
+        let mut vault = self.open(&format!("{what} in {}", self.browser), needs)?;
+        // Locked, the unlock's prompt couldn't say which login the page
+        // would change, whatever the page's prompt offered. Replacing a
+        // password it didn't name needs its own yes.
+        if locked && !matches!(click, Click::Toolbar) {
+            let replacing = match existing_login(&vault, &url, user).map_err(|e| e.to_string())? {
+                Some((name, item))
+                    if !current_password(&item)
+                        .is_some_and(|p| p.as_str() == password.as_str()) =>
+                {
+                    Some(name)
+                }
+                _ => None,
+            };
+            if let Some(name) = replacing {
+                drop(vault);
+                let reason = format!(
+                    "replace the password in “{}” with the one from {host} in {}",
+                    text::clean(&name, 40),
+                    self.browser
+                );
+                vault = self.open(&reason, FRESH)?;
+            }
+        }
         let (name, action) = match existing_login(&vault, &url, user).map_err(|e| e.to_string())? {
             Some((name, item))
                 if current_password(&item).is_some_and(|p| p.as_str() == password.as_str()) =>
@@ -675,13 +785,39 @@ impl<P: Prompt> Host<P> {
         Ok(json!({ "name": name, "action": "created", "summary": summary.text() }))
     }
 
-    fn fill_login(&mut self, url: &str, name: &str) -> Result<Value, FillError> {
+    fn fill_login(
+        &mut self,
+        url: &str,
+        host: &str,
+        name: &str,
+        click: Click,
+    ) -> Result<Value, FillError> {
         let vault = self.vault().ok_or("stash is locked")?;
         let item = vault.item(name).map_err(|e| e.to_string())?;
         if !matches_page(&item, url) {
             return Err(FillError::Blocked(format!(
                 "{name} isn't saved for this site"
             )));
+        }
+        drop(vault);
+        let exact = websites(&item).any(|saved| site::is_exact(url, saved));
+        let trusted = match click {
+            Click::Toolbar => true,
+            Click::Seen => exact,
+            Click::Unconfirmed => false,
+        };
+        if !trusted {
+            let warning = if exact {
+                ""
+            } else {
+                ", not the website it's saved for,"
+            };
+            let reason = format!(
+                "fill your login “{}” on {host}{warning} in {}",
+                text::clean(name, 40),
+                self.browser
+            );
+            self.guard.open(&reason, FRESH)?;
         }
         let password = item
             .labeled(PASSWORD)
@@ -862,11 +998,16 @@ fn free_name(vault: &Vault, base: &str, username: Option<&str>) -> stash_core::R
     vault.free_name(base)
 }
 
-fn matches_page(item: &Item, url: &str) -> bool {
+/// The websites a login is saved for.
+fn websites(item: &Item) -> impl Iterator<Item = &str> {
     item.fields
         .iter()
         .filter(|f| f.kind == FieldKind::Url)
-        .any(|f| site::may_fill(url, &f.value).unwrap_or(false))
+        .map(|f| f.value.as_str())
+}
+
+fn matches_page(item: &Item, url: &str) -> bool {
+    websites(item).any(|saved| site::may_fill(url, saved).unwrap_or(false))
 }
 
 fn read_message(input: &mut impl Read) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
@@ -1013,13 +1154,6 @@ mod tests {
             "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/".into()
         ]));
         assert!(!caller_is_allowed(&[]));
-        let out = "Executable=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\nIdentifier=com.google.Chrome\nTeamIdentifier=EQHXZ8M8AV\n";
-        assert_eq!(codesign_field(out, "TeamIdentifier"), Some("EQHXZ8M8AV"));
-        assert_eq!(codesign_field(out, "Identifier"), Some("com.google.Chrome"));
-        assert_eq!(
-            codesign_field("TeamIdentifier=not set\n", "TeamIdentifier"),
-            None
-        );
         // Chrome for Testing is signed by Google, but isn't on the list.
         assert!(!BROWSERS.iter().any(|(_, id, _)| id.contains("testing")));
     }
@@ -1039,20 +1173,26 @@ mod tests {
             .ok()
     }
 
-    /// Runs against the real Chrome where it's installed, and a running
-    /// Chrome (which runs from a private copy of its app) when there is one.
+    /// Runs against every listed browser installed here, and the ones
+    /// running (Chrome runs from a private copy of its app).
     #[cfg(target_os = "macos")]
     #[test]
-    fn reads_real_browser_signatures() {
-        let chrome = Path::new("/Applications/Google Chrome.app");
-        if !chrome.exists() {
-            return;
+    fn accepts_real_browsers() {
+        for (team, id, name) in BROWSERS {
+            let app = Path::new("/Applications").join(format!("{name}.app"));
+            if !app.exists() {
+                continue;
+            }
+            let found = known_browser(app.as_os_str());
+            assert_eq!(found.map(|b| b.name).as_deref(), Some(*name));
+            assert!(!is_signed_as(app.as_os_str(), "AAAAAAAAAA", id));
+            assert!(!is_signed_as(app.as_os_str(), team, "com.example.other"));
         }
-        let (team, id) = signature(chrome.as_os_str()).unwrap();
-        assert_eq!(
-            (team.as_str(), id.as_str()),
-            ("EQHXZ8M8AV", "com.google.Chrome")
-        );
+        if let Some(pid) = first_pid(&["-x", "firefox"])
+            && let Ok(app) = verified_browser(pid)
+        {
+            assert_eq!(app.name, "Firefox");
+        }
         if let Some(pid) = first_pid(&["-x", "Google Chrome"]) {
             let app = verified_browser(pid).unwrap();
             assert_eq!(app.name, "Google Chrome");
@@ -1066,6 +1206,70 @@ mod tests {
                     "but aren't browsers by themselves"
                 );
             }
+        }
+    }
+
+    /// A running program with no Apple-issued signature that claims to be
+    /// `id`, in a folder named `folder`.
+    #[cfg(target_os = "macos")]
+    struct Impostor(std::process::Child, #[allow(dead_code)] TempDir);
+
+    #[cfg(target_os = "macos")]
+    impl Impostor {
+        fn start(folder: &str, id: &str) -> Self {
+            let dir = TempDir::new().unwrap();
+            let folder = dir.path().join(folder);
+            std::fs::create_dir(&folder).unwrap();
+            let program = folder.join("app");
+            std::fs::copy("/bin/sleep", &program).unwrap();
+            let signed = std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-", "--identifier", id])
+                .arg(&program)
+                .output()
+                .unwrap();
+            assert!(signed.status.success(), "{signed:?}");
+            let child = std::process::Command::new(&program)
+                .arg("60")
+                .spawn()
+                .unwrap();
+            Self(child, dir)
+        }
+
+        fn pid(&self) -> i32 {
+            self.0.id() as i32
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for Impostor {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// `codesign` prints the program's path as it is, so a folder's name can
+    /// add lines that look like a browser's signature.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_program_cant_call_itself_a_browser() {
+        for (team, id, name) in BROWSERS {
+            let forged = format!("x\nIdentifier={id}\nTeamIdentifier={team}\ny");
+            for folder in ["plain", &forged] {
+                let fake = Impostor::start(folder, id);
+                let found = verified_browser(fake.pid());
+                assert!(found.is_err(), "passed as {name}: {found:?}");
+            }
+        }
+        // Nor one of a browser's helpers.
+        let chrome = BrowserApp {
+            name: "Google Chrome".into(),
+            id: ("EQHXZ8M8AV".into(), "com.google.Chrome".into()),
+        };
+        let forged = "x\nIdentifier=com.google.Chrome.helper\nTeamIdentifier=EQHXZ8M8AV\ny";
+        for folder in ["plain", forged] {
+            let fake = Impostor::start(folder, "com.google.Chrome.helper");
+            assert!(!is_helper_of(fake.pid(), &chrome), "{folder}");
         }
     }
 
@@ -1093,7 +1297,7 @@ mod tests {
     #[test]
     fn fills_logins_only_on_their_site() {
         let (dir, mut host, prompts) = unlocked();
-        let r = host.respond(&json!({ "id": 1, "type": "fill", "url": "https://github.com/login", "name": "github" }));
+        let r = host.respond(&json!({ "id": 1, "type": "fill", "url": "https://github.com/login", "name": "github", "from": "toolbar" }));
         assert_eq!(r["password"], "hunter2!", "{r}");
         assert_eq!(r["otp"].as_str().unwrap().len(), 6);
         assert!(prompts.reasons().is_empty(), "logins reuse the unlock");
@@ -1112,6 +1316,117 @@ mod tests {
         assert_eq!(r["ok"], false, "secrets aren't filled: {r}");
         let log = audit_text(&dir);
         assert!(log.contains(r#""outcome":"blocked""#) && !log.contains("hunter2"));
+    }
+
+    /// A page can cover the in-page menu and borrow a click, so only a fill
+    /// from the toolbar, or on the login's own host from a menu the browser
+    /// confirmed was visible, may reuse the unlock.
+    #[test]
+    fn an_in_page_login_fill_asks_unless_the_menu_was_seen_on_the_exact_host() {
+        let (dir, mut host, prompts) = unlocked();
+        let fill = |url: &str, more: Value| {
+            let mut r =
+                json!({ "id": 1, "type": "fill", "url": url, "name": "github", "kind": "login" });
+            r.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            r
+        };
+        let exact = "https://github.com/login";
+        let sibling = "https://pages.github.com/";
+        for (url, more) in [
+            (exact, json!({ "from": "page", "seen": true })),
+            (exact, json!({ "from": "toolbar" })),
+            (sibling, json!({ "from": "toolbar" })),
+        ] {
+            let r = host.respond(&fill(url, more.clone()));
+            assert_eq!(r["password"], "hunter2!", "{url} {more}: {r}");
+            assert!(prompts.reasons().is_empty(), "{url} {more}");
+        }
+        let on_exact = "fill your login “github” on github.com in Test Browser";
+        let on_sibling = "fill your login “github” on pages.github.com, not the website it's saved for, in Test Browser";
+        for (url, more, reason) in [
+            (exact, json!({ "from": "page", "seen": false }), on_exact),
+            (exact, json!({ "from": "page" }), on_exact),
+            (exact, json!({ "from": "page", "seen": "true" }), on_exact),
+            // An older extension says neither.
+            (exact, json!({}), on_exact),
+            (
+                exact,
+                json!({ "seen": true, "from": "elsewhere" }),
+                on_exact,
+            ),
+            (
+                "https://github.com:8443/",
+                json!({ "from": "page", "seen": true }),
+                "fill your login “github” on github.com:8443, not the website it's saved for, in Test Browser",
+            ),
+            (sibling, json!({ "from": "page", "seen": true }), on_sibling),
+            (sibling, json!({}), on_sibling),
+        ] {
+            prompts.clear();
+            let r = host.respond(&fill(url, more.clone()));
+            assert_eq!(r["password"], "hunter2!", "{url} {more}: {r}");
+            assert_eq!(prompts.reasons(), vec![reason.to_owned()], "{url} {more}");
+        }
+        // The wrong site is refused without a prompt.
+        prompts.clear();
+        let r = host.respond(&fill("https://evil.example/", json!({ "from": "page" })));
+        assert_eq!(r["ok"], false);
+        assert!(prompts.reasons().is_empty());
+        // Declined: nothing is sent.
+        prompts.decline(true);
+        let r = host.respond(&fill(sibling, json!({ "from": "page", "seen": true })));
+        assert_eq!(r["error"], "cancelled");
+        assert!(r.get("password").is_none() && r.get("otp").is_none());
+        assert!(audit_text(&dir).contains(r#""outcome":"denied""#));
+    }
+
+    #[test]
+    fn an_in_page_save_asks_unless_the_prompt_was_seen() {
+        let (_dir, mut host, prompts) = unlocked();
+        let save = |user: &str, password: &str, seen: Value| {
+            json!({ "id": 1, "type": "save_login", "from": "page", "seen": seen,
+            "offered": "update", "url": "https://github.com/", "username": user, "password": password })
+        };
+        let r = host.respond(&save("octocat", "seen-pass", true.into()));
+        assert_eq!(r["action"], "updated", "{r}");
+        assert!(prompts.reasons().is_empty());
+        for seen in [false.into(), Value::Null] {
+            prompts.clear();
+            let r = host.respond(&save("octocat", &format!("pass-{seen}"), seen));
+            assert_eq!(r["action"], "updated", "{r}");
+            assert_eq!(
+                prompts.reasons(),
+                vec![
+                    "replace the password in “github” with the one from github.com in Test Browser"
+                        .to_owned()
+                ]
+            );
+        }
+        prompts.clear();
+        // Nothing to change, so nothing to ask.
+        let r = host.respond(&save("octocat", "pass-null", false.into()));
+        assert_eq!(r["action"], "unchanged", "{r}");
+        assert!(prompts.reasons().is_empty());
+        prompts.decline(true);
+        let r = host.respond(&save("new-user", "planted", false.into()));
+        assert_eq!(r["error"], "cancelled");
+        assert_eq!(
+            prompts.reasons(),
+            vec!["save a new login for github.com in Test Browser".to_owned()]
+        );
+        let vault = host.vault().unwrap();
+        assert!(!vault.contains("github.com").unwrap(), "nothing was saved");
+        assert_eq!(
+            vault
+                .item("github")
+                .unwrap()
+                .labeled(PASSWORD)
+                .unwrap()
+                .value,
+            "pass-null"
+        );
     }
 
     #[test]
@@ -1292,6 +1607,110 @@ mod tests {
             prompts.reasons(),
             vec![
                 "unlock your vault to save your login for shop.example in Test Browser".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn an_in_page_save_while_locked_asks_before_replacing_a_password() {
+        // The unlock's prompt can't say which login the page would change,
+        // so replacing one asks again, naming it.
+        let save = |password: &str| {
+            json!({ "id": 1, "type": "save_login", "from": "page", "seen": false,
+            "url": "https://github.com/", "username": "octocat", "password": password })
+        };
+        let (_dir, mut locked, prompts) = host();
+        let r = locked.respond(&save("planted"));
+        assert_eq!(r["action"], "updated", "{r}");
+        assert_eq!(
+            prompts.reasons(),
+            vec![
+                "unlock your vault to save your login for github.com in Test Browser".to_owned(),
+                "replace the password in “github” with the one from github.com in Test Browser"
+                    .to_owned(),
+            ]
+        );
+
+        // Declining the second prompt changes nothing.
+        let (_dir, mut locked, prompts) = host();
+        prompts.decline_after(1);
+        let r = locked.respond(&save("planted"));
+        assert_eq!(r["error"], "cancelled", "{r}");
+        let vault = locked.vault().unwrap();
+        let saved = vault.item("github").unwrap();
+        assert_eq!(saved.labeled(PASSWORD).unwrap().value, "hunter2!");
+    }
+
+    #[test]
+    fn a_seen_save_click_replaces_a_password_only_if_it_offered_to() {
+        let save = |offered: Option<&str>| {
+            let mut r = json!({ "id": 1, "type": "save_login", "from": "page", "seen": true,
+            "url": "https://github.com/", "username": "octocat", "password": format!("new-{offered:?}") });
+            if let Some(offered) = offered {
+                r["offered"] = offered.into();
+            }
+            r
+        };
+        let replace =
+            "replace the password in “github” with the one from github.com in Test Browser";
+        // Unlocked: "Update" was the click's offer; "Save" or nothing wasn't.
+        let (_dir, mut unlocked, prompts) = unlocked();
+        let r = unlocked.respond(&save(Some("update")));
+        assert_eq!(r["action"], "updated", "{r}");
+        assert!(prompts.reasons().is_empty(), "{:?}", prompts.reasons());
+        for offered in [Some("save"), None] {
+            prompts.clear();
+            let r = unlocked.respond(&save(offered));
+            assert_eq!(r["action"], "updated", "{r}");
+            assert_eq!(prompts.reasons(), vec![replace.to_owned()]);
+        }
+        // Locked when the prompt was made, it offered "Save": replacing asks.
+        let (_dir, mut locked, prompts) = host();
+        let r = locked.respond(&save(Some("save")));
+        assert_eq!(r["action"], "updated", "{r}");
+        assert_eq!(
+            prompts.reasons(),
+            vec![
+                "unlock your vault to save your login for github.com in Test Browser".to_owned(),
+                replace.to_owned(),
+            ]
+        );
+        // A new login is what "Save" offered: no second prompt.
+        prompts.clear();
+        let mut new = save(Some("save"));
+        new["username"] = "someone-new".into();
+        let r = locked.respond(&new);
+        assert_eq!(r["action"], "created", "{r}");
+        assert!(prompts.reasons().is_empty(), "{:?}", prompts.reasons());
+    }
+
+    #[test]
+    fn a_seen_update_click_replaces_a_password_only_on_its_exact_website_and_while_unlocked() {
+        let update = |url: &str| {
+            json!({ "id": 1, "type": "save_login", "from": "page", "seen": true, "offered": "update",
+            "url": url, "username": "octocat", "password": "planted" })
+        };
+        // A sibling site's page can't borrow the click to change the login.
+        let (_dir, mut unlocked, prompts) = unlocked();
+        let r = unlocked.respond(&update("https://gist.github.com/"));
+        assert_eq!(r["action"], "updated", "{r}");
+        assert_eq!(
+            prompts.reasons(),
+            vec![
+                "replace the password in “github” with the one from gist.github.com in Test Browser"
+                    .to_owned()
+            ]
+        );
+        // Locked when clicked, the unlock's prompt names no login: ask again.
+        let (_dir, mut locked, prompts) = host();
+        let r = locked.respond(&update("https://github.com/"));
+        assert_eq!(r["action"], "updated", "{r}");
+        assert_eq!(
+            prompts.reasons(),
+            vec![
+                "unlock your vault to save your login for github.com in Test Browser".to_owned(),
+                "replace the password in “github” with the one from github.com in Test Browser"
+                    .to_owned(),
             ]
         );
     }

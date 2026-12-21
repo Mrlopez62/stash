@@ -26,6 +26,9 @@
 //!   items is detected. (Replacing the *whole* file with an older copy of
 //!   itself isn't: that copy is self-consistent. It's protected by the
 //!   password that was current when it was made.)
+//! - **Exactly those two tables.** A file with anything else in its
+//!   structure, like a trigger, is refused, because the MAC covers rows and
+//!   not what might change them during a write.
 //!
 //! Item plaintext encodings:
 //! - **secret**: `u16 name length (LE) || name || raw value`. Any bytes.
@@ -96,10 +99,11 @@ pub struct Listing {
     pub subtitle: Option<String>,
 }
 
-const SCHEMA: &str = "
-    CREATE TABLE meta  (key TEXT PRIMARY KEY, value ANY NOT NULL) STRICT;
-    CREATE TABLE items (id BLOB PRIMARY KEY, blob BLOB NOT NULL, secret BLOB) STRICT;
-";
+/// The vault's two tables. [`check_structure`] compares a file's against
+/// these, so changing either means a new format version.
+const META_TABLE: &str = "CREATE TABLE meta (key TEXT PRIMARY KEY, value ANY NOT NULL) STRICT";
+const ITEMS_TABLE: &str =
+    "CREATE TABLE items (id BLOB PRIMARY KEY, blob BLOB NOT NULL, secret BLOB) STRICT";
 
 /// The keys derived from the main key.
 struct Keys {
@@ -289,7 +293,7 @@ impl Vault {
 
         let result = (|| {
             let mut conn = connect(path)?;
-            conn.execute_batch(SCHEMA)?;
+            conn.execute_batch(&format!("{META_TABLE}; {ITEMS_TABLE};"))?;
             let main = crypto::random_key()?;
             let sensitive = crypto::random_key()?;
             let tx = conn.transaction()?;
@@ -439,7 +443,7 @@ impl Vault {
         if version != FORMAT_VERSION {
             return Err(Error::UnsupportedVersion(version));
         }
-        Ok(())
+        check_structure(&conn, version)
     }
 
     /// The audit log's secret key: the log is sealed to its public key
@@ -462,6 +466,7 @@ impl Vault {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        harden(&conn)?;
         Ok(audit_key::stored(&conn))
     }
 
@@ -844,6 +849,7 @@ impl Vault {
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let backup = sibling_path(&self.path, "rekey-backup");
         let result = (|| {
+            check_structure(&self.conn, FORMAT_VERSION)?;
             verify_key_check(&self.conn, &self.keys).map_err(keys_changed)?;
             verify_mac(&self.conn, &self.keys)?;
             copy_private(&self.path, &backup)?;
@@ -861,20 +867,28 @@ impl Vault {
             )?;
             bump_mac(&self.conn, &keys)?;
             self.conn.execute_batch("COMMIT")?;
-            Ok(())
+            Ok(items.into_iter().map(|(name, _)| name).collect::<Vec<_>>())
         })();
-        if let Err(e) = result {
-            let _ = self.conn.execute_batch("ROLLBACK");
-            let _ = fs::remove_file(&backup);
-            return Err(e);
-        }
+        let names = match result {
+            Ok(names) => names,
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                let _ = fs::remove_file(&backup);
+                return Err(e);
+            }
+        };
         self.keys = keys;
         self.sensitive = Some(sensitive);
-        // Prove it: reopen with the new keys and decrypt everything. Only
-        // then does the safety copy go (best effort).
+        // Prove it: reopen with the new keys, decrypt everything, and see
+        // that no item went missing. Only then does the safety copy go
+        // (best effort).
         let check = (|| {
             let fresh = Vault::open_with_keys(&self.path, &self.keys())?;
-            fresh.all_full().map(|_| ())
+            let now = fresh.all_full()?;
+            if !now.iter().map(|(name, _)| name).eq(&names) {
+                return Err(Error::Corrupt("its items aren't the same".into()));
+            }
+            Ok(())
         })();
         match check {
             Ok(()) => {
@@ -1193,14 +1207,16 @@ fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
 
 /// Start a write: take the write lock, then make sure this process's keys
 /// still match the file (another stash command may have replaced them) and
-/// that the vault is still intact (so a write never re-blesses tampering
-/// done since it was opened). Everything after runs in this transaction.
+/// that the vault, structure included, is still intact (so a write never
+/// re-blesses tampering done since it was opened). Everything after runs in
+/// this transaction.
 fn begin_write<'a>(
     conn: &'a mut Connection,
     keys: &Keys,
     sensitive: Option<&SecretKey>,
 ) -> Result<rusqlite::Transaction<'a>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    check_structure(&tx, FORMAT_VERSION)?;
     verify_key_check(&tx, keys).map_err(keys_changed)?;
     if let Some(sensitive) = sensitive {
         verify_sensitive_check(&tx, sensitive).map_err(keys_changed)?;
@@ -1355,7 +1371,50 @@ fn connect(path: &Path) -> Result<Connection> {
 fn harden(conn: &Connection) -> Result<()> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false)?;
+    // On by default in this build. Their ON DELETE and ON UPDATE actions
+    // change rows just as triggers do.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, false)?;
     Ok(())
+}
+
+/// The vault MAC covers rows, not the file's structure, so a structure that
+/// changes rows during a write (a trigger, a cascading foreign key, a
+/// `UNIQUE ... ON CONFLICT REPLACE` column) would have its result signed.
+/// Refuse anything but the exact tables stash creates for `version` and
+/// their automatic indexes.
+fn check_structure(conn: &Connection, version: i64) -> Result<()> {
+    let items = if version <= legacy::LAST_VERSION {
+        legacy::ITEMS_TABLE
+    } else {
+        ITEMS_TABLE
+    };
+    let expected = [
+        ("index", "sqlite_autoindex_items_1", None),
+        ("index", "sqlite_autoindex_meta_1", None),
+        ("table", "items", Some(items)),
+        ("table", "meta", Some(META_TABLE)),
+    ];
+    let mut stmt =
+        conn.prepare("SELECT type, name, sql FROM main.sqlite_schema ORDER BY type, name")?;
+    let mut rows = stmt.query([])?;
+    let mut found = 0;
+    while let Some(row) = rows.next()? {
+        let (kind, name): (String, String) = (row.get(0)?, row.get(1)?);
+        let sql: Option<String> = row.get(2)?;
+        // Versions of stash have spaced the same definition differently.
+        let sql = sql.map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "));
+        if expected.get(found) != Some(&(&*kind, &*name, sql.as_deref())) {
+            return Err(Error::Tampered);
+        }
+        found += 1;
+    }
+    if found == expected.len() {
+        Ok(())
+    } else {
+        Err(Error::Tampered)
+    }
 }
 
 /// Whether a file starts like a SQLite database, checked before SQLite parses it.
@@ -1367,7 +1426,7 @@ fn has_sqlite_header(path: &Path) -> bool {
         && &header == b"SQLite format 3\0"
 }
 
-/// Open an existing vault file and check its format version.
+/// Open an existing vault file and check its format version and structure.
 fn connect_existing(path: &Path) -> Result<(Connection, i64)> {
     if !path.exists() {
         return Err(Error::VaultMissing(path.to_owned()));
@@ -1377,6 +1436,7 @@ fn connect_existing(path: &Path) -> Result<(Connection, i64)> {
     if !(OLDEST_SUPPORTED_VERSION..=FORMAT_VERSION).contains(&version) {
         return Err(Error::UnsupportedVersion(version));
     }
+    check_structure(&conn, version)?;
     Ok((conn, version))
 }
 
@@ -2508,6 +2568,186 @@ pub(super) mod tests {
             Vault::open(&path, b"correct horse"),
             Err(Error::Tampered)
         ));
+    }
+
+    /// Things someone without the keys could plant in the file's structure,
+    /// to change items whenever stash next writes.
+    fn planted_structures(victim: &[u8; 32]) -> Vec<(&'static str, String)> {
+        let victim = format!("x'{}'", crypto::to_hex(victim).as_str());
+        vec![
+            (
+                "insert trigger",
+                format!(
+                    "CREATE TRIGGER t AFTER INSERT ON items BEGIN \
+                     DELETE FROM items WHERE id = {victim}; END;"
+                ),
+            ),
+            (
+                "update trigger",
+                "CREATE TRIGGER t AFTER UPDATE ON items BEGIN \
+                 UPDATE items SET blob = OLD.blob, secret = OLD.secret WHERE id = OLD.id; END;"
+                    .into(),
+            ),
+            (
+                "delete trigger",
+                "CREATE TRIGGER t AFTER DELETE ON items BEGIN \
+                 INSERT INTO items VALUES (OLD.id, OLD.blob, OLD.secret); END;"
+                    .into(),
+            ),
+            (
+                "header trigger",
+                "CREATE TRIGGER t AFTER INSERT ON meta WHEN NEW.key = 'audit_hybrid_key' BEGIN \
+                 UPDATE meta SET value = zeroblob(32) WHERE key = 'audit_public_key'; END;"
+                    .into(),
+            ),
+            // No trigger: deleting one item would delete the others with it.
+            (
+                "cascading delete",
+                "PRAGMA foreign_keys = OFF;
+                 ALTER TABLE items RENAME TO old;
+                 CREATE TABLE items (id BLOB PRIMARY KEY, blob BLOB NOT NULL, secret BLOB,
+                   parent BLOB REFERENCES items(id) ON DELETE CASCADE) STRICT;
+                 INSERT INTO items SELECT id, blob, secret, (SELECT max(id) FROM old) FROM old;
+                 DROP TABLE old;"
+                    .into(),
+            ),
+            ("view", "CREATE VIEW v AS SELECT * FROM items;".into()),
+            ("table", "CREATE TABLE extra (x);".into()),
+            ("index", "CREATE INDEX i ON items (blob);".into()),
+        ]
+    }
+
+    #[test]
+    fn a_vault_with_a_planted_structure_is_refused() {
+        let (dir, path, mut vault) = new_vault();
+        vault.add("api/token", b"original", false).unwrap();
+        vault.add("note", b"hello", false).unwrap();
+        let victim = vault.keys.item_id("api/token");
+        let main = *vault.keys().main;
+        drop(vault);
+        for (what, sql) in planted_structures(&victim) {
+            let copy = dir.path().join("planted.db");
+            fs::copy(&path, &copy).unwrap();
+            Connection::open(&copy)
+                .unwrap()
+                .execute_batch(&sql)
+                .unwrap();
+            let before = fs::read(&copy).unwrap();
+            assert!(
+                matches!(Vault::open(&copy, b"correct horse"), Err(Error::Tampered)),
+                "{what}: password"
+            );
+            assert!(
+                matches!(
+                    Vault::open_with_keys(&copy, &VaultKeys::main_only(&main)),
+                    Err(Error::Tampered)
+                ),
+                "{what}: key"
+            );
+            assert!(
+                matches!(Vault::check_file(&copy), Err(Error::Tampered)),
+                "{what}: file check"
+            );
+            assert_eq!(before, fs::read(&copy).unwrap(), "{what}: file changed");
+        }
+        // Cleaning up the file's free space leaves the structure alone.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("VACUUM")
+            .unwrap();
+        assert!(Vault::check_file(&path).is_ok());
+        assert!(Vault::open(&path, b"correct horse").is_ok());
+    }
+
+    #[test]
+    fn a_structure_planted_since_opening_stops_every_write() {
+        let victim = |v: &Vault| v.keys.item_id("api/token");
+        type Write = fn(&mut Vault) -> Result<()>;
+        let writes: [(&str, Write); 5] = [
+            ("add", |v| v.add("new", b"x", false)),
+            ("replace", |v| v.add("note", b"x", true)),
+            ("edit", |v| {
+                v.edit(
+                    "note",
+                    &Edit {
+                        rename: Some("renamed".into()),
+                        ..Edit::default()
+                    },
+                )
+            }),
+            ("remove", |v| v.remove("note")),
+            ("rekey", |v| v.rekey(b"correct horse", None)),
+        ];
+        for (write_name, write) in writes {
+            for i in 0..planted_structures(&[0; 32]).len() {
+                let (dir, path, mut vault) = new_vault();
+                vault.add("api/token", b"original", false).unwrap();
+                vault.add("note", b"hello", false).unwrap();
+                let (what, sql) = planted_structures(&victim(&vault)).swap_remove(i);
+                Connection::open(&path)
+                    .unwrap()
+                    .execute_batch(&sql)
+                    .unwrap();
+                let before = fs::read(&path).unwrap();
+                assert!(
+                    matches!(write(&mut vault), Err(Error::Tampered)),
+                    "{write_name} with a planted {what}"
+                );
+                assert_eq!(before, fs::read(&path).unwrap(), "{write_name}, {what}");
+                // No safety copy is left behind.
+                assert!(
+                    fs::read_dir(dir.path()).unwrap().count() == 1,
+                    "{write_name}, {what}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn triggers_never_run_on_a_vault_connection() {
+        let (_dir, path, vault) = new_vault();
+        // Even if the structure check missed one.
+        vault
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER t AFTER INSERT ON meta BEGIN \
+                 DELETE FROM meta WHERE key = NEW.key; END;
+                 INSERT INTO meta (key, value) VALUES ('probe', 1);",
+            )
+            .unwrap();
+        assert_eq!(meta::<i64>(&vault.conn, "probe").unwrap(), 1);
+        drop(vault);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn replacing_keys_keeps_the_safety_copy_if_an_item_went_missing() {
+        let (_dir, path, mut vault) = new_vault();
+        vault.add("api/token", b"original", false).unwrap();
+        vault.add("note", b"hello", false).unwrap();
+        // Temporary triggers do run: lose an item partway through.
+        vault
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER lose AFTER INSERT ON main.items \
+                 WHEN (SELECT count(*) FROM main.items) = 2 \
+                 BEGIN DELETE FROM items WHERE id = NEW.id; END;",
+            )
+            .unwrap();
+        let Err(Error::RekeyUnverified(_, backup)) = vault.rekey(b"correct horse", None) else {
+            panic!("a lost item wasn't noticed");
+        };
+        drop(vault);
+        assert_eq!(
+            Vault::open(&path, b"correct horse")
+                .unwrap()
+                .names()
+                .unwrap()
+                .len(),
+            1
+        );
+        let before = Vault::open(&backup, b"correct horse").unwrap();
+        assert_eq!(before.names().unwrap(), ["api/token", "note"]);
     }
 
     #[test]
