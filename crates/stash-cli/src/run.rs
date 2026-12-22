@@ -7,7 +7,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -15,12 +15,12 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use stash_core::Vault;
 use stash_core::reference::{self, ReferenceBuf};
 use zeroize::Zeroizing;
 
+use crate::approval::{self, Request};
 use crate::mask::Masker;
-use crate::{PASSWORD_ENV, Unlocked, envfile, text, trust, ui};
+use crate::{PASSWORD_ENV, envfile, text, trust, ui};
 
 pub struct Options {
     pub env_files: Vec<PathBuf>,
@@ -84,11 +84,7 @@ fn collect_env(env_files: &[PathBuf]) -> Result<(BTreeMap<String, Value>, Vec<tr
     Ok((vars, requests))
 }
 
-pub fn run(
-    opts: Options,
-    unlock: impl FnOnce(&str) -> Result<Unlocked>,
-    approve: impl FnOnce(&mut Vault, &str) -> Result<()>,
-) -> Result<ExitCode> {
+pub fn run(opts: Options, path: &Path) -> Result<ExitCode> {
     let (program, args) = opts.command.split_first().context("no command given")?;
     let (vars, requests) = collect_env(&opts.env_files)?;
 
@@ -114,13 +110,10 @@ pub fn run(
             let files: Vec<String> = requests.iter().map(|r| text::path(&r.path)).collect();
             purpose.push_str(&format!(" from {}", files.join(", ")));
         }
-        let mut unlocked = unlock(&purpose)?;
-        let action = format!("give secrets to {shown_program}");
-        trust::ensure(&mut unlocked, &requests, &action, approve)?;
-        let mut vault = unlocked.vault;
-        if crate::needs_sensitive(&vault, references.iter().map(|(_, r)| r.name.as_str()))? {
-            crate::ensure_sensitive(&mut vault, &purpose)?;
-        }
+        let request = Request::new(purpose)
+            .items(references.iter().map(|(_, r)| r.name.as_str()))
+            .files(&requests, format!("give secrets to {shown_program}"));
+        let vault = approval::open(path, &request)?;
         let now = stash_core::unix_now();
         for (key, r) in references {
             let bytes = vault

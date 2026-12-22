@@ -18,8 +18,9 @@
 //! - **Every unlock pins the audit log's key**, and a password unlock that
 //!   upgraded the vault refreshes the other unlock methods.
 //!
-//! One-off commands (the CLI) hold no vault between requests; they use
-//! [`touch_id_unlock`] and [`approve`], which apply the same Touch ID rules.
+//! One-off commands (the CLI) hold no vault between requests; they go
+//! through [`crate::approval`], which uses [`touch_id_unlock`] and
+//! [`approve`] here, so the same Touch ID rules apply.
 //!
 //! Where approvals come from is the [`Prompt`] seam: Touch ID in real use,
 //! [`testing::TestPrompt`] in tests. Nothing else calls the Touch ID helper

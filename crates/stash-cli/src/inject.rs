@@ -8,10 +8,11 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use stash_core::{Vault, reference};
+use stash_core::reference;
 use zeroize::Zeroizing;
 
-use crate::{Unlocked, text, trust, ui};
+use crate::approval::{self, Request};
+use crate::{text, trust, ui};
 
 pub struct Options {
     pub input: Option<PathBuf>,
@@ -19,11 +20,7 @@ pub struct Options {
     pub force: bool,
 }
 
-pub fn inject(
-    opts: Options,
-    unlock: impl FnOnce(&str) -> Result<Unlocked>,
-    approve: impl FnOnce(&mut Vault, &str) -> Result<()>,
-) -> Result<()> {
+pub fn inject(opts: Options, vault_path: &Path) -> Result<()> {
     let template = match &opts.input {
         Some(path) => std::fs::read_to_string(path)
             .with_context(|| format!("could not read {}", path.display()))?,
@@ -59,7 +56,7 @@ pub fn inject(
             .as_ref()
             .map_or("stdout".to_owned(), |p| text::path(p));
         // A template file (not stdin) may come from someone else's repo.
-        let request = match &opts.input {
+        let file = match &opts.input {
             Some(path) => trust::Request::new(trust::Kind::Template, path, &template)?,
             None => None,
         };
@@ -67,17 +64,13 @@ pub fn inject(
             "inject {} into {target}",
             text::secrets(described.iter().map(String::as_str))
         );
-        if let Some(request) = &request {
-            purpose.push_str(&format!(" from {}", text::path(&request.path)));
+        if let Some(file) = &file {
+            purpose.push_str(&format!(" from {}", text::path(&file.path)));
         }
-        let mut unlocked = unlock(&purpose)?;
-        let requests: Vec<_> = request.into_iter().collect();
-        let action = format!("write secrets into {target}");
-        trust::ensure(&mut unlocked, &requests, &action, approve)?;
-        let mut vault = unlocked.vault;
-        if crate::needs_sensitive(&vault, placeholders.iter().map(|p| p.reference.name))? {
-            crate::ensure_sensitive(&mut vault, &purpose)?;
-        }
+        let request = Request::new(purpose)
+            .items(placeholders.iter().map(|p| p.reference.name))
+            .files(file.as_slice(), format!("write secrets into {target}"));
+        let vault = approval::open(vault_path, &request)?;
         let now = stash_core::unix_now();
         let mut last = 0;
         for placeholder in &placeholders {
