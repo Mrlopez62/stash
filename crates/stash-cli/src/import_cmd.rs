@@ -11,14 +11,14 @@
 
 use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use stash_core::import::{self, Entry};
 use stash_core::{Item, Vault};
 use zeroize::Zeroizing;
 
-use crate::Unlocked;
+use crate::approval::{self, Request};
 
 /// Exports bigger than this aren't password exports.
 const MAX_SIZE: u64 = 64 * 1024 * 1024;
@@ -29,11 +29,7 @@ pub struct Options {
     pub delete_file: bool,
 }
 
-pub fn import(
-    opts: Options,
-    unlock: impl FnOnce(&str) -> Result<Unlocked>,
-    approve: impl FnOnce(&mut Vault, &str) -> Result<()>,
-) -> Result<()> {
+pub fn import(opts: Options, path: &Path) -> Result<()> {
     let size = std::fs::metadata(&opts.file)
         .with_context(|| format!("could not read {}", opts.file.display()))?
         .len();
@@ -93,18 +89,16 @@ pub fn import(
 
     // The path goes in an approval prompt, so it can't be allowed to disguise itself.
     let purpose = format!("import {summary} from {}", crate::text::path(&opts.file));
-    let mut unlocked = unlock(&purpose)?;
     // Many items at once, from a file: a session isn't enough.
-    if !unlocked.approves {
-        approve(&mut unlocked.vault, &format!("allow stash to {purpose}"))?;
-    }
-    let mut vault = unlocked.vault;
+    let wording = format!("allow stash to {purpose}");
+    let request = Request::new(purpose)
+        .fresh(wording)
+        .sensitive(found.entries.iter().any(|e| e.item.kind.is_sensitive()));
     // Cards and bank accounts need the sensitive key. If that's declined,
     // import the rest and say what was left out.
+    let (mut vault, refused) = approval::open_partly(path, &request)?;
     let mut held_back = 0;
-    if found.entries.iter().any(|e| e.item.kind.is_sensitive())
-        && let Err(e) = crate::ensure_sensitive(&mut vault, &purpose)
-    {
+    if let Some(e) = refused {
         held_back = found
             .entries
             .iter()

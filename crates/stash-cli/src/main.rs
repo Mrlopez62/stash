@@ -1,5 +1,6 @@
 mod agent;
 mod app_server;
+mod approval;
 mod audit;
 mod browser_cmd;
 mod clipboard;
@@ -33,8 +34,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use stash_core::reference;
-use stash_core::{KdfParams, Vault, VaultKeys};
+use stash_core::{KdfParams, Vault};
 use zeroize::Zeroizing;
+
+use crate::approval::{Request, SESSIONS_WITH_AGENTS, Terminal, Tty};
 
 /// A free, developer-first secrets manager.
 #[derive(Parser)]
@@ -426,9 +429,6 @@ enum TouchIdAction {
 /// Read from the environment instead of prompting. Meant for scripts and CI:
 /// anything that can read your environment can read this password.
 pub(crate) const PASSWORD_ENV: &str = "STASH_PASSWORD";
-/// Seconds an unlocked session lasts without use. `0` turns sessions off.
-const SESSION_TIMEOUT_ENV: &str = "STASH_SESSION_TIMEOUT";
-const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -479,10 +479,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             payment,
         } => {
             stash_core::validate_name(&name)?;
-            let mut vault = unlock(&path, &format!("add {name}"))?;
-            if card || bank {
-                ensure_sensitive(&mut vault, &format!("add {name}"))?;
-            }
+            let request = Request::new(format!("add {name}")).sensitive(card || bank);
+            let mut vault = approval::open(&path, &request)?;
             if login {
                 items::add_login(&mut vault, &name, &fields, force)?;
             } else if card {
@@ -509,18 +507,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::Edit { name, args } => {
             stash_core::validate_name(&name)?;
-            let mut vault = unlock(&path, &format!("edit {name}"))?;
-            if needs_sensitive(&vault, [name.as_str()])? {
-                ensure_sensitive(&mut vault, &format!("edit {name}"))?;
-            }
+            let request = Request::new(format!("edit {name}")).items([name.as_str()]);
+            let mut vault = approval::open(&path, &request)?;
             items::edit(&mut vault, &name, &args)?;
         }
         Command::Show { name, reveal } => {
             let r = reference::parse_arg(&name)?;
-            let mut vault = unlock(&path, &format!("show {}", r.name))?;
-            if reveal && needs_sensitive(&vault, [r.name])? {
-                ensure_sensitive(&mut vault, &format!("show {}", r.name))?;
-            }
+            // Without --reveal it shows no hidden values.
+            let hidden = reveal.then_some(r.name);
+            let request = Request::new(format!("show {}", r.name)).items(hidden);
+            let vault = approval::open(&path, &request)?;
             items::show(&vault, r.name, reveal)?;
         }
         Command::Generate { rules, copy } => {
@@ -534,10 +530,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Get { name, copy } => {
             let r = reference::parse_arg(&name)?;
             let shown = r.describe();
-            let mut vault = unlock(&path, &format!("get {shown}"))?;
-            if needs_sensitive(&vault, [r.name])? {
-                ensure_sensitive(&mut vault, &format!("get {shown}"))?;
-            }
+            let request = Request::new(format!("get {shown}")).items([r.name]);
+            let vault = approval::open(&path, &request)?;
             let value = vault.resolve(&r, stash_core::unix_now())?;
             if copy {
                 copy_to_clipboard(&value, &shown)?;
@@ -547,7 +541,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::Otp { name, copy } => {
             let name = reference::parse_arg(&name)?.name;
-            let vault = unlock(&path, &format!("get a 2FA code for {name}"))?;
+            let vault = approval::open(&path, &Request::new(format!("get a 2FA code for {name}")))?;
             let totp = items::totp(&vault, name)?;
             let now = totp.at(stash_core::unix_now());
             let code = Zeroizing::new(now.code);
@@ -559,7 +553,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             ui::success(&format!("valid for {}s", now.remaining));
         }
         Command::Ls { long } => {
-            let vault = unlock(&path, "list secret names")?;
+            let vault = approval::open(&path, &Request::new("list secret names"))?;
             if long {
                 items::list_long(&vault)?;
             } else {
@@ -570,7 +564,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
         Command::Rm { name } => {
-            let mut vault = unlock(&path, &format!("remove {name}"))?;
+            let mut vault = approval::open(&path, &Request::new(format!("remove {name}")))?;
             vault.remove(&name)?;
             eprintln!("Removed {name}");
         }
@@ -584,11 +578,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 no_masking,
                 command,
             };
-            return run::run(
-                opts,
-                |purpose| unlock_checked(&path, purpose),
-                confirm_fresh,
-            );
+            return run::run(opts, &path);
         }
         Command::Inject {
             input,
@@ -600,11 +590,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 output,
                 force,
             };
-            inject::inject(
-                opts,
-                |purpose| unlock_checked(&path, purpose),
-                confirm_fresh,
-            )?;
+            inject::inject(opts, &path)?;
         }
         Command::Mcp {
             allow,
@@ -629,7 +615,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 allow_reveal,
                 allow_payments,
                 no_approval,
-                idle_timeout: session_timeout()?.unwrap_or(Duration::ZERO),
+                idle_timeout: approval::session_timeout()?.unwrap_or(Duration::ZERO),
             };
             mcp::serve(path, opts)?;
         }
@@ -643,11 +629,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 force,
                 logins,
             };
-            export_cmd::export_phone(
-                opts,
-                |purpose| unlock_checked(&path, purpose),
-                confirm_fresh,
-            )?;
+            export_cmd::export_phone(opts, &path)?;
         }
         Command::Import {
             file,
@@ -659,11 +641,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 dry_run,
                 delete_file,
             };
-            import_cmd::import(
-                opts,
-                |purpose| unlock_checked(&path, purpose),
-                confirm_fresh,
-            )?;
+            import_cmd::import(opts, &path)?;
         }
         Command::Trust {
             files,
@@ -704,7 +682,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 requests.extend(found);
             }
             if remove {
-                let vault = unlock(&path, "withdraw approvals")?;
+                let vault = approval::open(&path, &Request::new("withdraw approvals"))?;
                 for request in &requests {
                     if trust::forget(&vault, request)? {
                         eprintln!("Withdrew {}", text::path(&request.path));
@@ -714,16 +692,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 // The unlock prompt names every file and its secrets, so a
                 // fresh unlock that showed it in full is itself the approval.
                 let described: Vec<String> = requests.iter().map(|r| r.describe()).collect();
-                let mut unlocked = unlock_checked(
-                    &path,
-                    &format!("give secrets to commands: {}", described.join("; ")),
-                )?;
-                trust::ensure(
-                    &mut unlocked,
-                    &requests,
-                    "give secrets to commands",
-                    confirm_fresh,
-                )?;
+                let purpose = format!("give secrets to commands: {}", described.join("; "));
+                let request = Request::new(purpose).files(&requests, "give secrets to commands");
+                approval::open(&path, &request)?;
                 for request in &requests {
                     eprintln!("Allowed: {}", request.describe());
                 }
@@ -734,19 +705,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
             pause_sessions,
         } => {
             if allow_sessions {
-                let mut unlocked = unlock_checked(&path, "keep sessions open while AI agents run")?;
-                if !unlocked.approves {
-                    confirm_fresh(
-                        &mut unlocked.vault,
-                        "keep sessions open while AI agents run",
-                    )?;
-                }
-                trust::set_setting(&unlocked.vault, SESSIONS_WITH_AGENTS, true)?;
+                let what = "keep sessions open while AI agents run";
+                let vault = approval::open(&path, &Request::new(what).fresh(what))?;
+                trust::set_setting(&vault, SESSIONS_WITH_AGENTS, true)?;
                 eprintln!(
                     "Sessions stay open while AI agents run. `stash agents --pause-sessions` undoes this."
                 );
             } else if pause_sessions {
-                let vault = unlock(&path, "pause sessions while AI agents run")?;
+                let vault =
+                    approval::open(&path, &Request::new("pause sessions while AI agents run"))?;
                 trust::set_setting(&vault, SESSIONS_WITH_AGENTS, false)?;
                 eprintln!("Sessions pause while AI agents run.");
             } else {
@@ -766,7 +733,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 }
                 // The setting needs the vault's key: read it only if this
                 // shell's session has it, without prompting.
-                let allowed = session_vault(&path)
+                let allowed = approval::session_vault(&path)
                     .map(|vault| trust::setting(&vault, SESSIONS_WITH_AGENTS).unwrap_or(false));
                 println!(
                     "{}",
@@ -782,7 +749,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
         Command::Audit { limit, json } => {
-            let vault = unlock(&path, "read the audit log")?;
+            let vault = approval::open(&path, &Request::new("read the audit log"))?;
             let secret = vault.audit_secret()?;
             let log = audit::path_for(&path);
             let contents = audit::read(&log, &secret, limit)?;
@@ -821,22 +788,23 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     force,
                 } => {
                     stash_core::validate_name(&name)?;
-                    let mut vault = unlock(&path, &format!("add SSH key {name}"))?;
-                    ensure_sensitive(&mut vault, &format!("add SSH key {name}"))?;
+                    let request = Request::new(format!("add SSH key {name}")).sensitive(true);
+                    let mut vault = approval::open(&path, &request)?;
                     ssh_cmd::generate(&mut vault, &name, comment.as_deref(), force)?;
                 }
                 SshAction::Import { name, file, force } => {
                     stash_core::validate_name(&name)?;
-                    let mut vault = unlock(&path, &format!("import SSH key {name}"))?;
-                    ensure_sensitive(&mut vault, &format!("import SSH key {name}"))?;
+                    let request = Request::new(format!("import SSH key {name}")).sensitive(true);
+                    let mut vault = approval::open(&path, &request)?;
                     ssh_cmd::import(&mut vault, &name, &file, force)?;
                 }
                 SshAction::Public { name } => {
-                    let vault = unlock(&path, &format!("show {name}'s public key"))?;
+                    let vault =
+                        approval::open(&path, &Request::new(format!("show {name}'s public key")))?;
                     ssh_cmd::public(&vault, &name)?;
                 }
                 SshAction::Ls => {
-                    let vault = unlock(&path, "list SSH keys")?;
+                    let vault = approval::open(&path, &Request::new("list SSH keys"))?;
                     ssh_cmd::list(&vault)?;
                 }
                 SshAction::Agent {
@@ -860,7 +828,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     global,
                     socket: s,
                 } => {
-                    let vault = unlock(&path, &format!("set up git signing with {name}"))?;
+                    let vault = approval::open(
+                        &path,
+                        &Request::new(format!("set up git signing with {name}")),
+                    )?;
                     ssh_cmd::git_setup(&vault, &name, &socket(s)?, global)?;
                 }
             }
@@ -921,7 +892,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::TouchId { action } => touch_id(action, &path)?,
         Command::AppServer => {
-            let idle = session_timeout()?.unwrap_or(DEFAULT_SESSION_TIMEOUT);
+            let idle = approval::session_timeout()?.unwrap_or(approval::DEFAULT_SESSION_TIMEOUT);
             app_server::serve(path, idle)?;
         }
         Command::Agent { .. } | Command::ClipboardClear { .. } => unreachable!("handled above"),
@@ -961,7 +932,7 @@ fn touch_id(action: TouchIdAction, path: &Path) -> Result<()> {
                 "the stash-touchid helper was not found; see the README for how to install it",
             )?;
             // Always require the master password to turn on a new way in.
-            let vault = unlock_with_password(path, "turn on Touch ID")?;
+            let vault = approval::open_with_password(path, "turn on Touch ID")?;
             touchid::enroll(&helper, path, &vault.keys())?;
             eprintln!("Touch ID unlock is on");
         }
@@ -1006,251 +977,6 @@ fn default_vault_path() -> Result<PathBuf> {
     Ok(home.join(".stash").join("vault.db"))
 }
 
-/// Unlock in order of convenience: an existing session, then Touch ID, then
-/// the master password. A fresh unlock starts a session.
-///
-/// Sessions belong to the process that ran `stash` (see `agent.rs`), so only
-/// later commands from that same parent reuse one. `purpose` describes the
-/// request in the Touch ID and password prompts, along with who is asking.
-///
-/// `STASH_PASSWORD` skips sessions and Touch ID entirely, so scripts never
-/// start background processes or show prompts.
-fn unlock(path: &Path, purpose: &str) -> Result<Vault> {
-    Ok(unlock_checked(path, purpose)?.vault)
-}
-
-/// An unlocked vault, and whether the unlock counts as approving what it
-/// was for: a fresh Touch ID or master password (not a session), whose
-/// prompt showed the purpose in full. A Touch ID dialog that had to be cut
-/// short doesn't count, so what it was for is approved separately.
-pub(crate) struct Unlocked {
-    pub vault: Vault,
-    pub approves: bool,
-}
-
-/// [`unlock`], saying whether it approves its purpose (see [`Unlocked`]).
-fn unlock_checked(path: &Path, purpose: &str) -> Result<Unlocked> {
-    if std::env::var_os(PASSWORD_ENV).is_some() {
-        let vault = unlock_with_password(path, purpose)?;
-        return Ok(Unlocked {
-            vault,
-            approves: true,
-        });
-    }
-    if !path.exists() {
-        return Err(stash_core::Error::VaultMissing(path.to_owned()).into());
-    }
-    let canonical = path.canonicalize()?;
-    let session = session_timeout()?;
-    let socket = agent::default_socket()?;
-
-    let mut purpose = purpose.to_owned();
-    if session.is_some()
-        && let Some(key) = agent::get(&socket, &canonical)
-        && let Ok(vault) = Vault::open_with_keys(path, &VaultKeys::main_only(&key))
-    {
-        // An AI agent that can script your terminal could type into this
-        // shell, so its session pauses while one runs (unless allowed).
-        let agents = procinfo::agent_names(&procinfo::running_ai_agents());
-        if agents.is_empty() || trust::setting(&vault, SESSIONS_WITH_AGENTS).unwrap_or(false) {
-            return Ok(Unlocked {
-                vault,
-                approves: false,
-            });
-        }
-        purpose.push_str(&format!(
-            " (sessions pause while {} runs)",
-            agents.join(", ")
-        ));
-    }
-
-    // The master password is typed under the whole request, in the terminal.
-    let (vault, approves) = match unlock_with_touch_id(path, &purpose)? {
-        Some((vault, shown_in_full)) => (vault, shown_in_full),
-        None => (unlock_with_password(path, &purpose)?, true),
-    };
-    if let Some(idle) = session
-        && let Err(e) = agent::put(&socket, &canonical, &vault.keys().main, idle)
-    {
-        eprintln!("stash: warning: could not start a session ({e:#}); you'll be asked again");
-    }
-    Ok(Unlocked { vault, approves })
-}
-
-/// This shell's session, if it has one, without any prompt. Only for
-/// reading settings.
-fn session_vault(path: &Path) -> Option<Vault> {
-    if std::env::var_os(PASSWORD_ENV).is_some() || session_timeout().ok()?.is_none() {
-        return None;
-    }
-    let canonical = path.canonicalize().ok()?;
-    let key = agent::get(&agent::default_socket().ok()?, &canonical)?;
-    Vault::open_with_keys(path, &VaultKeys::main_only(&key)).ok()
-}
-
-/// The setting (see `trust::setting`) that keeps sessions open while AI
-/// agents run.
-const SESSIONS_WITH_AGENTS: &str = "sessions-with-ai-agents";
-
-/// Say what a request is for in the terminal, where the master password is
-/// typed. Cleaned like the Touch ID dialog's text.
-fn tell(request: &str) {
-    eprintln!("stash: {}", text::exact(request));
-}
-
-/// A request's wording for the Touch ID dialog. One too long to show in
-/// full is printed in the terminal first, and the dialog says so.
-fn for_dialog(reason: &str) -> String {
-    dialog(reason).0
-}
-
-/// [`for_dialog`], and whether the dialog shows the request in full.
-fn dialog(reason: &str) -> (String, bool) {
-    let reason = text::exact(reason);
-    match text::cut_for_dialog(&reason) {
-        Some(cut) => {
-            tell(&reason);
-            (cut, false)
-        }
-        None => (reason, true),
-    }
-}
-
-/// A fresh approval: Touch ID or the master password, never a session.
-/// `reason` is shown on the prompt. `STASH_PASSWORD` (scripts and CI)
-/// counts as holding the password.
-fn confirm_fresh(vault: &mut Vault, reason: &str) -> Result<()> {
-    if std::env::var_os(PASSWORD_ENV).is_some() {
-        return Ok(());
-    }
-    let chain = procinfo::requester_chain(2);
-    let prompt = format!("{reason}, requested by {chain}");
-    match unlock::approve(&mut unlock::TouchId, vault, &for_dialog(&prompt), false) {
-        Ok(()) => return Ok(()),
-        Err(unlock::Refusal::Declined) => bail!("Touch ID was cancelled"),
-        Err(why) => explain_touch_id(&why),
-    }
-    tell(&prompt);
-    let password = Zeroizing::new(rpassword::prompt_password("Master password: ")?);
-    // Checking the password unwraps the sensitive key; keep it only if
-    // this command already had it.
-    let had = vault.has_sensitive();
-    vault.unlock_sensitive(password.as_bytes())?;
-    if !had {
-        vault.lock_sensitive();
-    }
-    Ok(())
-}
-
-/// The vault, and whether the dialog showed `purpose` in full (measured on
-/// the whole text it shows). `Ok(None)` means "fall back to the master
-/// password".
-fn unlock_with_touch_id(path: &Path, purpose: &str) -> Result<Option<(Vault, bool)>> {
-    let reason = format!(
-        "unlock your vault for “{purpose}”, requested by {}",
-        procinfo::requester_chain(2)
-    );
-    // A fresh fingerprint: this command may read cards, bank accounts, and
-    // SSH keys too. (Only the main key goes to the session agent.)
-    let (shown, in_full) = dialog(&reason);
-    match unlock::touch_id_unlock(&mut unlock::TouchId, path, &shown) {
-        Ok(vault) => Ok(Some((vault, in_full))),
-        Err(unlock::Refusal::NotSetUp) => Ok(None),
-        Err(why) => {
-            eprintln!("stash: {}; using the master password", touch_id_words(&why));
-            Ok(None)
-        }
-    }
-}
-
-/// What the CLI says when Touch ID didn't approve, before it asks for the
-/// master password instead.
-fn touch_id_words(why: &unlock::Refusal) -> String {
-    match why {
-        unlock::Refusal::Declined => "Touch ID was cancelled".into(),
-        unlock::Refusal::Paused => "Touch ID is paused after a declined prompt".into(),
-        unlock::Refusal::NotSetUp => "Touch ID isn't set up for this vault".into(),
-        unlock::Refusal::Unavailable(why) => why.clone(),
-        unlock::Refusal::OutOfDate => {
-            "Touch ID data doesn't match this vault; run `stash touchid enable` again".into()
-        }
-        unlock::Refusal::WrongPassword => stash_core::Error::WrongPassword.to_string(),
-        unlock::Refusal::Failed(why) => why.clone(),
-    }
-}
-
-/// Say why Touch ID didn't approve, unless it simply isn't set up.
-fn explain_touch_id(why: &unlock::Refusal) {
-    if *why != unlock::Refusal::NotSetUp {
-        eprintln!("stash: {}", touch_id_words(why));
-    }
-}
-
-fn unlock_with_password(path: &Path, purpose: &str) -> Result<Vault> {
-    let password = match std::env::var(PASSWORD_ENV) {
-        Ok(password) => Zeroizing::new(password),
-        Err(_) => {
-            if !path.exists() {
-                return Err(stash_core::Error::VaultMissing(path.to_owned()).into());
-            }
-            tell(&format!(
-                "unlocking for “{purpose}”, requested by {}",
-                procinfo::requester_chain(2)
-            ));
-            Zeroizing::new(rpassword::prompt_password("Master password: ")?)
-        }
-    };
-    let vault = Vault::open(path, password.as_bytes())?;
-    key_change::opened(path, &vault);
-    Ok(vault)
-}
-
-/// Do any of these items need the sensitive key (cards, bank accounts,
-/// SSH keys)?
-pub(crate) fn needs_sensitive<'a>(
-    vault: &Vault,
-    names: impl IntoIterator<Item = &'a str>,
-) -> Result<bool> {
-    if !vault.is_current() || vault.has_sensitive() {
-        return Ok(false);
-    }
-    for name in names {
-        match vault.kind(name) {
-            Ok(kind) if kind.is_sensitive() => return Ok(true),
-            Ok(_) | Err(stash_core::Error::NotFound(_) | stash_core::Error::InvalidName(..)) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(false)
-}
-
-/// Unlock the sensitive key for one command: a fresh Touch ID (naming the
-/// request), or the master password. Never from a session.
-pub(crate) fn ensure_sensitive(vault: &mut Vault, purpose: &str) -> Result<()> {
-    if vault.has_sensitive() || !vault.is_current() {
-        return Ok(());
-    }
-    if let Ok(password) = std::env::var(PASSWORD_ENV) {
-        let password = Zeroizing::new(password);
-        return Ok(vault.unlock_sensitive(password.as_bytes())?);
-    }
-    let reason = format!(
-        "use a card, bank account, or SSH key for “{purpose}”, requested by {}",
-        procinfo::requester_chain(2)
-    );
-    match unlock::approve(&mut unlock::TouchId, vault, &for_dialog(&reason), true) {
-        Ok(()) => return Ok(()),
-        Err(unlock::Refusal::Declined) => bail!("Touch ID was cancelled"),
-        Err(why) => explain_touch_id(&why),
-    }
-    tell(&format!(
-        "“{purpose}” uses a card, bank account, or SSH key, requested by {}",
-        procinfo::requester_chain(2)
-    ));
-    let password = Zeroizing::new(rpassword::prompt_password("Master password: ")?);
-    Ok(vault.unlock_sensitive(password.as_bytes())?)
-}
-
 /// The master password, from the environment or a prompt.
 fn read_password(path: &Path, purpose: &str) -> Result<Zeroizing<String>> {
     if let Ok(password) = std::env::var(PASSWORD_ENV) {
@@ -1259,26 +985,11 @@ fn read_password(path: &Path, purpose: &str) -> Result<Zeroizing<String>> {
     if !path.exists() {
         return Err(stash_core::Error::VaultMissing(path.to_owned()).into());
     }
-    tell(&format!(
-        "“{purpose}” needs your master password, requested by {}",
-        procinfo::requester_chain(2)
-    ));
-    Ok(Zeroizing::new(rpassword::prompt_password(
-        "Master password: ",
-    )?))
-}
-
-fn session_timeout() -> Result<Option<Duration>> {
-    match std::env::var(SESSION_TIMEOUT_ENV) {
-        Err(_) => Ok(Some(DEFAULT_SESSION_TIMEOUT)),
-        Ok(value) => {
-            let secs: u64 = value
-                .trim()
-                .parse()
-                .with_context(|| format!("{SESSION_TIMEOUT_ENV} must be a number of seconds"))?;
-            Ok((secs > 0).then(|| Duration::from_secs(secs)))
-        }
-    }
+    let mut terminal = Tty;
+    terminal.tell(&approval::requested(&format!(
+        "“{purpose}” needs your master password"
+    )));
+    terminal.password()
 }
 
 fn new_password() -> Result<Zeroizing<String>> {

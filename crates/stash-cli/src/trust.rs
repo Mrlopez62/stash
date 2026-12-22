@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use stash_core::{Vault, reference};
 
-use crate::{Unlocked, envfile, filelock, text};
+use crate::{envfile, filelock, text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -110,37 +110,6 @@ impl Request {
             text::path(&self.path)
         )
     }
-}
-
-/// Make sure every file is approved. Files that are new or changed need a
-/// fresh approval, which is then remembered: the unlock itself, if its
-/// prompt named the files in full, or else `approve`, given the prompt's
-/// wording.
-pub fn ensure(
-    unlocked: &mut Unlocked,
-    requests: &[Request],
-    action: &str,
-    approve: impl FnOnce(&mut Vault, &str) -> Result<()>,
-) -> Result<()> {
-    let vault = &mut unlocked.vault;
-    let mut new = Vec::new();
-    for request in requests {
-        if !is_trusted(vault, request)? {
-            new.push(request);
-        }
-    }
-    if new.is_empty() {
-        return Ok(());
-    }
-    if !unlocked.approves {
-        let files: Vec<String> = new.iter().map(|r| r.describe()).collect();
-        approve(vault, &format!("{action}: {}", files.join("; ")))
-            .context("not allowed (approve it once with Touch ID or your master password, or run `stash trust <file>`)")?;
-    }
-    for request in new {
-        remember(vault, request)?;
-    }
-    Ok(())
 }
 
 /// The approvals for one vault: `vault.db.trusted` next to `vault.db`.

@@ -8,14 +8,14 @@
 //! master password. Writing it needs
 //! a fresh Touch ID or the master password, since it copies every card.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use stash_core::field;
 use stash_core::{FieldKind, Item, KdfParams, Kind, MIN_PASSWORD_LEN, Vault};
 use zeroize::Zeroizing;
 
-use crate::Unlocked;
+use crate::approval::{self, Request};
 
 /// The extension the iPhone app opens (from Files, AirDrop, or Finder).
 pub const PHONE_EXTENSION: &str = "stashvault";
@@ -44,11 +44,7 @@ fn for_phone(item: &Item) -> Item {
     copy
 }
 
-pub fn export_phone(
-    opts: Options,
-    unlock: impl FnOnce(&str) -> Result<Unlocked>,
-    approve: impl FnOnce(&mut Vault, &str) -> Result<()>,
-) -> Result<()> {
+pub fn export_phone(opts: Options, path: &Path) -> Result<()> {
     if opts.file.extension().and_then(|e| e.to_str()) != Some(PHONE_EXTENSION) {
         bail!(
             "name the file with a .{PHONE_EXTENSION} extension (like phone.{PHONE_EXTENSION}), so the iPhone app can open it"
@@ -76,13 +72,10 @@ pub fn export_phone(
     }
 
     let purpose = format!("copy your {what} to {}", crate::text::path(&opts.file));
-    let mut unlocked = unlock(&purpose)?;
     // Every card at once, into a new file: a session isn't enough.
-    if !unlocked.approves {
-        approve(&mut unlocked.vault, &format!("allow stash to {purpose}"))?;
-    }
-    let mut vault = unlocked.vault;
-    crate::ensure_sensitive(&mut vault, &purpose)?;
+    let wording = format!("allow stash to {purpose}");
+    let request = Request::new(purpose).fresh(wording).sensitive(true);
+    let vault = approval::open(path, &request)?;
 
     let mut items = Vec::new();
     let mut left_out = 0;

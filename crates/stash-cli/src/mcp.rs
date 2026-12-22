@@ -411,7 +411,8 @@ impl<P: Prompt> Server<P> {
             for (_, r) in &request.references {
                 check_exists(&vault, &r.as_ref(), allow_payments)?;
             }
-            let sensitive = crate::needs_sensitive(&vault, names.iter().copied()).unwrap_or(false);
+            let sensitive =
+                crate::approval::needs_sensitive(&vault, names.iter().copied()).unwrap_or(false);
             vault
                 .require(Needs {
                     approval: true,
@@ -495,7 +496,8 @@ impl<P: Prompt> Server<P> {
             .open(&reason, Needs::default())
             .map_err(refusal)?;
         check_exists(&vault, &r.as_ref(), allow_payments)?;
-        let sensitive = crate::needs_sensitive(&vault, [r.name.as_str()]).unwrap_or(false);
+        let sensitive =
+            crate::approval::needs_sensitive(&vault, [r.name.as_str()]).unwrap_or(false);
         vault
             .require(Needs {
                 approval: true,

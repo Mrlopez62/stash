@@ -1,0 +1,798 @@
+//! Unlocking the vault for one command, and approving what it's about to do.
+//!
+//! A command says everything it needs at once, in a [`Request`]: what it's
+//! doing, the items it reads, the files that chose them, and whether a
+//! session is enough. It gets back a vault that's ready for all of it, or an
+//! error, so no command has an order of prompts to remember. (A process that
+//! keeps running looks in the vault before it knows what it needs, and shows
+//! no terminal prompts: it uses [`crate::unlock::Guard`].)
+//!
+//! What the module decides:
+//!
+//! - **How to unlock:** `STASH_PASSWORD` if it's set; or else this shell's
+//!   session, then Touch ID, then the master password typed in the terminal.
+//!   Cancelling Touch ID here is how you choose to type the password. A fresh
+//!   unlock starts a session.
+//! - **What a session isn't enough for:** a request that must be approved,
+//!   and a file that's new or changed. A fresh unlock approves both, unless
+//!   its dialog had to be cut short: then they're approved separately.
+//! - **When to take the sensitive key** (cards, bank accounts, SSH keys): a
+//!   fresh unlock brings it, a session never does.
+//!
+//! Once the vault is open, declining a prompt stops the command.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use stash_core::crypto::SecretKey;
+use stash_core::{Vault, VaultKeys};
+use zeroize::Zeroizing;
+
+use crate::unlock::{self, Prompt, Refusal, TouchId};
+use crate::{PASSWORD_ENV, agent, key_change, procinfo, text, trust};
+
+/// Seconds an unlocked session lasts without use. `0` turns sessions off.
+const SESSION_TIMEOUT_ENV: &str = "STASH_SESSION_TIMEOUT";
+pub const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// The setting (see `trust::setting`) that keeps sessions open while AI
+/// agents run.
+pub const SESSIONS_WITH_AGENTS: &str = "sessions-with-ai-agents";
+
+/// What one command needs from the vault.
+pub struct Request<'a> {
+    purpose: String,
+    items: Vec<&'a str>,
+    sensitive: bool,
+    files: Option<(&'a [trust::Request], String)>,
+    fresh: Option<String>,
+}
+
+impl<'a> Request<'a> {
+    /// `purpose` names the request on its prompts: "get github/token".
+    pub fn new(purpose: impl Into<String>) -> Self {
+        Self {
+            purpose: purpose.into(),
+            items: Vec::new(),
+            sensitive: false,
+            files: None,
+            fresh: None,
+        }
+    }
+
+    /// The items whose hidden values it reads or changes. If any is a card,
+    /// a bank account, or an SSH key, it gets the sensitive key.
+    pub fn items(mut self, names: impl IntoIterator<Item = &'a str>) -> Self {
+        self.items.extend(names);
+        self
+    }
+
+    /// It needs the sensitive key whatever is in the vault, because it adds
+    /// a card, a bank account, or an SSH key, or copies them all.
+    pub fn sensitive(mut self, sensitive: bool) -> Self {
+        self.sensitive = sensitive;
+        self
+    }
+
+    /// The files that chose its secrets. Any that are new or changed are
+    /// approved first, on a prompt saying what they're for (`action`), and
+    /// remembered.
+    pub fn files(mut self, files: &'a [trust::Request], action: impl Into<String>) -> Self {
+        self.files = Some((files, action.into()));
+        self
+    }
+
+    /// A session isn't enough: it's approved on a prompt saying `wording`,
+    /// unless the unlock already approved it.
+    pub fn fresh(mut self, wording: impl Into<String>) -> Self {
+        self.fresh = Some(wording.into());
+        self
+    }
+}
+
+/// The vault at `path`, ready for `request`.
+pub fn open(path: &Path, request: &Request) -> Result<Vault> {
+    Approver::from_env(path)?.with_session()?.open(request)
+}
+
+/// [`open`], for a command that can do some of its work without the
+/// sensitive key: if only that key was refused, the vault comes back without
+/// it, along with why.
+pub fn open_partly(path: &Path, request: &Request) -> Result<(Vault, Option<anyhow::Error>)> {
+    Approver::from_env(path)?
+        .with_session()?
+        .open_partly(request)
+}
+
+/// The vault at `path`, opened with the master password itself, from the
+/// environment or the terminal: for commands that Touch ID can't approve.
+pub fn open_with_password(path: &Path, purpose: &str) -> Result<Vault> {
+    Approver::from_env(path)?.unlock_with_password(purpose)
+}
+
+/// This shell's session, if it has one, without any prompt. Only for
+/// reading settings.
+pub fn session_vault(path: &Path) -> Option<Vault> {
+    if std::env::var_os(PASSWORD_ENV).is_some() || session_timeout().ok()?.is_none() {
+        return None;
+    }
+    let canonical = path.canonicalize().ok()?;
+    let key = agent::get(&agent::default_socket().ok()?, &canonical)?;
+    Vault::open_with_keys(path, &VaultKeys::main_only(&key)).ok()
+}
+
+/// How long a session lasts without use, or `None` if they're turned off.
+pub fn session_timeout() -> Result<Option<Duration>> {
+    match std::env::var(SESSION_TIMEOUT_ENV) {
+        Err(_) => Ok(Some(DEFAULT_SESSION_TIMEOUT)),
+        Ok(value) => {
+            let secs: u64 = value
+                .trim()
+                .parse()
+                .with_context(|| format!("{SESSION_TIMEOUT_ENV} must be a number of seconds"))?;
+            Ok((secs > 0).then(|| Duration::from_secs(secs)))
+        }
+    }
+}
+
+/// Do any of these items need the sensitive key (cards, bank accounts,
+/// SSH keys)?
+pub fn needs_sensitive<'a>(
+    vault: &Vault,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<bool> {
+    if !vault.is_current() || vault.has_sensitive() {
+        return Ok(false);
+    }
+    for name in names {
+        match vault.kind(name) {
+            Ok(kind) if kind.is_sensitive() => return Ok(true),
+            Ok(_) | Err(stash_core::Error::NotFound(_) | stash_core::Error::InvalidName(..)) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(false)
+}
+
+/// The terminal a command runs in, where the master password is typed.
+pub trait Terminal {
+    /// Say what a request is for.
+    fn tell(&mut self, request: &str);
+    fn password(&mut self) -> Result<Zeroizing<String>>;
+}
+
+/// The real terminal.
+pub struct Tty;
+
+impl Terminal for Tty {
+    fn tell(&mut self, request: &str) {
+        // Cleaned like the Touch ID dialog's text.
+        eprintln!("stash: {}", text::exact(request));
+    }
+
+    fn password(&mut self) -> Result<Zeroizing<String>> {
+        Ok(Zeroizing::new(rpassword::prompt_password(
+            "Master password: ",
+        )?))
+    }
+}
+
+/// Where this shell's unlock is kept between commands. Sessions belong to
+/// the process that ran `stash` (see `agent.rs`), so only later commands
+/// from that same parent reuse one.
+trait Session {
+    /// The main key, if there's a session.
+    fn key(&self, vault: &Path) -> Option<SecretKey>;
+    fn start(&mut self, vault: &Path, main: &[u8; 32]) -> Result<()>;
+    /// The AI agents running now, by name.
+    fn ai_agents(&self) -> Vec<String>;
+}
+
+struct ShellSession {
+    socket: PathBuf,
+    idle: Duration,
+}
+
+impl Session for ShellSession {
+    fn key(&self, vault: &Path) -> Option<SecretKey> {
+        agent::get(&self.socket, vault)
+    }
+
+    fn start(&mut self, vault: &Path, main: &[u8; 32]) -> Result<()> {
+        agent::put(&self.socket, vault, main, self.idle)
+    }
+
+    fn ai_agents(&self) -> Vec<String> {
+        procinfo::agent_names(&procinfo::running_ai_agents())
+    }
+}
+
+/// Carries out a [`Request`], asking through whatever it was given.
+struct Approver<P: Prompt> {
+    path: PathBuf,
+    /// `STASH_PASSWORD`, for scripts and CI: it skips sessions and Touch ID,
+    /// so scripts never start background processes or show prompts, and
+    /// counts as holding the master password for every approval.
+    password: Option<Zeroizing<String>>,
+    prompt: P,
+    terminal: Box<dyn Terminal>,
+    /// `None` when sessions are turned off.
+    session: Option<Box<dyn Session>>,
+}
+
+impl Approver<TouchId> {
+    fn from_env(path: &Path) -> Result<Self> {
+        let password = match std::env::var(PASSWORD_ENV) {
+            Ok(password) => Some(Zeroizing::new(password)),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => bail!("{PASSWORD_ENV} isn't valid text"),
+        };
+        Ok(Self {
+            path: path.to_owned(),
+            password,
+            prompt: TouchId,
+            terminal: Box::new(Tty),
+            session: None,
+        })
+    }
+
+    fn with_session(mut self) -> Result<Self> {
+        if self.password.is_none() {
+            self.check_exists()?;
+            let idle = session_timeout()?;
+            let socket = agent::default_socket()?;
+            self.session = idle.map(|idle| Box::new(ShellSession { socket, idle }) as _);
+        }
+        Ok(self)
+    }
+}
+
+impl<P: Prompt> Approver<P> {
+    fn open(&mut self, request: &Request) -> Result<Vault> {
+        match self.open_partly(request)? {
+            (vault, None) => Ok(vault),
+            (_, Some(refused)) => Err(refused),
+        }
+    }
+
+    fn open_partly(&mut self, request: &Request) -> Result<(Vault, Option<anyhow::Error>)> {
+        let (mut vault, mut approved) = self.unlock(&request.purpose)?;
+        if let Some(wording) = &request.fresh
+            && !approved
+        {
+            self.approve(&mut vault, wording)?;
+            approved = true;
+        }
+        if let Some((files, action)) = &request.files {
+            self.trust(&mut vault, files, action, approved)?;
+        }
+        let refused =
+            if request.sensitive || needs_sensitive(&vault, request.items.iter().copied())? {
+                self.take_sensitive(&mut vault, &request.purpose).err()
+            } else {
+                None
+            };
+        Ok((vault, refused))
+    }
+
+    /// The vault, and whether the unlock counts as approving `purpose`: a
+    /// fresh Touch ID or master password (not a session), whose prompt
+    /// showed the purpose in full. A Touch ID dialog that had to be cut
+    /// short doesn't count, so what it was for is approved separately.
+    fn unlock(&mut self, purpose: &str) -> Result<(Vault, bool)> {
+        if self.password.is_some() {
+            return Ok((self.unlock_with_password(purpose)?, true));
+        }
+        self.check_exists()?;
+        let canonical = self.path.canonicalize()?;
+        let mut purpose = purpose.to_owned();
+        if let Some(session) = &self.session
+            && let Some(key) = session.key(&canonical)
+            && let Ok(vault) = Vault::open_with_keys(&self.path, &VaultKeys::main_only(&key))
+        {
+            // An AI agent that can script your terminal could type into this
+            // shell, so its session pauses while one runs (unless allowed).
+            let agents = session.ai_agents();
+            if agents.is_empty() || trust::setting(&vault, SESSIONS_WITH_AGENTS).unwrap_or(false) {
+                return Ok((vault, false));
+            }
+            purpose.push_str(&format!(
+                " (sessions pause while {} runs)",
+                agents.join(", ")
+            ));
+        }
+
+        // The master password is typed under the whole request, in the terminal.
+        let (vault, approves) = match self.unlock_with_touch_id(&purpose) {
+            Some(unlocked) => unlocked,
+            None => (self.unlock_with_password(&purpose)?, true),
+        };
+        if let Some(session) = &mut self.session
+            && let Err(e) = session.start(&canonical, &vault.keys().main)
+        {
+            eprintln!("stash: warning: could not start a session ({e:#}); you'll be asked again");
+        }
+        Ok((vault, approves))
+    }
+
+    /// The vault, and whether the dialog showed `purpose` in full (measured
+    /// on the whole text it shows). `None` means "fall back to the master
+    /// password".
+    fn unlock_with_touch_id(&mut self, purpose: &str) -> Option<(Vault, bool)> {
+        // A fresh fingerprint: this command may read cards, bank accounts, and
+        // SSH keys too. (Only the main key goes to the session agent.)
+        let (shown, in_full) =
+            self.dialog(&requested(&format!("unlock your vault for “{purpose}”")));
+        match unlock::touch_id_unlock(&mut self.prompt, &self.path, &shown) {
+            Ok(vault) => Some((vault, in_full)),
+            Err(Refusal::NotSetUp) => None,
+            Err(why) => {
+                eprintln!("stash: {}; using the master password", words(&why));
+                None
+            }
+        }
+    }
+
+    fn unlock_with_password(&mut self, purpose: &str) -> Result<Vault> {
+        let password = match &self.password {
+            Some(password) => password.clone(),
+            None => {
+                self.check_exists()?;
+                self.terminal
+                    .tell(&requested(&format!("unlocking for “{purpose}”")));
+                self.terminal.password()?
+            }
+        };
+        let vault = Vault::open(&self.path, password.as_bytes())?;
+        key_change::opened(&self.path, &vault);
+        Ok(vault)
+    }
+
+    /// A fresh approval: Touch ID or the master password, never a session.
+    /// `wording` is shown on the prompt.
+    fn approve(&mut self, vault: &mut Vault, wording: &str) -> Result<()> {
+        if self.password.is_some() {
+            return Ok(());
+        }
+        let wording = requested(wording);
+        if self.ask(vault, &wording, false)? {
+            return Ok(());
+        }
+        self.terminal.tell(&wording);
+        let password = self.terminal.password()?;
+        // Checking the password unwraps the sensitive key; keep it only if
+        // this command already had it.
+        let had = vault.has_sensitive();
+        vault.unlock_sensitive(password.as_bytes())?;
+        if !had {
+            vault.lock_sensitive();
+        }
+        Ok(())
+    }
+
+    /// Make sure every file is approved. Files that are new or changed need a
+    /// fresh approval, which is then remembered: the unlock itself, if it
+    /// `approved` them by naming them in full, or else one that says `action`.
+    fn trust(
+        &mut self,
+        vault: &mut Vault,
+        files: &[trust::Request],
+        action: &str,
+        approved: bool,
+    ) -> Result<()> {
+        let mut new = Vec::new();
+        for file in files {
+            if !trust::is_trusted(vault, file)? {
+                new.push(file);
+            }
+        }
+        if new.is_empty() {
+            return Ok(());
+        }
+        if !approved {
+            let described: Vec<String> = new.iter().map(|r| r.describe()).collect();
+            self.approve(vault, &format!("{action}: {}", described.join("; ")))
+                .context("not allowed (approve it once with Touch ID or your master password, or run `stash trust <file>`)")?;
+        }
+        for file in new {
+            trust::remember(vault, file)?;
+        }
+        Ok(())
+    }
+
+    /// Unlock the sensitive key for this command: a fresh Touch ID (naming
+    /// the request), or the master password. Never from a session.
+    fn take_sensitive(&mut self, vault: &mut Vault, purpose: &str) -> Result<()> {
+        if vault.has_sensitive() || !vault.is_current() {
+            return Ok(());
+        }
+        if let Some(password) = &self.password {
+            return Ok(vault.unlock_sensitive(password.as_bytes())?);
+        }
+        let reason = requested(&format!(
+            "use a card, bank account, or SSH key for “{purpose}”"
+        ));
+        if self.ask(vault, &reason, true)? {
+            return Ok(());
+        }
+        self.terminal.tell(&requested(&format!(
+            "“{purpose}” uses a card, bank account, or SSH key"
+        )));
+        let password = self.terminal.password()?;
+        Ok(vault.unlock_sensitive(password.as_bytes())?)
+    }
+
+    /// Ask Touch ID to approve `reason` for an open vault. `false` means "ask
+    /// for the master password instead"; declining is an error.
+    fn ask(&mut self, vault: &mut Vault, reason: &str, sensitive: bool) -> Result<bool> {
+        let (shown, _) = self.dialog(reason);
+        match unlock::approve(&mut self.prompt, vault, &shown, sensitive) {
+            Ok(()) => Ok(true),
+            Err(Refusal::Declined) => bail!("Touch ID was cancelled"),
+            Err(why) => {
+                // Say why, unless it simply isn't set up.
+                if why != Refusal::NotSetUp {
+                    eprintln!("stash: {}", words(&why));
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// A request's wording for the Touch ID dialog, and whether that's all of
+    /// it. One too long to show in full is printed in the terminal first, and
+    /// the dialog says so.
+    fn dialog(&mut self, reason: &str) -> (String, bool) {
+        let reason = text::exact(reason);
+        match text::cut_for_dialog(&reason) {
+            Some(cut) => {
+                self.terminal.tell(&reason);
+                (cut, false)
+            }
+            None => (reason, true),
+        }
+    }
+
+    fn check_exists(&self) -> Result<()> {
+        if !self.path.exists() {
+            return Err(stash_core::Error::VaultMissing(self.path.clone()).into());
+        }
+        Ok(())
+    }
+}
+
+/// `what`, and who is asking.
+pub fn requested(what: &str) -> String {
+    format!("{what}, requested by {}", procinfo::requester_chain(2))
+}
+
+/// What a command says when Touch ID didn't approve, before it asks for the
+/// master password instead.
+fn words(why: &Refusal) -> String {
+    match why {
+        Refusal::Declined => "Touch ID was cancelled".into(),
+        Refusal::Paused => "Touch ID is paused after a declined prompt".into(),
+        Refusal::NotSetUp => "Touch ID isn't set up for this vault".into(),
+        Refusal::Unavailable(why) => why.clone(),
+        Refusal::OutOfDate => {
+            "Touch ID data doesn't match this vault; run `stash touchid enable` again".into()
+        }
+        Refusal::WrongPassword => stash_core::Error::WrongPassword.to_string(),
+        Refusal::Failed(why) => why.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use stash_core::{Item, KdfParams, item::CardDetails};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::unlock::testing::TestPrompt;
+
+    /// A terminal that types `password`, or can't be typed in without one.
+    #[derive(Clone, Default)]
+    struct TestTerminal {
+        password: Rc<RefCell<Option<String>>>,
+        told: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Terminal for TestTerminal {
+        fn tell(&mut self, request: &str) {
+            self.told.borrow_mut().push(request.to_owned());
+        }
+        fn password(&mut self) -> Result<Zeroizing<String>> {
+            let password = self.password.borrow().clone();
+            Ok(Zeroizing::new(password.context("no terminal")?))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct TestSession {
+        key: Rc<RefCell<Option<[u8; 32]>>>,
+        agents: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Session for TestSession {
+        fn key(&self, _: &Path) -> Option<SecretKey> {
+            self.key.borrow().map(Zeroizing::new)
+        }
+        fn start(&mut self, _: &Path, main: &[u8; 32]) -> Result<()> {
+            *self.key.borrow_mut() = Some(*main);
+            Ok(())
+        }
+        fn ai_agents(&self) -> Vec<String> {
+            self.agents.borrow().clone()
+        }
+    }
+
+    struct Fixture {
+        dir: TempDir,
+        approver: Approver<TestPrompt>,
+        prompt: TestPrompt,
+        terminal: TestTerminal,
+        session: TestSession,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("vault.db");
+            let fast = KdfParams {
+                m_cost_kib: 8,
+                t_cost: 1,
+                p_cost: 1,
+            };
+            let mut vault = Vault::create(&path, b"password", fast).unwrap();
+            vault.put("token", &Item::secret("x"), false).unwrap();
+            let card = Item::card(&CardDetails {
+                cardholder: None,
+                number: "4242424242424242",
+                expiry: None,
+                cvv: None,
+                pin: None,
+                billing_zip: None,
+            })
+            .unwrap();
+            vault.put("visa", &card, false).unwrap();
+            let (prompt, terminal, session) = Default::default();
+            let approver = Approver {
+                path,
+                password: None,
+                prompt: TestPrompt::clone(&prompt),
+                terminal: Box::new(TestTerminal::clone(&terminal)),
+                session: Some(Box::new(TestSession::clone(&session))),
+            };
+            Self {
+                dir,
+                approver,
+                prompt,
+                terminal,
+                session,
+            }
+        }
+
+        /// One whose shell has a session.
+        fn in_session() -> Self {
+            let mut f = Self::new();
+            f.approver.open(&Request::new("start")).unwrap();
+            f.prompt.clear();
+            f
+        }
+
+        fn env_file(&self, contents: &str) -> [trust::Request; 1] {
+            let path = self.dir.path().join(".env");
+            std::fs::write(&path, contents).unwrap();
+            [trust::Request::new(trust::Kind::Env, &path, contents)
+                .unwrap()
+                .unwrap()]
+        }
+
+        /// The prompts since the last look, without who asked.
+        fn prompts(&self) -> Vec<String> {
+            let shown = self.prompt.reasons();
+            self.prompt.clear();
+            shown
+                .iter()
+                .map(|r| r.split_once(", requested by ").expect(r).0.to_owned())
+                .collect()
+        }
+
+        fn error(&mut self, request: &Request) -> String {
+            format!("{:#}", self.approver.open(request).err().expect("refused"))
+        }
+    }
+
+    #[test]
+    fn one_fresh_unlock_covers_everything_a_request_needs() {
+        let mut f = Fixture::new();
+        let files = f.env_file("V=stash://visa\n");
+        let request = Request::new("all of it")
+            .items(["visa"])
+            .files(&files, "use a file")
+            .fresh("approve it");
+        let vault = f.approver.open(&request).unwrap();
+        assert!(vault.has_sensitive() && trust::is_trusted(&vault, &files[0]).unwrap());
+        assert_eq!(f.prompts(), ["unlock your vault for “all of it”"]);
+        assert!(f.session.key.borrow().is_some(), "it started a session");
+    }
+
+    #[test]
+    fn a_session_gives_ordinary_items_only() {
+        let mut f = Fixture::in_session();
+        let vault = f
+            .approver
+            .open(&Request::new("get").items(["token", "missing"]))
+            .unwrap();
+        assert!(!vault.has_sensitive());
+        assert!(f.prompts().is_empty());
+
+        let card = "use a card, bank account, or SSH key for “get”";
+        let by_name = Request::new("get").items(["token", "visa"]);
+        assert!(f.approver.open(&by_name).unwrap().has_sensitive());
+        assert_eq!(f.prompts(), [card]);
+        let adding = Request::new("get").sensitive(true);
+        assert!(f.approver.open(&adding).unwrap().has_sensitive());
+        assert_eq!(f.prompts(), [card]);
+    }
+
+    #[test]
+    fn a_session_approves_nothing() {
+        let mut f = Fixture::in_session();
+        f.approver
+            .open(&Request::new("copy").fresh("allow a copy"))
+            .unwrap();
+        assert_eq!(f.prompts(), ["allow a copy"]);
+
+        // A file is asked about once, until what it asks for changes.
+        for (contents, asks) in [
+            ("V=stash://token\n", true),
+            ("V=stash://token\nPORT=1\n", false),
+            ("W=stash://token\n", true),
+        ] {
+            let files = f.env_file(contents);
+            f.approver
+                .open(&Request::new("run").files(&files, "give secrets"))
+                .unwrap();
+            let shown = f.prompts();
+            assert_eq!(shown.len(), usize::from(asks), "{contents}: {shown:?}");
+            assert!(
+                shown
+                    .iter()
+                    .all(|p| p.starts_with("give secrets: token from "))
+            );
+        }
+    }
+
+    #[test]
+    fn declining_with_the_vault_open_stops_the_command() {
+        let mut f = Fixture::in_session();
+        // Even though the password could be typed.
+        *f.terminal.password.borrow_mut() = Some("password".into());
+        f.prompt.decline(true);
+        let files = f.env_file("V=stash://token\n");
+        assert_eq!(
+            f.error(&Request::new("get").items(["visa"])),
+            "Touch ID was cancelled"
+        );
+        assert_eq!(
+            f.error(&Request::new("copy").fresh("allow a copy")),
+            "Touch ID was cancelled"
+        );
+        let error = f.error(&Request::new("run").files(&files, "give secrets"));
+        assert!(error.starts_with("not allowed"), "{error}");
+        assert_eq!(f.prompts().len(), 3);
+        f.prompt.decline(false);
+        let vault = f.approver.open(&Request::new("look")).unwrap();
+        assert!(!trust::is_trusted(&vault, &files[0]).unwrap());
+    }
+
+    #[test]
+    fn a_refused_sensitive_key_can_leave_the_rest() {
+        let mut f = Fixture::in_session();
+        f.prompt.decline_after(1);
+        let request = Request::new("import").fresh("allow it").sensitive(true);
+        let (vault, refused) = f.approver.open_partly(&request).unwrap();
+        assert!(!vault.has_sensitive());
+        assert_eq!(refused.unwrap().to_string(), "Touch ID was cancelled");
+        // Refusing the approval itself leaves nothing.
+        f.prompt.decline(true);
+        assert!(f.approver.open_partly(&request).is_err());
+    }
+
+    #[test]
+    fn cancelling_an_unlock_moves_on_to_the_typed_password() {
+        let mut f = Fixture::new();
+        f.prompt.decline(true);
+        assert_eq!(f.error(&Request::new("get")), "no terminal");
+        assert!(f.session.key.borrow().is_none());
+
+        *f.terminal.password.borrow_mut() = Some("password".into());
+        f.terminal.told.borrow_mut().clear();
+        f.prompt.clear();
+        let request = Request::new("copy").fresh("allow a copy").sensitive(true);
+        assert!(f.approver.open(&request).unwrap().has_sensitive());
+        assert_eq!(f.prompts(), ["unlock your vault for “copy”"]);
+        let told = f.terminal.told.borrow();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].starts_with("unlocking for “copy”, requested by "));
+    }
+
+    #[test]
+    fn without_touch_id_the_typed_password_approves() {
+        let mut f = Fixture::in_session();
+        f.prompt.not_set_up(true);
+        *f.terminal.password.borrow_mut() = Some("password".into());
+        // An approval alone doesn't leave the sensitive key behind.
+        let approval = Request::new("copy").fresh("allow a copy");
+        assert!(!f.approver.open(&approval).unwrap().has_sensitive());
+        let card = Request::new("get").items(["visa"]);
+        assert!(f.approver.open(&card).unwrap().has_sensitive());
+        let told = f.terminal.told.borrow().clone();
+        assert!(told[0].starts_with("allow a copy, requested by "));
+        assert!(told[1].starts_with("“get” uses a card, bank account, or SSH key, requested by "));
+
+        *f.terminal.password.borrow_mut() = Some("wrong".into());
+        for request in [&approval, &card] {
+            assert!(f.error(request).starts_with("wrong master password"));
+        }
+    }
+
+    #[test]
+    fn an_unlock_cut_short_brings_the_card_but_approves_nothing() {
+        let mut f = Fixture::new();
+        f.approver.session = None;
+        let long = "x".repeat(600);
+        let card = Request::new(&*long).items(["visa"]);
+        assert!(f.approver.open(&card).unwrap().has_sensitive());
+        assert_eq!(f.prompt.reasons().len(), 1);
+        assert!(f.terminal.told.borrow()[0].contains(&long), "all of it");
+        f.prompt.clear();
+
+        let files = f.env_file("V=stash://token\n");
+        for request in [
+            Request::new(&*long).fresh("allow a copy"),
+            Request::new(&*long).files(&files, "allow a copy"),
+        ] {
+            f.approver.open(&request).unwrap();
+            let shown = f.prompt.reasons();
+            assert_eq!(shown.len(), 2, "{shown:?}");
+            assert!(shown[1].starts_with("allow a copy"), "{shown:?}");
+            f.prompt.clear();
+        }
+    }
+
+    #[test]
+    fn sessions_pause_while_ai_agents_run() {
+        let mut f = Fixture::in_session();
+        f.session.agents.borrow_mut().push("robot".into());
+        let vault = f.approver.open(&Request::new("ls")).unwrap();
+        assert_eq!(
+            f.prompts(),
+            ["unlock your vault for “ls (sessions pause while robot runs)”"]
+        );
+        trust::set_setting(&vault, SESSIONS_WITH_AGENTS, true).unwrap();
+        f.approver.open(&Request::new("ls")).unwrap();
+        assert!(f.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_password_from_the_environment_never_prompts() {
+        let mut f = Fixture::new();
+        f.approver.password = Some(Zeroizing::new("password".into()));
+        let files = f.env_file("V=stash://visa\n");
+        let request = Request::new("all of it")
+            .items(["visa"])
+            .files(&files, "use a file")
+            .fresh("approve it");
+        assert!(f.approver.open(&request).unwrap().has_sensitive());
+        f.approver.password = Some(Zeroizing::new("wrong".into()));
+        assert!(f.error(&request).starts_with("wrong master password"));
+        assert!(f.prompts().is_empty() && f.terminal.told.borrow().is_empty());
+        assert!(f.session.key.borrow().is_none(), "no session either");
+    }
+}
