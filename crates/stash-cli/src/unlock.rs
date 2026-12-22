@@ -20,7 +20,7 @@
 //!
 //! One-off commands (the CLI) hold no vault between requests; they go
 //! through [`crate::approval`], which uses [`touch_id_unlock`] and
-//! [`approve`] here, so the same Touch ID rules apply.
+//! [`approval_keys`] here, so the same Touch ID rules apply.
 //!
 //! Where approvals come from is the [`Prompt`] seam: Touch ID in real use,
 //! [`testing::TestPrompt`] in tests. Nothing else calls the Touch ID helper
@@ -366,21 +366,33 @@ pub fn touch_id_unlock(
 
 /// A fresh approval of `reason` for an open vault: a prompt whose keys
 /// must be this vault's. With `sensitive`, it also unlocks the sensitive
-/// key. For one-off commands; a long-running process uses [`Open`].
-pub fn approve(
+/// key.
+fn approve(
     prompt: &mut impl Prompt,
     vault: &mut Vault,
     reason: &str,
     sensitive: bool,
 ) -> Result<(), Refusal> {
-    let keys = prompt.ask(vault.path(), reason)?;
-    if !vault.opened_by(&keys) {
-        return Err(Refusal::OutOfDate);
-    }
+    let keys = approval_keys(prompt, vault, reason)?;
     if sensitive {
         take_sensitive(vault, &keys)?;
     }
     Ok(())
+}
+
+/// A fresh approval of `reason`, and the keys it brought, for
+/// [`take_sensitive`]. For one-off commands, which can use an approval even
+/// if it brings no sensitive key; a long-running process uses [`Open`].
+pub fn approval_keys(
+    prompt: &mut impl Prompt,
+    vault: &Vault,
+    reason: &str,
+) -> Result<VaultKeys, Refusal> {
+    let keys = prompt.ask(vault.path(), reason)?;
+    if !vault.opened_by(&keys) {
+        return Err(Refusal::OutOfDate);
+    }
+    Ok(keys)
 }
 
 /// Why an approval brought no sensitive key.
@@ -392,7 +404,8 @@ fn no_sensitive(vault: &Vault) -> Refusal {
     }
 }
 
-fn take_sensitive(vault: &mut Vault, keys: &VaultKeys) -> Result<(), Refusal> {
+/// Unlock the sensitive key with the keys a prompt brought.
+pub fn take_sensitive(vault: &mut Vault, keys: &VaultKeys) -> Result<(), Refusal> {
     let key = match &keys.sensitive {
         Some(key) if vault.is_current() => key,
         _ => return Err(no_sensitive(vault)),
@@ -506,6 +519,7 @@ pub mod testing {
         decline_after: Option<usize>,
         stale: bool,
         not_set_up: bool,
+        main_only: bool,
         password: Option<String>,
         reasons: Vec<String>,
     }
@@ -526,6 +540,11 @@ pub mod testing {
         /// Act as if Touch ID unlock isn't set up for the vault.
         pub fn not_set_up(&self, not_set_up: bool) {
             self.0.lock().unwrap().not_set_up = not_set_up;
+        }
+        /// Answer with the main key alone, like Touch ID data from before
+        /// the sensitive key.
+        pub fn main_only(&self, main_only: bool) {
+            self.0.lock().unwrap().main_only = main_only;
         }
         /// The vault's master password, if it isn't `pw`.
         pub fn password(&self, password: &str) {
@@ -554,7 +573,11 @@ pub mod testing {
             }
             let password = password.unwrap_or_else(|| "password".into());
             let full = Vault::open(vault, password.as_bytes())?;
-            Ok(full.keys())
+            let mut keys = full.keys();
+            if self.0.lock().unwrap().main_only {
+                keys.sensitive = None;
+            }
+            Ok(keys)
         }
 
         fn confirm(&mut self, reason: &str) -> Result<(), Refusal> {

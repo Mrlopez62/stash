@@ -4,6 +4,10 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Changed
+- **One prompt instead of two when a new request also uses a card.** In an unlocked session, `stash run` and `stash inject` with a new or changed file that asks for a card, bank account, or SSH key, `stash import` with cards or bank accounts, and `stash export --phone` asked for Touch ID (or your master password) twice in a row. Now one prompt covers both, and it starts by saying it uses a card, bank account, or SSH key. Declining it stops the command, so a declined import adds nothing.
+- **`STASH_PASSWORD` that isn't valid text is an error.** Before, stash ignored it and asked in the terminal.
+
 ## [0.20.0] - 2026-12-20
 
 This release fixes six security weaknesses: see [GHSA-g37r-wj8h-88m5](https://github.com/Mrlopez62/stash/security/advisories/GHSA-g37r-wj8h-88m5). After upgrading, run `stash lock` once, then `stash browser install` and reload the extension.

@@ -19,7 +19,8 @@
 //! - **When to take the sensitive key** (cards, bank accounts, SSH keys): a
 //!   fresh unlock brings it, a session never does.
 //!
-//! Once the vault is open, declining a prompt stops the command.
+//! Whatever the unlock didn't cover is asked for on one prompt, and
+//! declining that one stops the command.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -97,8 +98,8 @@ pub fn open(path: &Path, request: &Request) -> Result<Vault> {
 }
 
 /// [`open`], for a command that can do some of its work without the
-/// sensitive key: if only that key was refused, the vault comes back without
-/// it, along with why.
+/// sensitive key: if the request was approved but that key couldn't be
+/// unlocked, the vault comes back without it, along with why.
 pub fn open_partly(path: &Path, request: &Request) -> Result<(Vault, Option<anyhow::Error>)> {
     Approver::from_env(path)?
         .with_session()?
@@ -257,22 +258,62 @@ impl<P: Prompt> Approver<P> {
     }
 
     fn open_partly(&mut self, request: &Request) -> Result<(Vault, Option<anyhow::Error>)> {
-        let (mut vault, mut approved) = self.unlock(&request.purpose)?;
-        if let Some(wording) = &request.fresh
-            && !approved
-        {
-            self.approve(&mut vault, wording)?;
-            approved = true;
+        let purpose = &request.purpose;
+        let (mut vault, approved) = self.unlock(purpose)?;
+        let mut new_files = Vec::new();
+        if let Some((files, _)) = &request.files {
+            for file in *files {
+                if !trust::is_trusted(&vault, file)? {
+                    new_files.push(file);
+                }
+            }
         }
-        if let Some((files, action)) = &request.files {
-            self.trust(&mut vault, files, action, approved)?;
+        // What the unlock didn't approve, in its own words.
+        let approval = match (&request.fresh, &request.files) {
+            _ if approved => None,
+            (Some(wording), _) => Some(wording.clone()),
+            (None, Some((_, action))) if !new_files.is_empty() => {
+                let described: Vec<String> = new_files.iter().map(|f| f.describe()).collect();
+                Some(format!("{action}: {}", described.join("; ")))
+            }
+            _ => None,
+        };
+        let sensitive = vault.is_current()
+            && !vault.has_sensitive()
+            && (request.sensitive || needs_sensitive(&vault, request.items.iter().copied())?);
+
+        const KIND: &str = "a card, bank account, or SSH key";
+        let refused = match (approval, sensitive) {
+            (None, false) => None,
+            // Nothing to approve but the key itself.
+            (None, true) => {
+                let reason = format!("use {KIND} for “{purpose}”");
+                let typed = format!("“{purpose}” uses {KIND}");
+                match self.approve(&mut vault, &reason, &typed, true) {
+                    Ok(refused) => refused,
+                    Err(e) => Some(e),
+                }
+            }
+            (Some(wording), sensitive) => {
+                // One prompt for both. Like the unlock's, the purpose names
+                // everything that's approved. The key comes first, so that's
+                // never the part a long prompt leaves out.
+                let wording = if sensitive {
+                    format!("use {KIND} to {purpose}")
+                } else {
+                    wording
+                };
+                let answer = self.approve(&mut vault, &wording, &wording, sensitive);
+                if new_files.is_empty() {
+                    answer?
+                } else {
+                    answer.context("not allowed (approve it once with Touch ID or your master password, or run `stash trust <file>`)")?
+                }
+            }
+        };
+        for file in new_files {
+            trust::remember(&vault, file)?;
         }
-        let refused =
-            if request.sensitive || needs_sensitive(&vault, request.items.iter().copied())? {
-                self.take_sensitive(&mut vault, &request.purpose).err()
-            } else {
-                None
-            };
         Ok((vault, refused))
     }
 
@@ -350,94 +391,51 @@ impl<P: Prompt> Approver<P> {
     }
 
     /// A fresh approval: Touch ID or the master password, never a session.
-    /// `wording` is shown on the prompt.
-    fn approve(&mut self, vault: &mut Vault, wording: &str) -> Result<()> {
-        if self.password.is_some() {
-            return Ok(());
+    /// `reason` is shown on the prompt, and `typed` in the terminal if the
+    /// password is typed instead. Declining the prompt is an error.
+    ///
+    /// With `sensitive`, it also unlocks the sensitive key for this command.
+    /// If the request was approved but that key couldn't be unlocked, this
+    /// returns why.
+    fn approve(
+        &mut self,
+        vault: &mut Vault,
+        reason: &str,
+        typed: &str,
+        sensitive: bool,
+    ) -> Result<Option<anyhow::Error>> {
+        let (shown, _) = self.dialog(&requested(reason));
+        let (approved, why) = match unlock::approval_keys(&mut self.prompt, vault, &shown) {
+            Ok(_) if !sensitive => return Ok(None),
+            Ok(keys) => match unlock::take_sensitive(vault, &keys) {
+                Ok(()) => return Ok(None),
+                Err(why) => (true, why),
+            },
+            Err(Refusal::Declined) => bail!("Touch ID was cancelled"),
+            Err(why) => (false, why),
+        };
+        // Say why the password is needed, unless Touch ID simply isn't set up.
+        if why != Refusal::NotSetUp {
+            eprintln!("stash: {}", words(&why));
         }
-        let wording = requested(wording);
-        if self.ask(vault, &wording, false)? {
-            return Ok(());
+        match self.type_password(vault, typed, sensitive) {
+            Ok(()) => Ok(None),
+            Err(e) if approved => Ok(Some(e)),
+            Err(e) => Err(e),
         }
-        self.terminal.tell(&wording);
+    }
+
+    /// Check a typed master password against the open vault, keeping the
+    /// sensitive key it unwraps only if this command needs it.
+    fn type_password(&mut self, vault: &mut Vault, typed: &str, sensitive: bool) -> Result<()> {
+        self.terminal.tell(&requested(typed));
         let password = self.terminal.password()?;
-        // Checking the password unwraps the sensitive key; keep it only if
-        // this command already had it.
-        let had = vault.has_sensitive();
+        let keep = sensitive || vault.has_sensitive();
         vault.unlock_sensitive(password.as_bytes())?;
-        if !had {
+        if !keep {
             vault.lock_sensitive();
         }
         Ok(())
-    }
-
-    /// Make sure every file is approved. Files that are new or changed need a
-    /// fresh approval, which is then remembered: the unlock itself, if it
-    /// `approved` them by naming them in full, or else one that says `action`.
-    fn trust(
-        &mut self,
-        vault: &mut Vault,
-        files: &[trust::Request],
-        action: &str,
-        approved: bool,
-    ) -> Result<()> {
-        let mut new = Vec::new();
-        for file in files {
-            if !trust::is_trusted(vault, file)? {
-                new.push(file);
-            }
-        }
-        if new.is_empty() {
-            return Ok(());
-        }
-        if !approved {
-            let described: Vec<String> = new.iter().map(|r| r.describe()).collect();
-            self.approve(vault, &format!("{action}: {}", described.join("; ")))
-                .context("not allowed (approve it once with Touch ID or your master password, or run `stash trust <file>`)")?;
-        }
-        for file in new {
-            trust::remember(vault, file)?;
-        }
-        Ok(())
-    }
-
-    /// Unlock the sensitive key for this command: a fresh Touch ID (naming
-    /// the request), or the master password. Never from a session.
-    fn take_sensitive(&mut self, vault: &mut Vault, purpose: &str) -> Result<()> {
-        if vault.has_sensitive() || !vault.is_current() {
-            return Ok(());
-        }
-        if let Some(password) = &self.password {
-            return Ok(vault.unlock_sensitive(password.as_bytes())?);
-        }
-        let reason = requested(&format!(
-            "use a card, bank account, or SSH key for “{purpose}”"
-        ));
-        if self.ask(vault, &reason, true)? {
-            return Ok(());
-        }
-        self.terminal.tell(&requested(&format!(
-            "“{purpose}” uses a card, bank account, or SSH key"
-        )));
-        let password = self.terminal.password()?;
-        Ok(vault.unlock_sensitive(password.as_bytes())?)
-    }
-
-    /// Ask Touch ID to approve `reason` for an open vault. `false` means "ask
-    /// for the master password instead"; declining is an error.
-    fn ask(&mut self, vault: &mut Vault, reason: &str, sensitive: bool) -> Result<bool> {
-        let (shown, _) = self.dialog(reason);
-        match unlock::approve(&mut self.prompt, vault, &shown, sensitive) {
-            Ok(()) => Ok(true),
-            Err(Refusal::Declined) => bail!("Touch ID was cancelled"),
-            Err(why) => {
-                // Say why, unless it simply isn't set up.
-                if why != Refusal::NotSetUp {
-                    eprintln!("stash: {}", words(&why));
-                }
-                Ok(false)
-            }
-        }
     }
 
     /// A request's wording for the Touch ID dialog, and whether that's all of
@@ -694,14 +692,74 @@ mod tests {
     #[test]
     fn a_refused_sensitive_key_can_leave_the_rest() {
         let mut f = Fixture::in_session();
-        f.prompt.decline_after(1);
+        f.prompt.main_only(true);
         let request = Request::new("import").fresh("allow it").sensitive(true);
         let (vault, refused) = f.approver.open_partly(&request).unwrap();
         assert!(!vault.has_sensitive());
-        assert_eq!(refused.unwrap().to_string(), "Touch ID was cancelled");
-        // Refusing the approval itself leaves nothing.
+        assert_eq!(refused.unwrap().to_string(), "no terminal");
+        assert_eq!(f.error(&request), "no terminal");
+        // The password can still unlock it.
+        *f.terminal.password.borrow_mut() = Some("password".into());
+        let (vault, refused) = f.approver.open_partly(&request).unwrap();
+        assert!(vault.has_sensitive() && refused.is_none());
+
+        // Without an approval there's nothing: declined, or keys that aren't
+        // this vault's and no password.
+        *f.terminal.password.borrow_mut() = None;
+        f.prompt.main_only(false);
+        f.prompt.stale(true);
+        assert!(f.approver.open_partly(&request).is_err());
         f.prompt.decline(true);
         assert!(f.approver.open_partly(&request).is_err());
+    }
+
+    #[test]
+    fn an_approval_and_the_sensitive_key_take_one_prompt() {
+        let mut f = Fixture::in_session();
+        let files = f.env_file("V=stash://visa\n");
+        let both = "use a card, bank account, or SSH key to do it";
+        let copy = Request::new("do it").fresh("allow a copy").sensitive(true);
+        let run = Request::new("do it")
+            .items(["visa"])
+            .files(&files, "give secrets");
+
+        // Declined, it leaves nothing behind.
+        f.prompt.decline(true);
+        assert!(f.error(&run).starts_with("not allowed"));
+        assert_eq!(f.prompts(), [both]);
+        f.prompt.decline(false);
+
+        for request in [&copy, &run] {
+            assert!(f.approver.open(request).unwrap().has_sensitive());
+            assert_eq!(f.prompts(), [both]);
+        }
+        // The file was remembered, so only its card is left to ask for.
+        assert!(f.approver.open(&run).unwrap().has_sensitive());
+        assert_eq!(
+            f.prompts(),
+            ["use a card, bank account, or SSH key for “do it”"]
+        );
+
+        // The typed password is asked for once too.
+        f.prompt.not_set_up(true);
+        *f.terminal.password.borrow_mut() = Some("password".into());
+        assert!(f.approver.open(&copy).unwrap().has_sensitive());
+        let told = f.terminal.told.borrow();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].starts_with(&format!("{both}, requested by ")));
+    }
+
+    #[test]
+    fn a_long_prompt_for_both_still_says_it_uses_a_card() {
+        let mut f = Fixture::in_session();
+        let long = "x".repeat(600);
+        let request = Request::new(&*long).fresh("allow it").sensitive(true);
+        f.approver.open(&request).unwrap();
+        let shown = f.prompt.reasons();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(shown[0].starts_with("use a card, bank account, or SSH key to xxx"));
+        assert!(shown[0].contains("the full request is in the terminal"));
+        assert!(f.terminal.told.borrow()[0].contains(&long), "all of it");
     }
 
     #[test]

@@ -94,8 +94,9 @@ pub fn import(opts: Options, path: &Path) -> Result<()> {
     let request = Request::new(purpose)
         .fresh(wording)
         .sensitive(found.entries.iter().any(|e| e.item.kind.is_sensitive()));
-    // Cards and bank accounts need the sensitive key. If that's declined,
-    // import the rest and say what was left out.
+    // Cards and bank accounts need the sensitive key. If the import was
+    // approved but that key couldn't be unlocked, import the rest and say
+    // what was left out.
     let (mut vault, refused) = approval::open_partly(path, &request)?;
     let mut held_back = 0;
     if let Some(e) = refused {
