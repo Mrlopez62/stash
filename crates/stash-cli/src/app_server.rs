@@ -1316,7 +1316,7 @@ mod tests {
         assert_eq!(
             f.prompt.reasons(),
             [
-                "edit k, replacing its main value without keeping the old one, in the stash app",
+                "edit k, replacing its current value without keeping it, in the stash app",
                 "replace the key your commands get from k, and keep the old one, in the stash app",
                 "edit k, correcting its new key and still keeping the old one, in the stash app",
                 "put the old key back in k, which is still unsafe if it leaked, in the stash app",
@@ -1415,7 +1415,7 @@ mod tests {
             f.prompt.reasons(),
             [
                 "rename k to k2, freeing the old name for another key, in the stash app",
-                "edit k2, replacing its main value without keeping the old one, and rename it to k3, freeing the old name for another key, in the stash app",
+                "edit k2, replacing its current value without keeping it, and rename it to k3, freeing the old name for another key, in the stash app",
                 "turn k3 into a login, whose password can then change without asking, in the stash app",
             ]
         );

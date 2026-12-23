@@ -81,8 +81,9 @@ The iPhone app doesn't change, since secrets never go to the phone.
 | Rotate | Once | replace the key your commands get from github/token, and keep the old one |
 | Rotate, piped in | Once | replace the key your commands get from github/token with one from another program, not typed by you, and keep the old one |
 | Undo | Once | put the old key back in github/token, which is still unsafe if it leaked |
-| `stash edit` or the app's editor, on a secret's value | Once | edit github/token, replacing its main value without keeping the old one |
+| `stash edit` or the app's editor, on a secret's value | Once | edit github/token, replacing its current value without keeping it |
 | `stash add --force`, on a secret | Once | add github/token, replacing any item already there without keeping it |
+| `stash ssh generate` or `import` with `--force`, on a secret | Once | add SSH key github/token, replacing any item already there without keeping it |
 | `stash edit` or the app's editor, during an unfinished rotation | Once | edit github/token, correcting its new key and still keeping the old one |
 | `stash rm`, or Delete in the app, on a secret | Once | delete github/token, which can't be undone |
 | `stash edit --username`, `--url`, or `--otp`, on a secret | Once | turn github/token into a login, whose password can then change without asking |
@@ -91,6 +92,7 @@ The iPhone app doesn't change, since secrets never go to the phone.
 
 - **Deleting, renaming, and becoming a login ask because** each would otherwise let the key be replaced in two steps without asking.
 - **An approval is a fresh Touch ID,** or the master password if Touch ID doesn't work. A session isn't enough. Cancelling Touch ID in an unlocked session stops the command.
+- **`--force` replaces only what was approved.** What's under the name is checked again as the new item is stored, so a secret added while the command waits for its value isn't replaced.
 - **What can't be done is refused first,** in an unlocked session, so nobody approves something that then fails.
 - **At most one prompt per command.** If the vault is locked, the unlock's prompt carries this wording and approves both.
 - **`edit` and `add --force` are included** because they'd otherwise be a way around the rule. They only ask for secrets. They stay a plain overwrite: if they kept the old value, fixing a typo would push out the real old key. Their help points to `stash rotate`.
@@ -135,7 +137,7 @@ New standard fields, for secrets only:
 - **Fields, not a new part of the item.** An older stash keeps fields it doesn't know when it edits an item, but drops item properties it doesn't know. That could silently lose the old key. This also needs no new vault format. An older stash doesn't delete the old key after 3 days; a newer one does at its next unlock.
 - **The secret's value stays first,** because a secret's first field is its value. References like `stash://github/token` give the new value from the next run.
 - **`#username` must skip rotation's fields.** That lookup falls back to an item's first text field, so without this, `stash://github/token#username` would return a date instead of an error.
-- **Only a rotation changes its fields,** apart from `key page`. Ordinary edits to them are refused, and the app's editor leaves them out.
+- **Only a rotation changes its fields,** apart from `key page`. Ordinary edits to them are refused, imports leave them out, and the app's editor doesn't show them. If a secret already has one from an older stash, its next rotation adds “(earlier)” to that field's name.
 - **A secret can't become a login** while it holds an old key.
 
 ## Changes to the code
@@ -159,8 +161,8 @@ New standard fields, for secrets only:
 - **The 3 days follow the Mac's clock.** Moving it forward deletes a confirmed old key early. It never affects an unfinished rotation.
 - **Logins aren't covered.** Changing a login's password takes no approval, even if a command uses it through a `stash://` reference.
 - **Confirming takes only an unlock.** Something using your open session could confirm falsely, starting the 3 days.
-- **The vault stays unlocked while you fetch the new key,** as it does while `stash edit` waits for a value, but probably for longer. If the vault's keys are replaced meanwhile, saving fails and nothing changes.
-- **A key page could be a phishing link** if someone else wrote the item, such as in an import. Only `https` addresses are allowed, and the full address is shown before you open it.
+- **The vault stays unlocked while you fetch the new key,** as it does while `stash edit` waits for a value, but probably for longer. The Mac app holds off its idle lock for up to half an hour while the Replace Key sheet is open, then locks as usual, which closes the sheet. If the vault's keys are replaced meanwhile, saving fails and nothing changes.
+- **A key page could be a phishing link** if someone else wrote the item, such as in an import. Only `https` addresses are allowed, imports leave others out, and the full address is shown before you open it.
 
 ## Build phases
 

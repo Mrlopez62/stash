@@ -4,7 +4,7 @@
 use serde::Serialize;
 
 use crate::field::label_key;
-use crate::item::{Field, Item, KEY_PAGE, Kind, REPLACED_ON, Summary};
+use crate::item::{Field, Item, Kind, REPLACED_ON, Summary};
 use crate::rotation::{self, Rotation};
 
 /// One item, for an app to show. A hidden field has no `value`; the app
@@ -73,7 +73,7 @@ impl RotationView {
             state,
             replaced_on: value(REPLACED_ON),
             delete_at,
-            key_page: value(KEY_PAGE),
+            key_page: item.key_page().map(str::to_owned),
             asks: item.rotatable_fields().map(|f| f.label.clone()).collect(),
             keeps: item
                 .fields

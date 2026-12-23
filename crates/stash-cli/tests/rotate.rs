@@ -1,13 +1,20 @@
-//! End-to-end tests for `stash rotate` with the new key piped in. What it
-//! asks for approval is in `approval.rs`.
+//! End-to-end tests for `stash rotate`, with the new key piped in or typed.
+//! What it asks for approval is in `approval.rs`.
+
+mod terminal;
 
 use assert_cmd::Command;
+use assert_cmd::cargo::cargo_bin;
 use predicates::prelude::*;
 use predicates::str::contains;
 use tempfile::TempDir;
 
 fn stash(dir: &TempDir) -> Command {
-    let mut cmd = Command::cargo_bin("stash").unwrap();
+    Command::from_std(command(dir))
+}
+
+fn command(dir: &TempDir) -> std::process::Command {
+    let mut cmd = std::process::Command::new(cargo_bin("stash"));
     // A fixed agent list, so AI agents running on this machine don't pause sessions.
     cmd.env("STASH_AI_AGENTS", "stash-test-agent")
         .env("STASH_VAULT", dir.path().join("vault.db"))
@@ -119,4 +126,88 @@ fn bad_input_changes_nothing_and_is_never_repeated() {
     refused(&dir, &["rotate", "--undo"], "", "NAME");
     assert_eq!(ok(&dir, &["get", "aws"], ""), "old-secret");
     assert_eq!(ok(&dir, &["rotate"], ""), "");
+}
+
+/// Run it in a terminal, answering each prompt, and return what it showed.
+fn typed(dir: &TempDir, args: &[&str], answers: &[(&str, &str)]) -> String {
+    let mut cmd = command(dir);
+    cmd.args(args);
+    let mut steps: Vec<_> = answers
+        .iter()
+        .map(|&(prompt, answer)| terminal::Step {
+            prompt,
+            hidden: prompt.starts_with("New value"),
+            answer: Box::new(|| answer.to_owned()),
+        })
+        .collect();
+    let (shown, status) = terminal::run(cmd, &mut steps);
+    assert!(status.success(), "{shown}");
+    assert!(!shown.contains("-secret"), "{shown}");
+    shown
+}
+
+#[test]
+fn typing_a_new_key_goes_step_by_step() {
+    let dir = init();
+    let set = [
+        "--set",
+        "team=core",
+        "--set",
+        "key page=https://example.com/keys",
+    ];
+    ok(&dir, &[&["edit", "aws"][..], &set].concat(), "");
+    let shown = typed(
+        &dir,
+        &["rotate", "aws"],
+        &[
+            ("New value for aws", "new-secret"),
+            ("New access key id [AKIAOLD] (Enter to keep)", "AKIANEW"),
+            ("New team [core] (Enter to keep)", ""),
+            ("Is the old key revoked? [y/N]", ""),
+        ],
+    );
+    // In this order: revoking comes before anything is asked for.
+    let mut rest = shown.as_str();
+    for part in [
+        "If this key leaked, revoke it now",
+        "https://example.com/keys",
+        "stash get aws --copy",
+        "The audit log has no uses of it",
+        "grep -rnF 'stash://aws'",
+        "New value for aws",
+        "Replaced the key in aws",
+        "Is the old key revoked?",
+        "stash rotate aws --revoked",
+    ] {
+        let at = rest
+            .find(part)
+            .unwrap_or_else(|| panic!("no `{part}`: {shown}"));
+        rest = &rest[at..];
+    }
+    // Nothing claims it's done.
+    assert!(!shown.contains("Finished") && !shown.contains("rotated"));
+    for (reference, value) in [
+        ("aws", "new-secret"),
+        ("aws#access-key-id", "AKIANEW"),
+        ("aws#team", "core"),
+        ("aws#access-key-id-before-rotation", "AKIAOLD"),
+    ] {
+        assert_eq!(ok(&dir, &["get", reference], ""), value);
+    }
+    refused(&dir, &["get", "aws#team-before-rotation"], "", "team");
+    assert!(ok(&dir, &["rotate"], "").starts_with("aws  replaced 20"));
+}
+
+#[test]
+fn saying_its_revoked_finishes_it_at_once() {
+    let dir = init();
+    let answers = [
+        ("New value for aws", "new-secret"),
+        ("New access key id", ""),
+        ("Is the old key revoked?", "Yes"),
+    ];
+    let shown = typed(&dir, &["rotate", "aws"], &answers);
+    assert!(shown.contains("deletes the old key in 3 days"), "{shown}");
+    assert_eq!(ok(&dir, &["rotate"], ""), "");
+    refused(&dir, &["rotate", "aws", "--undo"], "", "already confirmed");
 }

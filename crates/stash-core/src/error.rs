@@ -69,6 +69,10 @@ pub enum Error {
         "`{0}` has an unfinished rotation, and its old key may still work. First confirm it's revoked (`stash rotate {0} --revoked`) or put it back (`stash rotate {0} --undo`)"
     )]
     UnfinishedRotation(String),
+    #[error(
+        "`{0}` became a secret in the meantime, so nothing was changed. Run this again to approve replacing it"
+    )]
+    BecameSecret(String),
     #[error("invalid secret name `{0}`: {1}")]
     InvalidName(String, &'static str),
     #[error("a vault already exists at {0}")]

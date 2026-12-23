@@ -315,6 +315,32 @@ final class AppModel: ObservableObject {
         return true
     }
 
+    /// The editor, an import, or the key sheet is over the vault.
+    var sheetOpen: Bool { editor != nil || importFile != nil || replacing != nil }
+
+    /// While you fetch a new key at its provider: uses the vault once a
+    /// minute, so it doesn't lock under the open sheet, for half an hour at
+    /// most. After that it locks when idle as usual, and this closes the
+    /// sheet then, rather than when you save what you typed. Runs until it's
+    /// cancelled.
+    func keepUnlocked(for name: String, every wait: Duration = .seconds(60), times: Int = 30) async {
+        var left = times
+        while (try? await Task.sleep(for: wait)) != nil, screen == .unlocked, let backend {
+            do {
+                if left > 0 {
+                    left -= 1
+                    _ = try await backend.item(name)
+                } else if try await backend.status().locked {
+                    becameLocked()
+                }
+            } catch let e as BackendError where e.isLocked {
+                becameLocked()
+            } catch {
+                // Not worth interrupting for: saving says what's wrong.
+            }
+        }
+    }
+
     // MARK: - Items
 
     func reload() async {
@@ -332,7 +358,7 @@ final class AppModel: ObservableObject {
     /// the browser or a terminal. Not while something is open or running, or
     /// an error is showing: this would close or clear it.
     func cameBack() async {
-        guard screen == .unlocked, !busy, editor == nil, importFile == nil, passwordPrompt == nil, error == nil else { return }
+        guard screen == .unlocked, !busy, !sheetOpen, passwordPrompt == nil, error == nil else { return }
         await reload()
     }
 

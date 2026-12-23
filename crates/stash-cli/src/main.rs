@@ -26,6 +26,7 @@ mod trust;
 mod ui;
 mod unlock;
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -36,7 +37,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use stash_core::reference;
 use stash_core::rotation::Rotation;
-use stash_core::{KdfParams, Kind, Vault};
+use stash_core::{KdfParams, Kind, Replace, Vault};
 use zeroize::Zeroizing;
 
 use crate::approval::{Request, SESSIONS_WITH_AGENTS, Terminal, Tty};
@@ -504,31 +505,28 @@ fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             stash_core::validate_name(&name)?;
             // Replacing a secret changes the key your commands use.
-            let wording = rotate_cmd::overwrite_wording(&name);
-            let purpose = if force {
-                wording.clone()
-            } else {
-                format!("add {name}")
-            };
+            let add = format!("add {name}");
+            let wording = rotate_cmd::overwrite_wording(&add);
+            let purpose = if force { wording.clone() } else { add };
+            // Settled before the prompt, since what's there can change while
+            // this waits for the new value.
+            let replace = Cell::new(Replace::Nothing);
             let request = Request::new(purpose).sensitive(card || bank).look(|vault| {
-                if !force || !vault.contains(&name)? {
-                    return Ok(None);
+                if force {
+                    replace.set(rotate_cmd::overwrites(vault, &name)?);
                 }
-                if vault.rotation(&name)? == Rotation::Unfinished {
-                    return Err(stash_core::Error::UnfinishedRotation(name.clone()).into());
-                }
-                let secret = vault.kind(&name)? == Kind::Secret;
-                Ok(secret.then(|| wording.clone()))
+                Ok((replace.get() == Replace::Anything).then(|| wording.clone()))
             });
             let mut vault = approval::open(&path, &request)?;
+            let replace = replace.get();
             if login {
-                items::add_login(&mut vault, &name, &fields, force)?;
+                items::add_login(&mut vault, &name, &fields, replace)?;
             } else if card {
-                items::add_card(&mut vault, &name, &payment, force)?;
+                items::add_card(&mut vault, &name, &payment, replace)?;
             } else if bank {
-                items::add_bank(&mut vault, &name, &payment, force)?;
+                items::add_bank(&mut vault, &name, &payment, replace)?;
             } else if note {
-                items::add_note(&mut vault, &name, force)?;
+                items::add_note(&mut vault, &name, replace)?;
             } else {
                 if fields.username.is_some()
                     || fields.url.is_some()
@@ -541,7 +539,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     bail!("{name} already exists (use --force to overwrite)");
                 }
                 let value = read_value(&name)?;
-                vault.add(&name, &value, force)?;
+                vault.add(&name, &value, replace)?;
                 eprintln!("Saved {name}");
             }
         }
@@ -852,13 +850,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     force,
                 } => {
                     stash_core::validate_name(&name)?;
-                    let request = Request::new(format!("add SSH key {name}")).sensitive(true);
+                    let request = ssh_cmd::adding(format!("add SSH key {name}"), &name, force);
                     let mut vault = approval::open(&path, &request)?;
                     ssh_cmd::generate(&mut vault, &name, comment.as_deref(), force)?;
                 }
                 SshAction::Import { name, file, force } => {
                     stash_core::validate_name(&name)?;
-                    let request = Request::new(format!("import SSH key {name}")).sensitive(true);
+                    let request = ssh_cmd::adding(format!("import SSH key {name}"), &name, force);
                     let mut vault = approval::open(&path, &request)?;
                     ssh_cmd::import(&mut vault, &name, &file, force)?;
                 }

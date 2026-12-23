@@ -64,12 +64,12 @@ fn views() -> Value {
         json!({"kind": "note", "fields": [], "notes": "the password is on the router"}),
     );
     v.add("api/token", b"tok_live_123", false).unwrap();
-    v.add("api/rotated", b"old_live_123", false).unwrap();
+    v.add("api/rotating", b"old_live_123", false).unwrap();
     let rotate = json!({"changes": [
         {"op": "set", "label": "key page", "value": "https://example.com/keys"},
         {"op": "rotate", "value": "new_live_123"},
     ]});
-    v.edit("api/rotated", &serde_json::from_value(rotate).unwrap())
+    v.edit("api/rotating", &serde_json::from_value(rotate).unwrap())
         .unwrap();
     v.add("api/blob", &[0xff, 0xfe, 0x00], false).unwrap();
     let key = include_str!("data/ed25519");

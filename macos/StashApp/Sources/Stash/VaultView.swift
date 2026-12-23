@@ -54,7 +54,7 @@ struct VaultView: View {
         .animation(.easeOut(duration: 0.18), value: model.detail?.name)
         // The password prompt sits over whatever is in front: the vault, or
         // the editor or import sheet.
-        .passwordPromptSheet(model, inFront: model.importFile == nil && model.editor == nil && model.replacing == nil)
+        .passwordPromptSheet(model, inFront: !model.sheetOpen)
         .sheet(item: $model.replacing) { ReplaceKeyView($0).passwordPromptSheet(model) }
         .sheet(item: $model.importFile) { ImportView(file: $0).passwordPromptSheet(model) }
         .sheet(item: $model.editor) { target in
@@ -69,7 +69,7 @@ struct VaultView: View {
         }
         // The sheets show their own failures.
         .overlay(alignment: .bottom) {
-            if let error = model.error, model.editor == nil, model.importFile == nil, model.replacing == nil {
+            if let error = model.error, !model.sheetOpen {
                 ErrorBanner(text: error) { model.error = nil }
                     .padding(.bottom, model.toast == nil ? 24 : 72)
                     .padding(.horizontal, 24)

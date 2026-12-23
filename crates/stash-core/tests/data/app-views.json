@@ -44,7 +44,7 @@
       ],
       "has_notes": false,
       "kind": "secret",
-      "name": "api/rotated",
+      "name": "api/rotating",
       "password_history": [],
       "rotation": {
         "asks": [],
@@ -248,7 +248,7 @@
     {
       "has_otp": false,
       "kind": "secret",
-      "name": "api/rotated",
+      "name": "api/rotating",
       "subtitle": null,
       "unfinished_rotation": "2023-11-14",
       "updated": 1700000000,

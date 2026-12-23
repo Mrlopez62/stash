@@ -37,8 +37,10 @@ final class ScriptedBackend: VaultBackend {
         }
     }
 
+    /// The backend locked itself, which only a request finds out.
+    var idleLocked = false
     func status() async throws -> VaultStatus {
-        .init(version: "test", vaultPath: "/tmp/vault.db", vaultExists: true, locked: false,
+        .init(version: "test", vaultPath: "/tmp/vault.db", vaultExists: true, locked: idleLocked,
               touchIdAvailable: false, touchIdEnabled: false, needsUpgrade: false,
               minPasswordLength: 8)
     }
@@ -192,13 +194,56 @@ struct CallPathTests {
     }
 
     @Test func lockingClosesTheKeySheet() async {
-        await model.reload()
-        model.replacing = KeyReplacement(ItemDetail(
-            name: "k", kind: .secret, subtitle: nil, card: nil, fields: [], hasNotes: false, binary: false,
-            rotation: RotationInfo(), created: 0, updated: 0))
+        await openKeySheet()
         #expect(model.replacing != nil)
         await model.lock()
         #expect(model.replacing == nil)
+    }
+
+    private func openKeySheet() async {
+        await model.reload()
+        model.screen = .unlocked
+        model.replacing = KeyReplacement(ItemDetail(
+            name: "k", kind: .secret, subtitle: nil, card: nil, fields: [], hasNotes: false, binary: false,
+            rotation: RotationInfo(), created: 0, updated: 0))
+    }
+
+    @Test func comingBackLeavesTheKeySheetAlone() async {
+        await openKeySheet()
+        let sent = backend.sent
+        await model.cameBack()
+        #expect(backend.sent == sent && model.replacing != nil)
+    }
+
+    @Test func theVaultStaysUnlockedForAWhileUnderTheKeySheet() async {
+        await openKeySheet()
+        let sent = backend.sent.count
+        let keeping = Task { await model.keepUnlocked(for: "k", every: .milliseconds(1), times: 3) }
+        for _ in 0..<500 where backend.sent.count < sent + 3 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        // Then it only looks, which doesn't hold off the idle lock.
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(backend.sent.dropFirst(sent) == ["item", "item", "item"])
+        #expect(model.replacing != nil && model.screen == .unlocked)
+        backend.idleLocked = true
+        await keeping.value
+        #expect(model.replacing == nil && model.screen == .locked)
+    }
+
+    @Test func aLockIsNoticedUnderTheKeySheet() async {
+        await openKeySheet()
+        backend.script["item"] = [ScriptedBackend.locked]
+        await model.keepUnlocked(for: "k", every: .milliseconds(1))
+        #expect(model.replacing == nil && model.screen == .locked)
+    }
+
+    @Test func closingTheKeySheetStopsKeepingItUnlocked() async {
+        await openKeySheet()
+        let keeping = Task { await model.keepUnlocked(for: "k", every: .seconds(60)) }
+        keeping.cancel()
+        await keeping.value
+        #expect(model.screen == .unlocked)
     }
 
     @Test func deletingAsksForThePasswordWhereTouchIDCant() async {

@@ -142,6 +142,8 @@ struct ReplaceKeyView: View {
             model.error = nil
             uses = await model.keyUses(draft.name)
         }
+        // Once the new key is saved, there's nothing to lose by locking.
+        .task(id: draft.replaced) { await model.keepUnlocked(for: draft.name, times: draft.replaced ? 0 : 30) }
     }
 
     // MARK: Steps

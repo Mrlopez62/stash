@@ -273,6 +273,26 @@ impl VaultKeys {
     }
 }
 
+/// What storing an item may replace, if there's one with its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Replace {
+    Nothing,
+    /// Anything but a secret: replacing one changes a key that commands
+    /// use, and nobody approved that.
+    NotSecrets,
+    Anything,
+}
+
+impl From<bool> for Replace {
+    fn from(anything: bool) -> Self {
+        if anything {
+            Self::Anything
+        } else {
+            Self::Nothing
+        }
+    }
+}
+
 impl Vault {
     /// Create a new, empty vault at `path`, protected by `password`.
     ///
@@ -563,27 +583,27 @@ impl Vault {
     }
 
     /// Store a single-value secret. Fails with [`Error::AlreadyExists`]
-    /// unless `overwrite` is set.
-    pub fn add(&mut self, name: &str, value: &[u8], overwrite: bool) -> Result<()> {
+    /// unless `replace` allows it.
+    pub fn add(&mut self, name: &str, value: &[u8], replace: impl Into<Replace>) -> Result<()> {
         validate_name(name)?;
         if !self.is_current() {
             return Err(self.upgrade_error());
         }
         let row = SealedRow::seal(&self.keys, name, &encode_secret(name, value), None)?;
-        self.write(name, &row, overwrite)
+        self.write(name, &row, replace.into())
     }
 
     /// Store an item. A plain secret (one value, no notes) uses the secret
     /// encoding; everything else the structured one. Cards, bank accounts,
     /// and SSH keys need the sensitive key ([`Error::SensitiveLocked`]
     /// otherwise). `updated` is set to now, and `created` too if it's 0.
-    pub fn put(&mut self, name: &str, item: &Item, overwrite: bool) -> Result<()> {
+    pub fn put(&mut self, name: &str, item: &Item, replace: impl Into<Replace>) -> Result<()> {
         validate_name(name)?;
         if !self.is_current() {
             return Err(self.upgrade_error());
         }
         let row = seal_item(&self.keys, self.sensitive.as_ref(), name, item)?;
-        self.write(name, &row, overwrite)
+        self.write(name, &row, replace.into())
     }
 
     /// Store an item a person just typed, new or (with `replace`) in place
@@ -592,16 +612,17 @@ impl Vault {
     /// value a field doesn't allow, a 2FA secret too short to be real, or a
     /// secret with no value are refused. Then as [`Vault::put`], except that
     /// a login replacing a login carries on its password history.
-    pub fn add_item(&mut self, name: &str, item: &Item, replace: bool) -> Result<()> {
+    pub fn add_item(&mut self, name: &str, item: &Item, replace: impl Into<Replace>) -> Result<()> {
+        let replace = replace.into();
         let mut item = item.clone();
         new_item::check(&mut item)?;
-        if !replace || item.kind != Kind::Login || !self.is_current() {
+        if replace == Replace::Nothing || item.kind != Kind::Login || !self.is_current() {
             return self.put(name, &item, replace);
         }
         // Read and written in one transaction, as in `edit`.
         let sensitive = self.sensitive.as_ref();
         let tx = begin_write(&mut self.conn, &self.keys, sensitive)?;
-        check_no_unfinished_rotation(&tx, &self.keys, name)?;
+        check_can_replace(&tx, &self.keys, name, replace)?;
         if let Some(Stored::Structured(old)) = read_stored(&tx, &self.keys, sensitive, name, false)?
         {
             item.continue_history(old, unix_now());
@@ -686,12 +707,9 @@ impl Vault {
         Ok(due.len())
     }
 
-    fn write(&mut self, name: &str, sealed: &SealedRow, overwrite: bool) -> Result<()> {
+    fn write(&mut self, name: &str, sealed: &SealedRow, replace: Replace) -> Result<()> {
         let tx = begin_write(&mut self.conn, &self.keys, self.sensitive.as_ref())?;
-        if !overwrite && row(&tx, &self.keys, &sealed.id)?.is_some() {
-            return Err(Error::AlreadyExists(name.to_owned()));
-        }
-        check_no_unfinished_rotation(&tx, &self.keys, name)?;
+        check_can_replace(&tx, &self.keys, name, replace)?;
         sealed.store(&tx)?;
         bump_mac(&tx, &self.keys)?;
         tx.commit()?;
@@ -742,7 +760,7 @@ impl Vault {
     pub fn kind(&self, name: &str) -> Result<Kind> {
         let stored = read_stored(&self.conn, &self.keys, None, name, false)?
             .ok_or_else(|| Error::NotFound(name.to_owned()))?;
-        Ok(stored.structured().map_or(Kind::Secret, |item| item.kind))
+        Ok(stored.kind())
     }
 
     /// `base` if no item has it, else `base-2`, `base-3`...
@@ -1066,6 +1084,21 @@ fn row(conn: &Connection, keys: &Keys, id: &[u8]) -> Result<Option<Row>> {
     Ok(conn
         .query_row(sql, params![id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?)
+}
+
+/// Storing an item under `name` replaces only what `replace` allows.
+/// Checked in the transaction that stores it, whatever was there before.
+fn check_can_replace(conn: &Connection, keys: &Keys, name: &str, replace: Replace) -> Result<()> {
+    let Some(there) = read_stored(conn, keys, None, name, false)? else {
+        return Ok(());
+    };
+    match replace {
+        Replace::Nothing => Err(Error::AlreadyExists(name.to_owned())),
+        Replace::NotSecrets if there.kind() == Kind::Secret => {
+            Err(Error::BecameSecret(name.to_owned()))
+        }
+        Replace::NotSecrets | Replace::Anything => check_no_unfinished_rotation(conn, keys, name),
+    }
 }
 
 /// Deleting or replacing an item whose old key may still work would lose
@@ -1649,6 +1682,10 @@ enum Stored {
 }
 
 impl Stored {
+    fn kind(&self) -> Kind {
+        self.structured().map_or(Kind::Secret, |item| item.kind)
+    }
+
     fn structured(&self) -> Option<&Item> {
         match self {
             Stored::Structured(item) | Stored::Redacted(item) => Some(item),

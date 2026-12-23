@@ -55,8 +55,8 @@ struct AppViewsTests {
 
     @Test func anUnfinishedRotationIsMarkedAndItsFieldsKeptApart() throws {
         let fixture = try Self.fixture()
-        #expect(fixture.list.filter { $0.unfinishedRotation != nil }.map(\.name) == ["api/rotated"])
-        let item = fixture.items.first { $0.name == "api/rotated" }!
+        #expect(fixture.list.filter { $0.unfinishedRotation != nil }.map(\.name) == ["api/rotating"])
+        let item = fixture.items.first { $0.name == "api/rotating" }!
         #expect(item.rotation?.state == .unfinished)
         #expect(item.rotation?.replacedOn == "2023-11-14")
         #expect(item.rotation?.keyPageURL?.absoluteString == "https://example.com/keys")
@@ -70,7 +70,7 @@ struct AppViewsTests {
     }
 
     @Test func editingLeavesOutWhatARotationKeeps() throws {
-        let item = try Self.fixture().items.first { $0.name == "api/rotated" }!
+        let item = try Self.fixture().items.first { $0.name == "api/rotating" }!
         var draft = ItemDraft(editing: item)
         #expect(draft.custom.map(\.label) == ["key page"])
         draft.secret.text = "typo-fixed"

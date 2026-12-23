@@ -13,7 +13,7 @@ use stash_core::field::{self, Shown};
 use stash_core::generate::{self, Rules};
 use stash_core::item::{CARD_NUMBER, ONE_TIME_PASSWORD, USERNAME, WEBSITE};
 use stash_core::otp::Totp;
-use stash_core::{Change, Edit, FieldKind, Item, Kind, Vault};
+use stash_core::{Change, Edit, FieldKind, Item, Kind, Replace, Vault};
 use zeroize::Zeroizing;
 
 use crate::{read_input, stdin_is_terminal, ui};
@@ -125,8 +125,8 @@ fn check_one_piped_secret(needs_password: bool, otp: bool) -> Result<()> {
 
 /// Checks to run before asking for any secret, so you're never made to type
 /// a password only to hit an error.
-fn check_can_add(vault: &Vault, name: &str, force: bool, structured: bool) -> Result<()> {
-    if !force && vault.contains(name)? {
+fn check_can_add(vault: &Vault, name: &str, replace: Replace, structured: bool) -> Result<()> {
+    if replace == Replace::Nothing && vault.contains(name)? {
         bail!("{name} already exists (use --force to overwrite)");
     }
     if structured && !vault.is_current() {
@@ -135,15 +135,15 @@ fn check_can_add(vault: &Vault, name: &str, force: bool, structured: bool) -> Re
     Ok(())
 }
 
-pub fn add_login(vault: &mut Vault, name: &str, login: &LoginArgs, force: bool) -> Result<()> {
-    check_can_add(vault, name, force, true)?;
+pub fn add_login(vault: &mut Vault, name: &str, login: &LoginArgs, replace: Replace) -> Result<()> {
+    check_can_add(vault, name, replace, true)?;
     check_one_piped_secret(!login.generate, login.otp)?;
     let password = new_password(login)?;
     let mut item = Item::login(login.username.as_deref(), &password, login.url.as_deref());
     if login.otp {
         item.set(ONE_TIME_PASSWORD, FieldKind::Otp, read_otp()?.as_str());
     }
-    vault.add_item(name, &item, force)?;
+    vault.add_item(name, &item, replace)?;
     eprintln!("Saved login {name}");
     Ok(())
 }
@@ -236,8 +236,8 @@ impl Secrets {
     }
 }
 
-pub fn add_card(vault: &mut Vault, name: &str, p: &PaymentArgs, force: bool) -> Result<()> {
-    check_can_add(vault, name, force, true)?;
+pub fn add_card(vault: &mut Vault, name: &str, p: &PaymentArgs, replace: Replace) -> Result<()> {
+    check_can_add(vault, name, replace, true)?;
     let mut secrets = Secrets::new()?;
     let cardholder = secrets.detail(
         p.cardholder.as_deref(),
@@ -263,7 +263,7 @@ pub fn add_card(vault: &mut Vault, name: &str, p: &PaymentArgs, force: bool) -> 
         pin: pin.as_deref().map(String::as_str),
         billing_zip: zip.as_deref(),
     })?;
-    vault.add_item(name, &card, force)?;
+    vault.add_item(name, &card, replace)?;
     eprintln!(
         "Saved card {name} ({})",
         card.subtitle().unwrap_or_default()
@@ -271,8 +271,8 @@ pub fn add_card(vault: &mut Vault, name: &str, p: &PaymentArgs, force: bool) -> 
     Ok(())
 }
 
-pub fn add_bank(vault: &mut Vault, name: &str, p: &PaymentArgs, force: bool) -> Result<()> {
-    check_can_add(vault, name, force, true)?;
+pub fn add_bank(vault: &mut Vault, name: &str, p: &PaymentArgs, replace: Replace) -> Result<()> {
+    check_can_add(vault, name, replace, true)?;
     let mut secrets = Secrets::new()?;
     let account = secrets.next(if p.iban {
         "Account number (Enter to skip): "
@@ -295,7 +295,7 @@ pub fn add_bank(vault: &mut Vault, name: &str, p: &PaymentArgs, force: bool) -> 
         swift: p.swift.as_deref(),
         pin: pin.as_deref().map(String::as_str),
     })?;
-    vault.add_item(name, &bank, force)?;
+    vault.add_item(name, &bank, replace)?;
     eprintln!(
         "Saved bank account {name} ({})",
         bank.subtitle().unwrap_or_default()
@@ -303,10 +303,10 @@ pub fn add_bank(vault: &mut Vault, name: &str, p: &PaymentArgs, force: bool) -> 
     Ok(())
 }
 
-pub fn add_note(vault: &mut Vault, name: &str, force: bool) -> Result<()> {
-    check_can_add(vault, name, force, true)?;
+pub fn add_note(vault: &mut Vault, name: &str, replace: Replace) -> Result<()> {
+    check_can_add(vault, name, replace, true)?;
     let text = read_text("Note: ")?;
-    vault.add_item(name, &Item::note(text.as_str()), force)?;
+    vault.add_item(name, &Item::note(text.as_str()), replace)?;
     eprintln!("Saved note {name}");
     Ok(())
 }
@@ -484,6 +484,11 @@ pub fn edit(vault: &mut Vault, name: &str, args: &EditArgs) -> Result<()> {
     }
     if args.clear_history {
         edit.changes.push(Change::ClearPasswordHistory);
+    }
+    // Nobody approved changing a secret, if it became one while this waited
+    // for the new values.
+    if item.kind != Kind::Secret && vault.kind(name)? == Kind::Secret {
+        return Err(stash_core::Error::BecameSecret(name.to_owned()).into());
     }
     vault.edit(name, &edit)?;
     eprintln!("Updated {name}");

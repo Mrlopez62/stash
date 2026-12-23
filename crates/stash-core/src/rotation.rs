@@ -17,7 +17,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::date;
 use crate::field::{self, label_key};
-use crate::item::{KEY_REVOKED, REPLACED_ON, VALUE_BEFORE_ROTATION};
+use crate::item::{KEY_PAGE, KEY_REVOKED, REPLACED_ON, VALUE_BEFORE_ROTATION};
 use crate::{Error, Field, FieldKind, Item, Kind, Result};
 
 /// How long a confirmed old key is kept: 3 days.
@@ -66,6 +66,17 @@ pub(crate) fn check_not_owned(item: &Item, label: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether an import can give a secret this field. If not, it's left out:
+/// one that only a rotation writes could pass off an old key as revoked.
+pub(crate) fn importable(kind: Kind, label: &str, value: &str) -> bool {
+    kind != Kind::Secret || !owns(kind, label) && allowed(label, value)
+}
+
+/// Whether a secret's field called `label` can hold `value`.
+fn allowed(label: &str, value: &str) -> bool {
+    field::standard(Kind::Secret, label).is_none_or(|f| f.allows(value))
+}
+
 fn invalid(why: impl Into<String>) -> Error {
     Error::InvalidItem(why.into())
 }
@@ -81,6 +92,13 @@ impl Item {
                 delete_at: date::parse_utc(&f.value).map(|at| at.saturating_add(KEEP_REVOKED)),
             },
         }
+    }
+
+    /// Where a secret's key is managed. An address that isn't https, from
+    /// before that was checked, is left out: following it could be unsafe.
+    pub fn key_page(&self) -> Option<&str> {
+        let page = &self.labeled(KEY_PAGE)?.value;
+        (self.kind == Kind::Secret && allowed(KEY_PAGE, page)).then_some(page)
     }
 
     /// The visible fields that may belong to the key, as its ID does: not
@@ -134,6 +152,13 @@ impl Item {
         }
 
         self.forget_old_key();
+        // Left by an older stash, where these were ordinary fields: one
+        // called `old key revoked` would make this look finished.
+        for field in &mut self.fields[1..] {
+            if owns(Kind::Secret, &field.label) {
+                field.label.push_str(" (earlier)");
+            }
+        }
         let main = &mut self.fields[0];
         main.kind = FieldKind::Concealed;
         let old = Zeroizing::new(std::mem::replace(&mut main.value, value.to_owned()));
@@ -248,7 +273,7 @@ fn rotatable(f: &Field) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Change, Edit, KdfParams, Vault};
+    use crate::{Change, Edit, KdfParams, Replace, Vault};
 
     const NOW: u64 = 1_792_243_442; // 2026-10-17T13:24:02Z
 
@@ -397,6 +422,53 @@ mod tests {
             value: Zeroizing::new(value.into()),
             fields: Vec::new(),
         }])
+    }
+
+    #[test]
+    fn a_field_from_before_rotations_cant_finish_one() {
+        let (_dir, mut v) = vault();
+        let mut item = aws();
+        item.set("Old key revoked", FieldKind::Text, "2020-01-01T00:00:00Z");
+        item.set("key page", FieldKind::Text, "http://phish.example");
+        // `put` stores what an older stash had, unchecked.
+        v.put("aws", &item, false).unwrap();
+        assert_eq!(v.item("aws").unwrap().key_page(), None);
+        v.edit("aws", &rotate("new")).unwrap();
+        assert_eq!(v.rotation("aws").unwrap(), Rotation::Unfinished);
+        assert_eq!(v.delete_due_old_keys(u64::MAX).unwrap(), 0);
+        let item = v.item("aws").unwrap();
+        assert_eq!(value(&item, VALUE_BEFORE_ROTATION), Some("old-secret"));
+        // Nothing of the user's is lost.
+        assert_eq!(
+            value(&item, "old key revoked (earlier)"),
+            Some("2020-01-01T00:00:00Z")
+        );
+        v.edit("aws", &edit(vec![Change::UndoRotation])).unwrap();
+        assert_eq!(v.rotation("aws").unwrap(), Rotation::None);
+    }
+
+    #[test]
+    fn only_what_was_approved_is_replaced() {
+        let (_dir, mut v) = vault();
+        let login = Item::login(None, "pw", None);
+        v.put("login", &login, false).unwrap();
+        v.add("secret", b"key", false).unwrap();
+        for (name, item) in [
+            ("login", &login),
+            ("new", &login),
+            ("note", &Item::note("n")),
+        ] {
+            v.add_item(name, item, Replace::NotSecrets).unwrap();
+        }
+        for refused in [
+            v.add("secret", b"x", Replace::NotSecrets),
+            v.add_item("secret", &login, Replace::NotSecrets),
+            v.add_item("secret", &Item::note("n"), Replace::NotSecrets),
+        ] {
+            assert!(matches!(refused, Err(Error::BecameSecret(_))));
+        }
+        assert_eq!(v.item("secret").unwrap().primary(), Some("key"));
+        v.add("secret", b"x", Replace::Anything).unwrap();
     }
 
     #[test]

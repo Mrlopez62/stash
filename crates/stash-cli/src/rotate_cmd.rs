@@ -12,9 +12,9 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use stash_core::field::label_key;
-use stash_core::item::{KEY_PAGE, VALUE_BEFORE_ROTATION};
+use stash_core::item::VALUE_BEFORE_ROTATION;
 use stash_core::rotation::{KEEP_REVOKED, NewField, Rotation};
-use stash_core::{Change, Edit, Kind, Vault};
+use stash_core::{Change, Edit, Kind, Replace, Vault};
 use zeroize::Zeroizing;
 
 use crate::approval::{self, Request};
@@ -59,7 +59,7 @@ pub fn edit_wording(name: &str, rotation: Rotation) -> String {
     if rotation == Rotation::Unfinished {
         format!("edit {name}, correcting its new key and still keeping the old one")
     } else {
-        format!("edit {name}, replacing its main value without keeping the old one")
+        format!("edit {name}, replacing its current value without keeping it")
     }
 }
 
@@ -109,9 +109,25 @@ pub fn delete_wording(name: &str) -> String {
     format!("delete {name}, which can't be undone")
 }
 
-/// What approving `stash add --force` says.
-pub fn overwrite_wording(name: &str) -> String {
-    format!("add {name}, replacing any item already there without keeping it")
+/// What approving a `--force` says. `add` names what's added: "add
+/// github/token".
+pub fn overwrite_wording(add: &str) -> String {
+    format!("{add}, replacing any item already there without keeping it")
+}
+
+/// What `--force` may replace once the vault is open: a secret, only if
+/// that's approved. An error if what's there can't be replaced now.
+pub fn overwrites(vault: &Vault, name: &str) -> Result<Replace> {
+    if !vault.contains(name)? {
+        return Ok(Replace::NotSecrets);
+    }
+    if vault.rotation(name)? == Rotation::Unfinished {
+        return Err(stash_core::Error::UnfinishedRotation(name.to_owned()).into());
+    }
+    Ok(match vault.kind(name)? {
+        Kind::Secret => Replace::Anything,
+        _ => Replace::NotSecrets,
+    })
 }
 
 pub fn rotate(args: &RotateArgs, path: &Path) -> Result<()> {
@@ -264,8 +280,8 @@ fn replace(name: &str, json: bool, path: &Path) -> Result<()> {
 fn introduce(vault: &Vault, name: &str, path: &Path) -> Result<()> {
     eprintln!("If this key leaked, revoke it now. Don't wait for the steps below.\n");
     let item = vault.item(name)?;
-    if let Some(page) = item.labeled(KEY_PAGE) {
-        eprintln!("  Key page   {}", text::exact(&page.value));
+    if let Some(page) = item.key_page() {
+        eprintln!("  Key page   {}", text::exact(page));
     }
     eprintln!("  Old key    stash get {name} --copy\n");
 
