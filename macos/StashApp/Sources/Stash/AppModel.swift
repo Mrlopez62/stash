@@ -25,19 +25,43 @@ final class AppModel: ObservableObject {
 
     /// Only the call path below talks to it.
     private let backend: VaultBackend?
+    private let lookup: BreachLookup
+    /// Where the app's own choices are kept; nil (tests, sample data) keeps
+    /// them only while it runs.
+    private let settings: UserDefaults?
+    private static let breachCheckKey = "breachCheck"
 
-    init(backend: VaultBackend?) {
+    init(backend: VaultBackend?, lookup: BreachLookup = PwnedPasswords(), settings: UserDefaults? = nil) {
         self.backend = backend
+        self.lookup = lookup
+        self.settings = settings
+        breachCheck = settings?.bool(forKey: Self.breachCheckKey) ?? false
+    }
+
+    /// Logins whose passwords should change, worst first.
+    @Published private(set) var findings: [PasswordFinding] = []
+    @Published private(set) var breachStatus: BreachStatus = .idle
+    /// Look passwords up in known breaches. Off until the user turns it on:
+    /// it's the only thing that makes stash contact a service.
+    @Published var breachCheck: Bool {
+        didSet {
+            guard breachCheck != oldValue else { return }
+            settings?.set(breachCheck, forKey: Self.breachCheckKey)
+            breachStatus = .idle
+            Task { await refreshFindings() }
+        }
     }
 
     enum Filter: Hashable {
         case all
+        case passwordCheck
         case kind(ItemKind)
         case folder(String)
 
         var title: String {
             switch self {
             case .all: "All Items"
+            case .passwordCheck: "Password Check"
             case .kind(let k): k == .note ? "Secure Notes" : "\(k.title)s"
             case .folder(let f): f
             }
@@ -52,6 +76,7 @@ final class AppModel: ObservableObject {
     func matches(_ item: ItemSummary, _ filter: Filter) -> Bool {
         switch filter {
         case .all: true
+        case .passwordCheck: findings.contains { $0.name == item.name && !$0.dismissed }
         case .kind(let k): item.kind == k
         case .folder(let f): item.folder?.split(separator: "/").first.map(String.init) == f
         }
@@ -213,6 +238,8 @@ final class AppModel: ObservableObject {
     /// on screen or in memory.
     private func becameLocked() {
         items = []
+        findings = []
+        breachStatus = .idle
         detail = nil
         selection = nil
         editor = nil
@@ -267,6 +294,108 @@ final class AppModel: ObservableObject {
         } else {
             detail = nil
         }
+        await refreshFindings()
+    }
+
+    // MARK: - Password check
+
+    func finding(for name: String) -> PasswordFinding? { findings.first { $0.name == name } }
+
+    /// Check the passwords again, then look up breaches for any that have no
+    /// recent answer, if that's on.
+    private func refreshFindings() async {
+        guard await loadFindings(), breachCheck else { return }
+        // Not waited for: a slow network mustn't hold up a save.
+        Task { await checkBreaches() }
+    }
+
+    /// In the background: no spinner, and it leaves other errors showing.
+    /// False if it couldn't.
+    private func loadFindings() async -> Bool {
+        guard let backend else { return false }
+        do {
+            findings = try await backend.findings(breaches: breachCheck)
+            return true
+        } catch let e as BackendError where e.isLocked {
+            becameLocked()
+        } catch {
+            failures[.window] = "Couldn't check your passwords: \(error.localizedDescription)"
+        }
+        return false
+    }
+
+    private var checkingBreaches = false
+    /// How many lookups run at once.
+    private static let lookupsAtOnce = 6
+
+    func checkBreaches() async {
+        guard let backend, breachCheck, !checkingBreaches else { return }
+        checkingBreaches = true
+        defer { checkingBreaches = false }
+        do {
+            // Again until there's nothing left: a login may be added or
+            // changed while this runs.
+            while breachCheck {
+                let prefixes = try await backend.breachPrefixes()
+                if prefixes.isEmpty { break }
+                try await lookUp(prefixes, with: backend)
+            }
+            // Turned off meanwhile: that already cleared what's shown.
+            guard breachCheck else { return }
+            if await loadFindings() { breachStatus = .done }
+        } catch let e as BackendError where e.isLocked {
+            becameLocked()
+        } catch {
+            if breachCheck { breachStatus = .failed(error.localizedDescription) }
+        }
+    }
+
+    private func lookUp(_ prefixes: [String], with backend: VaultBackend) async throws {
+        var done = 0
+        breachStatus = .checking(done: 0, total: prefixes.count)
+        let lookup = lookup
+        try await withThrowingTaskGroup(of: (String, String).self) { group in
+            var waiting = prefixes.makeIterator()
+            func next() {
+                guard let prefix = waiting.next() else { return }
+                group.addTask { (prefix, try await lookup.answer(prefix: prefix)) }
+            }
+            for _ in 0..<Self.lookupsAtOnce { next() }
+            while let (prefix, answer) = try await group.next() {
+                // Turned off: send nothing more.
+                guard breachCheck else {
+                    group.cancelAll()
+                    return
+                }
+                try await backend.breachAnswer(prefix: prefix, answer: answer)
+                done += 1
+                breachStatus = .checking(done: done, total: prefixes.count)
+                next()
+            }
+        }
+    }
+
+    func dismiss(_ finding: PasswordFinding, _ dismissed: Bool) async {
+        guard await call(do: { b, _ in
+            try await b.dismissFinding(finding.name, dismissed: dismissed, breached: finding.breached != nil)
+        }) != nil else { return }
+        await reload()
+    }
+
+    func revealOldPassword(_ index: Int, replaced: Int) async -> String? {
+        guard let name = detail?.name else { return nil }
+        return await call { b, _ in try await b.revealOldPassword(name, index: index, replaced: replaced) }
+    }
+
+    func copyOldPassword(_ index: Int, replaced: Int) async {
+        guard let value = await revealOldPassword(index, replaced: replaced) else { return }
+        Clipboard.copySecret(value)
+        flash("Copied old password · clears in \(Int(Clipboard.clearAfter))s")
+    }
+
+    func clearPasswordHistory() async {
+        guard let name = detail?.name else { return }
+        _ = await edit(EditRequest(name: name, changes: [.clearPasswordHistory]))
     }
 
     func select(_ name: String?) async {
@@ -588,7 +717,8 @@ final class MockBackend: VaultBackend {
         }
         return .init(name: name, kind: summary.kind, subtitle: summary.subtitle, card: card, fields: fields,
                      hasNotes: summary.kind == .login || summary.kind == .note, binary: false,
-                     created: summary.updated, updated: summary.updated)
+                     created: summary.updated, updated: summary.updated,
+                     passwordHistory: name == "linear" ? [summary.updated, summary.updated - 200 * 86_400] : [])
     }
     func reveal(_ name: String, field: String, password: String?) async throws -> String {
         let detail = try await item(name)
@@ -634,6 +764,34 @@ final class MockBackend: VaultBackend {
         items[i].updated = Int(Date().timeIntervalSince1970)
     }
     func delete(_ name: String) async throws {}
+    private var dismissed: Set<String> = []
+    func findings(breaches: Bool) async throws -> [PasswordFinding] {
+        let samples: [PasswordFinding] = [
+            .init(name: "linear", username: "samus@acme.dev", url: "https://linear.app", breached: breaches ? 3_861 : nil,
+                  weak: true, changeUrl: "https://linear.app/.well-known/change-password"),
+            .init(name: "stripe/dashboard", username: "billing@acme.dev", url: "https://dashboard.stripe.com",
+                  reusedWith: ["work/vercel"], changeUrl: "https://dashboard.stripe.com/.well-known/change-password"),
+            .init(name: "work/vercel", username: "samus", url: "https://vercel.com",
+                  reusedWith: ["stripe/dashboard"], similarTo: ["work/aws-console"],
+                  changeUrl: "https://vercel.com/.well-known/change-password"),
+            .init(name: "work/aws-console", username: "s.aran@acme.dev", url: "https://console.aws.amazon.com",
+                  similarTo: ["stripe/dashboard", "work/vercel"],
+                  changeUrl: "https://console.aws.amazon.com/.well-known/change-password"),
+        ]
+        return samples.filter { sample in items.contains { $0.name == sample.name } }
+            .map { sample in
+                var sample = sample
+                sample.dismissed = dismissed.contains(sample.name)
+                return sample
+            }
+    }
+    func dismissFinding(_ name: String, dismissed on: Bool, breached: Bool) async throws {
+        if on { dismissed.insert(name) } else { dismissed.remove(name) }
+    }
+    /// Sample data never contacts anyone.
+    func breachPrefixes() async throws -> [String] { [] }
+    func breachAnswer(prefix: String, answer: String) async throws {}
+    func revealOldPassword(_ name: String, index: Int, replaced: Int) async throws -> String { "old-horse-battery-\(index + 1)" }
     func generate(length: Int, symbols: Bool) async throws -> String { "q7#Vd!xP2m@Kz9&Lw4$Rt8" }
     func scanCard(lines: [String]) async throws -> ScannedCard {
         // Sample data only: the real reading is the core's.

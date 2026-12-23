@@ -75,6 +75,8 @@ pub enum Error {
     Corrupt(String),
     #[error("decryption failed (data was tampered with or the key is wrong)")]
     Decrypt,
+    #[error("couldn't check for breached passwords: {0}")]
+    BreachCheck(String),
     #[error("the system random number generator failed")]
     Rng,
     #[error(transparent)]

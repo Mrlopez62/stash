@@ -2,12 +2,14 @@
 //!
 //! See `docs/threat-model.md` in the repository for the security design.
 
+pub mod breach;
 pub mod card_scan;
 pub mod crypto;
 pub mod date;
 mod edit;
 mod error;
 pub mod field;
+pub mod finding;
 pub mod generate;
 pub mod import;
 pub mod item;

@@ -50,8 +50,10 @@ use secrecy::SecretSlice;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::breach::Breaches;
 use crate::crypto::{self, KdfParams, SALT_LEN, SecretKey};
-use crate::item::{FieldValue, Item, Kind, Summary};
+use crate::finding::{self, Finding};
+use crate::item::{FieldValue, Item, Kind, PASSWORD, Summary};
 use crate::name::NameRequest;
 use crate::new_item;
 use crate::otp::Totp;
@@ -821,6 +823,47 @@ impl Vault {
             });
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// What's wrong with the logins' passwords (see [`crate::finding`]),
+    /// with breaches if they've been looked up. Never holds a password.
+    pub fn findings(&self, breaches: Option<&Breaches>) -> Result<Vec<Finding>> {
+        let logins: Vec<finding::Login> = self
+            .logins()?
+            .into_iter()
+            .filter_map(|(name, item)| finding::Login::of(name, &item))
+            .collect();
+        Ok(finding::check(&logins, |password| {
+            breaches.and_then(|b| b.count(self, password))
+        }))
+    }
+
+    /// Every login's current password, for looking up breaches.
+    pub(crate) fn login_passwords(&self) -> Result<Vec<Zeroizing<String>>> {
+        Ok(self
+            .logins()?
+            .iter()
+            .filter_map(|(_, item)| item.labeled(PASSWORD))
+            .filter(|f| !f.value.is_empty())
+            .map(|f| Zeroizing::new(f.value.clone()))
+            .collect())
+    }
+
+    fn logins(&self) -> Result<Vec<(String, Item)>> {
+        let mut stmt = self.conn.prepare("SELECT id, blob FROM items")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: Vec<u8> = row.get(0)?;
+            let blob: Vec<u8> = row.get(1)?;
+            let payload = crypto::open(&self.keys.item, &self.keys.item_aad(&id), &blob)?;
+            if let (name, Stored::Structured(item)) = decode_item(&payload)?
+                && item.kind == Kind::Login
+            {
+                out.push((name, item));
+            }
+        }
         Ok(out)
     }
 

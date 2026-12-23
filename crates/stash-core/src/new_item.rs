@@ -41,6 +41,8 @@ impl NewItem {
             updated: 0,
             masked: None,
             summary_text: None,
+            password_history: Vec::new(),
+            dismissed: None,
         };
         std::mem::swap(&mut item.notes, &mut self.notes);
         item

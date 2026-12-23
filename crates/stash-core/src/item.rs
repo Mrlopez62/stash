@@ -132,6 +132,38 @@ impl fmt::Debug for Field {
     }
 }
 
+/// A password a login used to have.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OldPassword {
+    pub password: String,
+    /// When it was replaced, in Unix seconds. 0 when unknown (kept by a
+    /// version from before the history).
+    pub replaced: u64,
+}
+
+impl Drop for OldPassword {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+impl fmt::Debug for OldPassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OldPassword")
+            .field("password", &"<concealed>")
+            .field("replaced", &self.replaced)
+            .finish()
+    }
+}
+
+/// The user's choice not to be warned about a login's current password.
+/// Gone when the password changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dismissed {
+    /// Whether they knew it was breached. If not, a breach warns again.
+    pub breached: bool,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub kind: Kind,
@@ -154,6 +186,13 @@ pub struct Item {
     /// has no `masked`.
     #[serde(default, rename = "summary", skip_serializing_if = "Option::is_none")]
     pub summary_text: Option<String>,
+    /// A login's last few replaced passwords, newest first. Written only by
+    /// edits. Versions of stash from before it ignore it, and lose it if
+    /// they edit the item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub password_history: Vec<OldPassword>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed: Option<Dismissed>,
 }
 
 impl Drop for Item {
@@ -186,7 +225,11 @@ pub const ONE_TIME_PASSWORD: &str = "one-time password";
 /// A login's recovery (or backup) codes, for getting in without its 2FA: one
 /// per line, always concealed.
 pub const RECOVERY_CODES: &str = "recovery codes";
-/// A login's password from before the browser saved a new one.
+/// How many replaced passwords a login keeps.
+pub const PASSWORD_HISTORY_LEN: usize = 5;
+/// A login's password from before the browser saved a new one. Older versions
+/// kept it as this field; now it's the newest in the password history, and
+/// the field moves there when the password next changes.
 pub const PREVIOUS_PASSWORD: &str = "previous password";
 pub const CARDHOLDER: &str = "cardholder";
 pub const CARD_NUMBER: &str = "number";
@@ -386,6 +429,12 @@ impl Item {
         if self.kind == Kind::Ssh {
             self.derive_ssh_fields();
         }
+        // Only logins have either, so neither can end up in the redacted
+        // copy of a card or SSH key.
+        if self.kind != Kind::Login {
+            self.password_history.clear();
+            self.dismissed = None;
+        }
     }
 
     fn derive_ssh_fields(&mut self) {
@@ -491,7 +540,33 @@ impl Item {
             updated: 0,
             masked: None,
             summary_text: None,
+            password_history: Vec::new(),
+            dismissed: None,
         }
+    }
+
+    /// Keep a password that was just replaced, newest first, dropping the
+    /// oldest past [`PASSWORD_HISTORY_LEN`].
+    pub(crate) fn remember_password(&mut self, old: &str, now: u64) {
+        let mut add = |password: &str, replaced: u64| {
+            self.password_history.retain(|o| o.password != password);
+            self.password_history.insert(
+                0,
+                OldPassword {
+                    password: password.to_owned(),
+                    replaced,
+                },
+            );
+        };
+        let key = label_key(PREVIOUS_PASSWORD);
+        if let Some(at) = self.fields.iter().position(|f| label_key(&f.label) == key) {
+            let field = self.fields.remove(at);
+            if !field.value.is_empty() {
+                add(&field.value, 0);
+            }
+        }
+        add(old, now);
+        self.password_history.truncate(PASSWORD_HISTORY_LEN);
     }
 
     /// The value `stash get` and plain `stash://name` references return: a
@@ -531,6 +606,10 @@ impl Item {
             return Some(value_of(f));
         }
         match wanted.as_str() {
+            "previouspassword" => self
+                .password_history
+                .first()
+                .map(|old| FieldValue::Plain(&old.password)),
             "password" => by_kind(|f| f.kind == FieldKind::Concealed),
             "username" | "user" | "email" => {
                 by_kind(|f| matches!(f.kind, FieldKind::Text | FieldKind::Email))
@@ -608,6 +687,8 @@ impl Item {
         }
         copy.notes.zeroize();
         copy.notes.clear();
+        copy.password_history.clear();
+        copy.dismissed = None;
         copy
     }
 

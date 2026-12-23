@@ -57,6 +57,25 @@ final class ScriptedBackend: VaultBackend {
     func save(_ request: SaveRequest, password: String?) async throws { try answer("save", password: password) }
     func edit(_ request: EditRequest, password: String?) async throws { try answer("edit", password: password) }
     func delete(_ name: String) async throws { try answer("delete") }
+    var found: [PasswordFinding] = []
+    /// Hash prefixes to look up, until each is answered.
+    var prefixes: [String] = []
+    func findings(breaches: Bool) async throws -> [PasswordFinding] {
+        try answer(breaches ? "findings+breaches" : "findings")
+        return found
+    }
+    func dismissFinding(_ name: String, dismissed: Bool, breached: Bool) async throws {
+        try answer("dismiss(\(name),\(dismissed),\(breached))")
+    }
+    func breachPrefixes() async throws -> [String] { try answer("breach_prefixes"); return prefixes }
+    func breachAnswer(prefix: String, answer text: String) async throws {
+        try answer("breach_answer")
+        prefixes.removeAll { $0 == prefix }
+    }
+    func revealOldPassword(_ name: String, index: Int, replaced: Int) async throws -> String {
+        try answer("reveal_old_password")
+        return "old"
+    }
     func generate(length: Int, symbols: Bool) async throws -> String { try answer("generate"); return "pw" }
     func scanCard(lines: [String]) async throws -> ScannedCard { try answer("scan_card"); return ScannedCard() }
     func enableTouchID(password: String) async throws { try answer("enable_touch_id") }

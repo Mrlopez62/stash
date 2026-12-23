@@ -4,6 +4,14 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Added
+- **Password Check in the Mac app.** A new sidebar list shows logins whose passwords are weak, reused, or a small variation of another's, and each of those logins says why, with links to change it. You can dismiss a warning; it comes back if you change the password or it turns up in a breach. Everything is checked on your Mac.
+- **A breach check, off until you turn it on.** stash can ask [Have I Been Pwned](https://haveibeenpwned.com/Passwords) whether your passwords have leaked. It sends the first 5 characters of each password's hash, never the password or the full hash. It's the only thing that makes stash contact an outside service.
+- **Password history.** A login keeps its last 5 replaced passwords and when each was replaced, whether you changed it in the app, the terminal, or the browser. They stay hidden until revealed, and you can clear them. `stash show --reveal` lists them, and `stash edit --clear-history` forgets them. They're never exported to the iPhone.
+
+### Changed
+- **A login's `previous password` field** moves into its password history the next time its password changes. `stash://github#previous-password` still works, and gives the newest old password. Older versions of stash can open these logins, but editing one with them drops its history.
+
 ## [0.20.0] - 2026-12-20
 
 This release fixes six security weaknesses: see [GHSA-g37r-wj8h-88m5](https://github.com/Mrlopez62/stash/security/advisories/GHSA-g37r-wj8h-88m5). After upgrading, run `stash lock` once, then `stash browser install` and reload the extension.

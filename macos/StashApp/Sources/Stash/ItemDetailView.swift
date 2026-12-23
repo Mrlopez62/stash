@@ -76,6 +76,8 @@ struct InspectorView: View {
                         .foregroundStyle(Color.inkSecondary)
                 }
 
+                if let finding = model.finding(for: detail.name) { FindingNotice(finding: finding) }
+
                 if detail.binary {
                     Text("This secret holds binary data. Use `stash get \(detail.name)` in the terminal.")
                         .font(.plex(13))
@@ -96,6 +98,8 @@ struct InspectorView: View {
                         }
                     }
                 }
+
+                if !detail.passwordHistory.isEmpty { PasswordHistoryView(replaced: detail.passwordHistory) }
 
                 VStack(alignment: .leading, spacing: 8) {
                     Eyebrow(text: "Use in code")

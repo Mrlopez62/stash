@@ -49,6 +49,15 @@ protocol VaultBackend: AnyObject {
     /// Change an existing one.
     func edit(_ request: EditRequest, password: String?) async throws
     func delete(_ name: String) async throws
+    /// What's wrong with the logins' passwords. Says nothing about breaches
+    /// unless asked to.
+    func findings(breaches: Bool) async throws -> [PasswordFinding]
+    /// `breached`: whether the warning being dismissed included a breach.
+    func dismissFinding(_ name: String, dismissed: Bool, breached: Bool) async throws
+    /// The 5-character hash prefixes still to look up.
+    func breachPrefixes() async throws -> [String]
+    func breachAnswer(prefix: String, answer: String) async throws
+    func revealOldPassword(_ name: String, index: Int, replaced: Int) async throws -> String
     func generate(length: Int, symbols: Bool) async throws -> String
     /// The card details the core finds in one picture's text, line by line.
     /// Needs no unlock; the backend remembers nothing.
@@ -221,6 +230,24 @@ final class RPCBackend: VaultBackend, @unchecked Sendable {
         try await call("import", approved(["path": path, "indices": indices, "names": names], password), as: ImportResult.self)
     }
     func delete(_ name: String) async throws { _ = try await call("delete", ["name": name]) }
+    func findings(breaches: Bool) async throws -> [PasswordFinding] {
+        struct Wrapper: Decodable { let findings: [PasswordFinding] }
+        return try await call("findings", ["breaches": breaches], as: Wrapper.self).findings
+    }
+    func dismissFinding(_ name: String, dismissed: Bool, breached: Bool) async throws {
+        _ = try await call("dismiss_finding", ["name": name, "dismissed": dismissed, "breached": breached])
+    }
+    func breachPrefixes() async throws -> [String] {
+        struct Wrapper: Decodable { let prefixes: [String] }
+        return try await call("breach_prefixes", as: Wrapper.self).prefixes
+    }
+    func breachAnswer(prefix: String, answer: String) async throws {
+        _ = try await call("breach_answer", ["prefix": prefix, "answer": answer])
+    }
+    func revealOldPassword(_ name: String, index: Int, replaced: Int) async throws -> String {
+        struct Wrapper: Decodable { let value: String }
+        return try await call("reveal_old_password", ["name": name, "index": index, "replaced": replaced], as: Wrapper.self).value
+    }
     func generate(length: Int, symbols: Bool) async throws -> String {
         struct Wrapper: Decodable { let password: String }
         return try await call("generate", ["length": length, "symbols": symbols], as: Wrapper.self).password

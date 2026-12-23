@@ -126,6 +126,11 @@ struct SettingsView: View {
                     Text("Touch ID isn't available on this Mac.").foregroundStyle(.secondary)
                 }
             }
+            Section("Breached passwords") {
+                Toggle("Check my passwords for breaches", isOn: $model.breachCheck)
+                Text(breachCheckExplanation)
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("AI agents (MCP)") {
                 Text("claude mcp add stash -- stash mcp --allow 'github/*'")
                     .font(.mono(12))
@@ -139,7 +144,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 480, height: 520)
+        .frame(width: 480, height: 600)
         // Older versions allowed up to two minutes: show what applies now.
         .onAppear { if clipboardSeconds > 60 { clipboardSeconds = 60 } }
     }
@@ -157,7 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if options.mock {
             model = AppModel(backend: MockBackend(locked: options.locked, noTouchID: options.noTouchID))
         } else {
-            model = AppModel(backend: try? RPCBackend())
+            model = AppModel(backend: try? RPCBackend(), settings: .standard)
         }
         super.init()
     }
@@ -264,6 +269,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               "and the list has them")
         check(m.filter == .all && m.search.isEmpty, "and shows them, even from SSH Keys with a search")
 
+        m = await fresh(.passwordCheck)
+        check(m.count(.passwordCheck) == 4 && m.findings.allSatisfy { $0.breached == nil },
+              "Password Check lists logins to change, and no breaches while that's off")
+        if let first = m.findings.first { await m.dismiss(first, true) }
+        check(m.count(.passwordCheck) == 3 && m.findings.count == 4, "a dismissed finding stops counting but isn't gone")
+        _ = await m.save(login("brand/new"))
+        check(m.filter == .kind(.login), "a login made in Password Check goes to Logins")
+
         // Shared with the iPhone app: what forms say as you type, and names.
         let july2026 = DateComponents(calendar: .current, year: 2026, month: 7, day: 15).date!
         func expiry(_ text: String) -> (ok: Bool, text: String, blocks: Bool)? { PaymentHints.expiryStatus(text, now: july2026) }
@@ -345,6 +358,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let scanned = try await b.scanCard(lines: ["VISA", "4242 4242 4242 4242", "VALID THRU 08/29", "SAMUS ARAN"])
             let expected = ScannedCard(number: "4242424242424242", expiry: "08/29", cardholder: "SAMUS ARAN")
             say("\(scanned == expected ? "" : "FAIL: ")scan card: \(scanned)")
+            let found = try await b.findings(breaches: false)
+            say("\(found.first?.name == "selftest/github" && found[0].weak ? "" : "FAIL: ")findings: \(found.map { "\($0.name) \($0.reasons)" })")
+            say("\(try await b.breachPrefixes().allSatisfy { $0.count == 5 } ? "" : "FAIL: ")breach prefixes are 5 characters")
+            try await b.dismissFinding("selftest/github", dismissed: true, breached: false)
+            say("\(try await b.findings(breaches: false).first?.dismissed == true ? "" : "FAIL: ")finding dismissed")
+            try await b.edit(EditRequest(name: "selftest/github", changes: [
+                .set(label: "password", kind: .concealed, value: "hunter3!")]), password: nil)
+            let changed = try await b.item("selftest/github")
+            let old = try await b.revealOldPassword("selftest/github", index: 0, replaced: changed.passwordHistory.first ?? 0)
+            say("\(old == "hunter2!" ? "" : "FAIL: ")the old password is in the history")
+            try await b.edit(EditRequest(name: "selftest/github", changes: [.clearPasswordHistory]), password: nil)
+            say("\(try await b.item("selftest/github").passwordHistory.isEmpty ? "" : "FAIL: ")history cleared")
             try await b.delete("selftest/github")
             // A card needs Touch ID or the master password. Without Touch ID
             // set up (a throwaway vault), the backend asks for the password.
@@ -378,6 +403,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// render the window (with sample data, never your vault) and quit.
     private func snapshot(to path: String) async {
         try? await Task.sleep(for: .seconds(1.5))
+        if options.passwordCheck { model.filter = .passwordCheck }
+        if options.breachCheck { model.breachCheck = true }
         if let name = options.select { await model.select(name) }
         if options.quickAccessSnapshot { quickAccess?.show() }
         if let field = options.reveal {
@@ -427,6 +454,10 @@ struct LaunchOptions {
     var snapshot: String?
     var select: String?
     var quickAccessSnapshot = false
+    /// Snapshots: show Password Check, and with the breach check on (sample
+    /// data; nothing is looked up).
+    var passwordCheck = false
+    var breachCheck = false
     var selftest = false
     var modeltest = false
     /// Snapshots: show the import sheet (sample data).
@@ -453,6 +484,8 @@ struct LaunchOptions {
             case "--snapshot": o.snapshot = args.next()
             case "--select": o.select = args.next()
             case "--quick-access": o.quickAccessSnapshot = true
+            case "--password-check": o.passwordCheck = true
+            case "--breach-check": o.breachCheck = true
             case "--selftest": o.selftest = true
             case "--modeltest": o.modeltest = true; o.mock = true
             case "--import-preview": o.importPreview = true

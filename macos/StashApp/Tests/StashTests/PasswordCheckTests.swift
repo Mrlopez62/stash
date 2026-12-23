@@ -1,0 +1,120 @@
+import Foundation
+import Testing
+@testable import Stash
+
+/// Answers lookups without a network, and records what was sent.
+actor FakeLookup: BreachLookup {
+    private(set) var asked: [String] = []
+    private var failing: Bool
+    private let hangs: Bool
+
+    init(failing: Bool = false, hangs: Bool = false) {
+        self.failing = failing
+        self.hangs = hangs
+    }
+
+    func recover() { failing = false }
+
+    func answer(prefix: String) async throws -> String {
+        asked.append(prefix)
+        if hangs { try await Task.sleep(for: .seconds(60)) }
+        if failing { throw BackendError(code: -32000, message: "offline") }
+        return "answer"
+    }
+}
+
+@MainActor
+struct PasswordCheckTests {
+    let backend = ScriptedBackend()
+
+    @Test func nothingIsLookedUpWhileItsOff() async {
+        backend.prefixes = ["5BAA6"]
+        let lookup = FakeLookup()
+        let model = AppModel(backend: backend, lookup: lookup)
+        #expect(!model.breachCheck)
+        await model.reload()
+        await model.checkBreaches()
+        #expect(await lookup.asked.isEmpty)
+        #expect(!backend.sent.contains("breach_prefixes"))
+        #expect(backend.sent.contains("findings") && !backend.sent.contains("findings+breaches"))
+    }
+
+    @Test func eachPrefixIsLookedUpOnce() async {
+        backend.prefixes = (0..<20).map { String(format: "%05X", $0) }
+        let all = Set(backend.prefixes)
+        let lookup = FakeLookup()
+        let model = AppModel(backend: backend, lookup: lookup)
+        model.breachCheck = true
+        await model.checkBreaches()
+        #expect(await lookup.asked.count == 20)
+        #expect(await Set(lookup.asked) == all)
+        #expect(model.breachStatus == .done)
+    }
+
+    @Test func aFailedLookupSaysSoAndCanBeTriedAgain() async {
+        backend.prefixes = ["5BAA6"]
+        let lookup = FakeLookup(failing: true)
+        let model = AppModel(backend: backend, lookup: lookup)
+        model.breachCheck = true
+        await model.checkBreaches()
+        #expect(model.breachStatus == .failed("offline"))
+        // It's shown there, not as an error over the window.
+        #expect(model.error == nil)
+        await lookup.recover()
+        await model.checkBreaches()
+        #expect(model.breachStatus == .done)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aSlowNetworkDoesntHoldUpASave() async {
+        backend.prefixes = ["5BAA6"]
+        let model = AppModel(backend: backend, lookup: FakeLookup(hangs: true))
+        model.breachCheck = true
+        let start = ContinuousClock.now
+        await model.reload()
+        #expect(ContinuousClock.now - start < .seconds(10))
+    }
+
+    @Test func aLockForgetsTheFindings() async {
+        backend.found = [PasswordFinding(name: "github", weak: true)]
+        let model = AppModel(backend: backend, lookup: FakeLookup())
+        await model.reload()
+        #expect(model.count(.passwordCheck) == 1)
+        backend.script["findings"] = [ScriptedBackend.locked]
+        await model.reload()
+        #expect(model.findings.isEmpty && model.screen == .locked)
+    }
+
+    @Test func dismissingSaysWhetherABreachWasShown() async {
+        backend.found = [PasswordFinding(name: "github", breached: 3)]
+        let model = AppModel(backend: backend, lookup: FakeLookup())
+        await model.reload()
+        await model.dismiss(model.findings[0], true)
+        #expect(backend.sent.contains("dismiss(github,true,true)"))
+    }
+
+    @Test func onlyAHashPrefixIsEverSent() throws {
+        let request = try PwnedPasswords.request(prefix: "5BAA6")
+        #expect(request.url?.absoluteString == "https://api.pwnedpasswords.com/range/5BAA6")
+        #expect(request.value(forHTTPHeaderField: "Add-Padding") == "true")
+        for bad in ["", "5BAA", "5BAA61", "hunte", "../.."] {
+            #expect(throws: BackendError.self) { try PwnedPasswords.request(prefix: bad) }
+        }
+    }
+
+    @Test func reasonsReadNaturally() {
+        let f = PasswordFinding(name: "a", breached: 1, reusedWith: ["b"], similarTo: ["c", "d", "e", "f"])
+        #expect(f.reasons == [.breached, .reused, .similar])
+        #expect(f.explain(.breached) == "It has appeared in known data breaches (1 time).")
+        #expect(f.explain(.reused) == "It's also the password for b.")
+        #expect(f.explain(.similar) == "It's a small variation of the password for c, d, and 2 more.")
+    }
+
+    @Test func onlyWebsitesOpen() {
+        let site = { (url: String?) in PasswordFinding(name: "a", url: url).website?.absoluteString }
+        #expect(site("github.com") == "https://github.com")
+        #expect(site("http://localhost:3000") == "http://localhost:3000")
+        for bad in [nil, "", "file:///etc/passwd", "ssh://host", "javascript:alert(1)"] {
+            #expect(site(bad) == nil)
+        }
+    }
+}

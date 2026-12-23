@@ -7,11 +7,14 @@ enum EditChange: Equatable {
     case set(label: String, kind: FieldKind, value: String)
     /// Remove a field (one that's already gone is fine).
     case remove(label: String)
+    /// Forget a login's old passwords.
+    case clearPasswordHistory
 
     var params: [String: Any] {
         switch self {
         case let .set(label, kind, value): ["op": "set", "label": label, "kind": kind.rawValue, "value": value]
         case let .remove(label): ["op": "remove", "label": label]
+        case .clearPasswordHistory: ["op": "clear_password_history"]
         }
     }
 }

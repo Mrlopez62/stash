@@ -179,6 +179,33 @@ pub fn origin(page_url: &str) -> Option<String> {
     Some(url.origin().ascii_serialization())
 }
 
+/// What a saved website is for telling accounts apart: the same for any two
+/// websites that fill on the same pages.
+pub fn same_site_key(saved: &str) -> Option<String> {
+    Some(match website(saved)? {
+        Site::Domain(d) => d,
+        Site::Exact(host, port) => format!("{host}:{}", port.unwrap_or_default()),
+    })
+}
+
+/// The standard address for changing a password on a saved website:
+/// `https://github.com/.well-known/change-password`. Sites that support it
+/// send you on to the right page; not all do. `None` for local and IP
+/// addresses, which won't.
+pub fn change_password_url(saved: &str) -> Option<String> {
+    let url = website_url(saved)?;
+    match site_of(&url)? {
+        Site::Domain(_) => {
+            // Rebuilt from the host, so nothing else saved in the address
+            // (a query, a username) comes along.
+            let host = url.host_str()?;
+            let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+            Some(format!("https://{host}{port}/.well-known/change-password"))
+        }
+        Site::Exact(..) => None,
+    }
+}
+
 /// The host to show the user: `github.com`, `localhost:3000`.
 pub fn display_host(page_url: &str) -> Option<String> {
     let url = Url::parse(page_url).ok()?;
@@ -195,6 +222,26 @@ mod tests {
 
     fn fills(page: &str, saved: &str) -> bool {
         may_fill(page, saved).unwrap_or(false)
+    }
+
+    #[test]
+    fn change_password_addresses() {
+        let to = |saved| change_password_url(saved);
+        let expected = Some("https://accounts.example.com/.well-known/change-password".to_owned());
+        assert_eq!(to("accounts.example.com"), expected);
+        assert_eq!(
+            to("http://me:pw@accounts.example.com/login?next=/x#y"),
+            expected
+        );
+        for none in [
+            "http://localhost:3000",
+            "192.168.1.1",
+            "intranet",
+            "",
+            "co.uk",
+        ] {
+            assert_eq!(to(none), None, "{none}");
+        }
     }
 
     #[test]
