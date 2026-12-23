@@ -11,15 +11,15 @@
 //! without the vault's key, so it can outlive a lock.
 
 use std::collections::{BTreeSet, HashMap};
-use std::time::{Duration, Instant};
 
 use sha1::{Digest, Sha1};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::{Error, Result, Vault};
+use crate::{Error, Result, Vault, unix_now};
 
-/// How long an answer is good for: the list grows.
-const FRESH_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long an answer is good for, in seconds: the list grows. By the clock,
+/// not `Instant`, which stops while a Mac sleeps.
+const FRESH_FOR: u64 = 24 * 60 * 60;
 const PREFIX_LEN: usize = 5;
 const SUFFIX_LEN: usize = 35;
 
@@ -27,35 +27,45 @@ const SUFFIX_LEN: usize = 35;
 #[derive(Default)]
 pub struct Breaches {
     /// By the password's tag: how often it's been seen in breaches (0 for
-    /// never), and when that was looked up.
-    known: HashMap<[u8; 32], (u64, Instant)>,
+    /// never), and when that was looked up,
+    /// in Unix seconds.
+    known: HashMap<[u8; 32], (u64, u64)>,
 }
 
 /// A password's SHA-1, in upper-case hex, as the service writes it.
 fn hash(password: &str) -> Zeroizing<String> {
     use std::fmt::Write;
     let mut hex = Zeroizing::new(String::with_capacity(PREFIX_LEN + SUFFIX_LEN));
-    for byte in Sha1::digest(password.as_bytes()) {
+    let mut digest = Sha1::digest(password.as_bytes());
+    for byte in &digest {
         let _ = write!(hex, "{byte:02X}");
     }
+    digest.as_mut_slice().zeroize();
     hex
 }
 
 fn tag(vault: &Vault, hash: &str) -> Result<[u8; 32]> {
-    vault.trust_tag(format!("breach-check/{hash}").as_bytes())
+    // The hash is as good as the password to someone guessing it.
+    let labeled = Zeroizing::new(format!("breach-check/{hash}"));
+    vault.trust_tag(labeled.as_bytes())
 }
 
 impl Breaches {
     /// The hash prefixes to look up, for passwords with no recent answer.
     /// Sorted, so their order says nothing about which login is which.
     pub fn to_check(&self, vault: &Vault) -> Result<Vec<String>> {
+        self.to_check_at(vault, unix_now())
+    }
+
+    fn to_check_at(&self, vault: &Vault, now: u64) -> Result<Vec<String>> {
         let mut prefixes = BTreeSet::new();
         for password in vault.login_passwords()? {
             let hash = hash(&password);
             let recent = self
                 .known
                 .get(&tag(vault, &hash)?)
-                .is_some_and(|(_, at)| at.elapsed() < FRESH_FOR);
+                // An answer from the future means the clock was set back.
+                .is_some_and(|(_, at)| now.checked_sub(*at).is_some_and(|age| age < FRESH_FOR));
             if !recent {
                 prefixes.insert(hash[..PREFIX_LEN].to_owned());
             }
@@ -86,8 +96,7 @@ impl Breaches {
             if start == prefix {
                 // Padding, added to hide the answer's size, has a count of 0.
                 let count = counts.get(rest).copied().unwrap_or(0);
-                self.known
-                    .insert(tag(vault, &hash)?, (count, Instant::now()));
+                self.known.insert(tag(vault, &hash)?, (count, unix_now()));
             }
         }
         Ok(())
@@ -164,6 +173,16 @@ mod tests {
         b.record(&v, PREFIX, &format!("{SUFFIX}:0")).unwrap();
         assert_eq!(b.count(&v, "password"), None);
         assert!(b.to_check(&v).unwrap().is_empty());
+    }
+
+    #[test]
+    fn answers_go_stale_after_a_day() {
+        let (_dir, v) = vault(&[("a", "password")]);
+        let mut b = Breaches::default();
+        b.record(&v, PREFIX, &format!("{SUFFIX}:3")).unwrap();
+        let now = unix_now();
+        assert!(b.to_check_at(&v, now + FRESH_FOR - 60).unwrap().is_empty());
+        assert_eq!(b.to_check_at(&v, now + FRESH_FOR + 60).unwrap(), [PREFIX]);
     }
 
     #[test]

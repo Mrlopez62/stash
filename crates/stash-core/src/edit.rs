@@ -55,7 +55,8 @@ pub enum Change {
     /// Turn a secret into a login: its value becomes the password. A login
     /// stays as it is; nothing else can change kind.
     MakeLogin,
-    /// Forget a login's old passwords, including one this edit replaces.
+    /// Clear a login's password history, including a password this edit
+    /// replaces and an older version's `previous password` field.
     ClearPasswordHistory,
     /// Stop warning about a login's current password. `breached` says
     /// whether the warning included a breach; if not, a breach warns again.
@@ -107,9 +108,9 @@ impl Edit {
         if self
             .changes
             .iter()
-            .any(|c| matches!(c, Change::ClearPasswordHistory))
+            .any(|c| matches!(c, Change::ClearPasswordHistory) && item.kind == Kind::Login)
         {
-            item.password_history.clear();
+            item.clear_password_history();
         }
         if let Some(notes) = &self.notes {
             item.notes.zeroize();
@@ -411,6 +412,16 @@ mod tests {
             item.field("previous-password"),
             Some(crate::item::FieldValue::Plain("hunter2!"))
         ));
+    }
+
+    #[test]
+    fn clearing_the_history_forgets_the_old_field_too() {
+        let mut item = login();
+        item.set("previous password", FieldKind::Concealed, "older");
+        apply(&mut item, vec![Change::ClearPasswordHistory]).unwrap();
+        assert!(history(&item).is_empty());
+        assert!(item.field("previous-password").is_none());
+        assert_eq!(item.primary(), Some("hunter2!"));
     }
 
     #[test]

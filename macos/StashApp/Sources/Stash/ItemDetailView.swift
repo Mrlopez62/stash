@@ -296,9 +296,6 @@ struct FieldRow: View {
                     if revealed == nil {
                         Task {
                             revealed = await model.reveal(field.label)
-                            // Hide again after a while.
-                            try? await Task.sleep(for: .seconds(30))
-                            revealed = nil
                         }
                     } else {
                         revealed = nil
@@ -315,6 +312,7 @@ struct FieldRow: View {
                 }
             }
         }
+        .hidesAfterAWhile($revealed)
     }
 
     private func refreshCode() async {
@@ -325,6 +323,18 @@ struct FieldRow: View {
     private func grouped(_ code: String) -> String {
         guard code.count == 6 else { return code }
         return "\(code.prefix(3)) \(code.suffix(3))"
+    }
+}
+
+extension View {
+    /// Hide a revealed value again 30 seconds after it was last revealed.
+    func hidesAfterAWhile(_ revealed: Binding<String?>) -> some View {
+        // Hiding it, or revealing it again, starts this over.
+        task(id: revealed.wrappedValue) {
+            guard revealed.wrappedValue != nil,
+                  (try? await Task.sleep(for: .seconds(30))) != nil else { return }
+            revealed.wrappedValue = nil
+        }
     }
 }
 

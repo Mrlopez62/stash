@@ -108,6 +108,18 @@ enum BreachStatus: Equatable {
     case failed(String)
 }
 
+extension AppModel {
+    /// What an empty list means: only what was checked, never that the
+    /// passwords are safe.
+    var noFindingsNote: String {
+        guard findingsChecked else { return "Your passwords haven't been checked." }
+        guard findings.isEmpty else { return "No warnings except the ones you dismissed." }
+        return breachCheck && breachStatus == .done
+            ? "No weak, reused, similar, or known breached passwords found."
+            : "No weak, reused, or similar passwords found. Breaches haven't been checked."
+    }
+}
+
 // MARK: - The list
 
 /// Logins whose passwords should change, in place of the item table.
@@ -138,9 +150,9 @@ struct PasswordCheckPane: View {
                 VStack(alignment: .leading, spacing: 18) {
                     BreachCheckBar()
                     if active.isEmpty {
-                        Label("Nothing to change", systemImage: "checkmark.shield")
-                            .font(.plex(14, weight: .medium))
-                            .foregroundStyle(Color.success)
+                        Text(model.noFindingsNote)
+                            .font(.plex(13))
+                            .foregroundStyle(Color.inkSecondary)
                             .frame(maxWidth: .infinity, minHeight: 140)
                     } else {
                         list(active)
@@ -164,7 +176,7 @@ struct PasswordCheckPane: View {
 
     private var summary: String {
         switch active.count {
-        case 0: "None of your logins has a password that needs changing."
+        case 0: "No warnings."
         case 1: "1 login has a password you should change."
         default: "\(active.count) logins have passwords you should change."
         }
@@ -346,7 +358,7 @@ struct FindingNotice: View {
     private var advice: String {
         finding.website == nil
             ? "Add this login's website to get a link for changing it."
-            : "Change it on the website, then save the new one here. stash keeps the old one below, in case you need it."
+            : "Change it on the website, then save the new one here. stash keeps the old one in the password history, in case you need it."
     }
 }
 
@@ -360,7 +372,7 @@ struct PasswordHistoryView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Eyebrow(text: "Old passwords")
+                Eyebrow(text: "Password history")
                 Spacer()
                 Button("Clear") { confirmClear = true }
                     .buttonStyle(.plain)
@@ -376,7 +388,7 @@ struct PasswordHistoryView: View {
                 }
             }
         }
-        .confirmationDialog("Clear this login's old passwords?", isPresented: $confirmClear) {
+        .confirmationDialog("Clear this login's password history?", isPresented: $confirmClear) {
             Button("Clear", role: .destructive) { Task { await model.clearPasswordHistory() } }
         } message: {
             Text("This can't be undone. The current password stays.")
@@ -408,9 +420,6 @@ private struct OldPasswordRow: View {
                 } else {
                     Task {
                         revealed = await model.revealOldPassword(index, replaced: replaced)
-                        // Hide again after a while, like any hidden field.
-                        try? await Task.sleep(for: .seconds(30))
-                        revealed = nil
                     }
                 }
             }
@@ -420,5 +429,6 @@ private struct OldPasswordRow: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
+        .hidesAfterAWhile($revealed)
     }
 }

@@ -548,25 +548,56 @@ impl Item {
     /// Keep a password that was just replaced, newest first, dropping the
     /// oldest past [`PASSWORD_HISTORY_LEN`].
     pub(crate) fn remember_password(&mut self, old: &str, now: u64) {
-        let mut add = |password: &str, replaced: u64| {
-            self.password_history.retain(|o| o.password != password);
-            self.password_history.insert(
-                0,
-                OldPassword {
-                    password: password.to_owned(),
-                    replaced,
-                },
-            );
+        self.move_previous_password();
+        self.add_to_history(old, now);
+    }
+
+    /// Carry on the history of the login this one replaces.
+    pub(crate) fn continue_history(&mut self, mut replaced: Item, now: u64) {
+        if self.kind != Kind::Login || replaced.kind != Kind::Login {
+            return;
+        }
+        replaced.move_previous_password();
+        self.password_history = std::mem::take(&mut replaced.password_history);
+        let password = |item: &Item| {
+            item.labeled(PASSWORD)
+                .map(|f| Zeroizing::new(f.value.clone()))
+                .filter(|p| !p.is_empty())
         };
+        let old = password(&replaced);
+        if let Some(old) = old.filter(|old| password(self).as_ref() != Some(old)) {
+            self.add_to_history(&old, now);
+        }
+    }
+
+    /// Forget every replaced password, wherever it's kept.
+    pub(crate) fn clear_password_history(&mut self) {
+        self.move_previous_password();
+        self.password_history.clear();
+    }
+
+    fn add_to_history(&mut self, password: &str, replaced: u64) {
+        self.password_history.retain(|o| o.password != password);
+        self.password_history.insert(
+            0,
+            OldPassword {
+                password: password.to_owned(),
+                replaced,
+            },
+        );
+        self.password_history.truncate(PASSWORD_HISTORY_LEN);
+    }
+
+    /// Move the field older versions kept a replaced password in to the
+    /// history.
+    fn move_previous_password(&mut self) {
         let key = label_key(PREVIOUS_PASSWORD);
         if let Some(at) = self.fields.iter().position(|f| label_key(&f.label) == key) {
             let field = self.fields.remove(at);
             if !field.value.is_empty() {
-                add(&field.value, 0);
+                self.add_to_history(&field.value, 0);
             }
         }
-        add(old, now);
-        self.password_history.truncate(PASSWORD_HISTORY_LEN);
     }
 
     /// The value `stash get` and plain `stash://name` references return: a

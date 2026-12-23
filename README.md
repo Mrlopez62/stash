@@ -275,7 +275,7 @@ stash ls --long                          # kind, username, website, 2FA for ever
 
 stash edit github --generate             # new random password
 stash edit github --otp                  # add or replace 2FA
-stash edit github --clear-history        # forget its old passwords
+stash edit github --clear-history        # clear its password history
 stash edit github --set recovery-email=me@example.com --unset website
 
 stash generate --length 32 --no-symbols  # just a password

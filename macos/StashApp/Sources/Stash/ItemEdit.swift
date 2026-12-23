@@ -7,7 +7,7 @@ enum EditChange: Equatable {
     case set(label: String, kind: FieldKind, value: String)
     /// Remove a field (one that's already gone is fine).
     case remove(label: String)
-    /// Forget a login's old passwords.
+    /// Clear a login's password history.
     case clearPasswordHistory
 
     var params: [String: Any] {

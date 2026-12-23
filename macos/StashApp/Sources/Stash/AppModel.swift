@@ -40,6 +40,8 @@ final class AppModel: ObservableObject {
 
     /// Logins whose passwords should change, worst first.
     @Published private(set) var findings: [PasswordFinding] = []
+    /// Whether `findings` is the answer to a check, not just empty.
+    @Published private(set) var findingsChecked = false
     @Published private(set) var breachStatus: BreachStatus = .idle
     /// Look passwords up in known breaches. Off until the user turns it on:
     /// it's the only thing that makes stash contact a service.
@@ -239,6 +241,7 @@ final class AppModel: ObservableObject {
     private func becameLocked() {
         items = []
         findings = []
+        findingsChecked = false
         breachStatus = .idle
         detail = nil
         selection = nil
@@ -315,10 +318,12 @@ final class AppModel: ObservableObject {
         guard let backend else { return false }
         do {
             findings = try await backend.findings(breaches: breachCheck)
+            findingsChecked = true
             return true
         } catch let e as BackendError where e.isLocked {
             becameLocked()
         } catch {
+            findingsChecked = false
             failures[.window] = "Couldn't check your passwords: \(error.localizedDescription)"
         }
         return false
@@ -337,7 +342,9 @@ final class AppModel: ObservableObject {
             // changed while this runs.
             while breachCheck {
                 let prefixes = try await backend.breachPrefixes()
-                if prefixes.isEmpty { break }
+                // Each wait is a chance to turn it off: after that, nothing
+                // more may be sent.
+                if prefixes.isEmpty || !breachCheck { break }
                 try await lookUp(prefixes, with: backend)
             }
             // Turned off meanwhile: that already cleared what's shown.
@@ -346,7 +353,10 @@ final class AppModel: ObservableObject {
         } catch let e as BackendError where e.isLocked {
             becameLocked()
         } catch {
-            if breachCheck { breachStatus = .failed(error.localizedDescription) }
+            guard breachCheck else { return }
+            // Show what was found before it failed.
+            _ = await loadFindings()
+            if breachCheck, screen != .locked { breachStatus = .failed(error.localizedDescription) }
         }
     }
 
@@ -368,6 +378,10 @@ final class AppModel: ObservableObject {
                     return
                 }
                 try await backend.breachAnswer(prefix: prefix, answer: answer)
+                guard breachCheck else {
+                    group.cancelAll()
+                    return
+                }
                 done += 1
                 breachStatus = .checking(done: done, total: prefixes.count)
                 next()

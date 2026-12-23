@@ -222,7 +222,20 @@ mod tests {
         vault
             .add_item("github", &Item::login(None, "b", None), true)
             .unwrap();
-        assert_eq!(vault.item("github").unwrap().primary(), Some("b"));
+        let replaced = vault.item("github").unwrap();
+        assert_eq!(replaced.primary(), Some("b"));
+        // The login it replaced leaves its password in the history, once.
+        for _ in 0..2 {
+            vault
+                .add_item("github", &Item::login(None, "c", None), true)
+                .unwrap();
+        }
+        let item = vault.item("github").unwrap();
+        let history: Vec<_> = item.password_history.iter().map(|o| &o.password).collect();
+        assert_eq!(history, ["b", "a"]);
+        // Only a login carries it on.
+        vault.add_item("github", &Item::note("n"), true).unwrap();
+        assert!(vault.item("github").unwrap().password_history.is_empty());
     }
 
     #[test]

@@ -327,7 +327,7 @@ pub struct EditArgs {
     /// Replace the notes (read from a prompt or stdin)
     #[arg(long)]
     pub notes: bool,
-    /// Forget a login's old passwords
+    /// Clear a login's password history
     #[arg(long)]
     pub clear_history: bool,
 }

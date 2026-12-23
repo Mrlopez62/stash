@@ -196,7 +196,7 @@ The iPhone holds a separate vault with your cards and bank accounts, written by 
   - Editing doesn't need values: untouched secret fields are saved as "keep".
 - **Touch ID** works the same as in the CLI, through `stash-touchid.app` inside the bundle (`Contents/Helpers`).
 - **Password Check never sends the app a password.** The backend compares the logins and sends only which ones have a problem and why. That does tell the app which logins share a password.
-- **Old passwords** (a login's last 5) are encrypted with the login and cross over one at a time, like any other value. Clearing them removes them from the vault file; backups can still hold them. An old password may still be in use on another site, so clear them if you'd rather not keep them.
+- **Password history** (a login's last 5 replaced passwords) is encrypted with the login and crosses over one password at a time, like any other value. Clearing it removes those passwords from the vault file; backups can still hold them. An old password may still be in use on another site, so clear the history if you'd rather not keep it.
 - **One outside service, only if you turn it on.** The breach check asks Have I Been Pwned's Pwned Passwords. The app makes the request, not the backend that holds the vault key, and the backend gives it only 5-character hash prefixes.
 
 | Threat | Protected? | How |

@@ -586,11 +586,25 @@ impl Vault {
     /// of one. It's checked as new input first (see [`crate::NewItem`]):
     /// blank fields are left out, and two fields with the same label, a
     /// value a field doesn't allow, a 2FA secret too short to be real, or a
-    /// secret with no value are refused. Then as [`Vault::put`].
+    /// secret with no value are refused. Then as [`Vault::put`], except that
+    /// a login replacing a login carries on its password history.
     pub fn add_item(&mut self, name: &str, item: &Item, replace: bool) -> Result<()> {
         let mut item = item.clone();
         new_item::check(&mut item)?;
-        self.put(name, &item, replace)
+        if !replace || item.kind != Kind::Login || !self.is_current() {
+            return self.put(name, &item, replace);
+        }
+        // Read and written in one transaction, as in `edit`.
+        let sensitive = self.sensitive.as_ref();
+        let tx = begin_write(&mut self.conn, &self.keys, sensitive)?;
+        if let Some(Stored::Structured(old)) = read_stored(&tx, &self.keys, sensitive, name, false)?
+        {
+            item.continue_history(old, unix_now());
+        }
+        seal_item(&self.keys, sensitive, name, &item)?.store(&tx)?;
+        bump_mac(&tx, &self.keys)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Change an existing item, keeping whatever the edit doesn't mention

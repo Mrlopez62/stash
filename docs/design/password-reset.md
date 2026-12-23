@@ -20,7 +20,7 @@ Only a login's **current password** is checked, not secrets, custom fields, or o
 | Finding | Rule | Ticked for bulk reset |
 |---|---|---|
 | Breached | Found in Pwned Passwords | Yes, listed first |
-| Weak | An offline estimate ([zxcvbn](https://github.com/shssoichiro/zxcvbn-rs), a score below 3 of 4) says it's easy to guess. The login's username and website count as easy guesses. | Yes |
+| Weak | An offline estimate ([zxcvbn](https://github.com/shssoichiro/zxcvbn-rs), a score below 3 of 4) says it's easy to guess. The login's username, website, and item name count as easy guesses. | Yes |
 | Reused | Exactly the same as another account's. Every copy is changed, not all but one. | Yes |
 | Similar | A small variation of another account's: the same word (5 letters or more) with different digits or symbols around it, or at most 2 characters different when both have 8 or more. Case is ignored. | No |
 
@@ -38,7 +38,7 @@ stash hashes the password on the Mac, sends the first 5 characters of the hash, 
 
 Each login keeps its **last 5 replaced passwords** with the dates they were replaced, however the change was made: app, CLI, extension, or bulk reset. They're encrypted, hidden, can be cleared, and never go to the iPhone. 
 
-They're stored as an optional part of the item, without a new vault format version, as `masked` was. An older stash still opens the vault, but drops the history of a login it edits.
+They're stored as an optional part of the item, without a new vault format version, as `masked` was. An older stash still opens the vault, but drops the history and any dismissed warning of a login it edits.
 
 ## Bulk reset
 

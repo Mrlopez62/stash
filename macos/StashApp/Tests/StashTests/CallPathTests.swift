@@ -60,6 +60,8 @@ final class ScriptedBackend: VaultBackend {
     var found: [PasswordFinding] = []
     /// Hash prefixes to look up, until each is answered.
     var prefixes: [String] = []
+    /// Runs while the model waits for this request.
+    var during: [String: @MainActor () -> Void] = [:]
     func findings(breaches: Bool) async throws -> [PasswordFinding] {
         try answer(breaches ? "findings+breaches" : "findings")
         return found
@@ -67,10 +69,15 @@ final class ScriptedBackend: VaultBackend {
     func dismissFinding(_ name: String, dismissed: Bool, breached: Bool) async throws {
         try answer("dismiss(\(name),\(dismissed),\(breached))")
     }
-    func breachPrefixes() async throws -> [String] { try answer("breach_prefixes"); return prefixes }
+    func breachPrefixes() async throws -> [String] {
+        try answer("breach_prefixes")
+        await during["breach_prefixes"]?()
+        return prefixes
+    }
     func breachAnswer(prefix: String, answer text: String) async throws {
         try answer("breach_answer")
         prefixes.removeAll { $0 == prefix }
+        await during["breach_answer"]?()
     }
     func revealOldPassword(_ name: String, index: Int, replaced: Int) async throws -> String {
         try answer("reveal_old_password")

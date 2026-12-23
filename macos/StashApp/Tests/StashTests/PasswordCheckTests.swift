@@ -65,6 +65,45 @@ struct PasswordCheckTests {
         #expect(model.breachStatus == .done)
     }
 
+    @Test(arguments: [("breach_prefixes", 0), ("breach_answer", 6)])
+    func turningItOffStopsAtOnce(during request: String, sent: Int) async {
+        backend.prefixes = (0..<20).map { String(format: "%05X", $0) }
+        let lookup = FakeLookup()
+        let model = AppModel(backend: backend, lookup: lookup)
+        model.breachCheck = true
+        backend.during[request] = { model.breachCheck = false }
+        await model.checkBreaches()
+        // At most the ones already on their way.
+        #expect(await lookup.asked.count <= sent)
+        #expect(model.breachStatus == .idle)
+    }
+
+    @Test func breachesFoundBeforeAFailureStillShow() async {
+        backend.prefixes = ["5BAA6"]
+        let model = AppModel(backend: backend, lookup: FakeLookup(failing: true))
+        model.breachCheck = true
+        backend.found = [PasswordFinding(name: "github", breached: 3)]
+        await model.checkBreaches()
+        #expect(model.breachStatus == .failed("offline"))
+        #expect(model.findings.first?.breached == 3)
+    }
+
+    @Test func anEmptyListSaysOnlyWhatWasChecked() async {
+        let model = AppModel(backend: backend, lookup: FakeLookup())
+        #expect(model.noFindingsNote == "Your passwords haven't been checked.")
+        await model.reload()
+        #expect(model.noFindingsNote.hasSuffix("Breaches haven't been checked."))
+        model.breachCheck = true
+        await model.checkBreaches()
+        #expect(model.noFindingsNote == "No weak, reused, similar, or known breached passwords found.")
+        backend.found = [PasswordFinding(name: "github", weak: true, dismissed: true)]
+        await model.reload()
+        #expect(model.noFindingsNote == "No warnings except the ones you dismissed.")
+        backend.script["findings+breaches"] = [ScriptedBackend.failed]
+        await model.reload()
+        #expect(model.noFindingsNote == "Your passwords haven't been checked.")
+    }
+
     @Test(.timeLimit(.minutes(1))) func aSlowNetworkDoesntHoldUpASave() async {
         backend.prefixes = ["5BAA6"]
         let model = AppModel(backend: backend, lookup: FakeLookup(hangs: true))
