@@ -42,7 +42,7 @@ struct QuickAccessView: View {
                     .onKeyPress(.return, phases: .down) { press in
                         guard press.modifiers.contains(.option),
                               let item = results[safe: highlighted], item.hasOtp else { return .ignored }
-                        Task { if await model.copyOTP(for: item) { finish("2FA code") } }
+                        Task { if await model.copyOTP(for: item, from: .quickAccess) { finish("2FA code") } }
                         return .handled
                     }
                     .onKeyPress(.downArrow) { highlighted = min(highlighted + 1, max(results.count - 1, 0)); return .handled }
@@ -170,7 +170,7 @@ struct QuickAccessView: View {
 
     private func copyHighlighted() async {
         guard let item = results[safe: highlighted] else { return }
-        if await model.copyPrimary(item) { finish(item.title) }
+        if await model.copyPrimary(item, from: .quickAccess) { finish(item.title) }
     }
 
     private func finish(_ what: String) {

@@ -71,6 +71,9 @@ final class AppModel: ObservableObject {
             case .folder(let f): f
             }
         }
+
+        /// The title inside a sentence: "payment cards", "SSH keys".
+        var phrase: String { self == .kind(.ssh) ? "SSH keys" : title.lowercased() }
     }
 
     enum Sort { case name, updated }
@@ -117,6 +120,25 @@ final class AppModel: ObservableObject {
         }
         case .updated: return shown.sorted { $0.updated > $1.updated }
         }
+    }
+
+    /// The item the arrow keys move to: the next one down or up the list as
+    /// it's shown, stopping at the ends. With nothing selected (or the
+    /// selection filtered out), down starts at the top and up at the bottom.
+    func neighbor(_ step: Int) -> String? {
+        let shown = filtered
+        guard let at = shown.firstIndex(where: { $0.id == selection }) else {
+            return (step > 0 ? shown.first : shown.last)?.id
+        }
+        return shown[min(max(at + step, 0), shown.count - 1)].id
+    }
+
+    /// What the list says when it has nothing to show.
+    var emptyMessage: String {
+        let q = search.trimmingCharacters(in: .whitespaces)
+        if !q.isEmpty { return "No items match “\(q)”" }
+        guard case .kind = filter else { return "Nothing here yet" }
+        return "No \(filter.phrase) yet"
     }
 
     /// In this filter's scope, before searching: for "3 of 12 items".
@@ -432,7 +454,11 @@ final class AppModel: ObservableObject {
             detail = nil
             return
         }
-        if let item = await call(do: { b, _ in try await b.item(name) }) { detail = item }
+        if let item = await call(do: { b, _ in try await b.item(name) }),
+           // Arrowing down the list can move on before this one arrives.
+           selection == name {
+            detail = item
+        }
     }
 
     func reveal(_ field: String) async -> String? {
@@ -610,11 +636,12 @@ final class AppModel: ObservableObject {
         return try await backend.scanCard(lines: lines)
     }
 
-    // MARK: - Quick Access
+    // MARK: - Copying without opening an item
 
-    /// Copy an item's main value without opening it.
-    func copyPrimary(_ item: ItemSummary) async -> Bool {
-        guard let detail = await call(.quickAccess, do: { b, _ in try await b.item(item.name) }) else { return false }
+    /// Copy an item's main value. `place` is where the user asked: a
+    /// password prompt or an error shows there, and nowhere else.
+    func copyPrimary(_ item: ItemSummary, from place: Place) async -> Bool {
+        guard let detail = await call(place, do: { b, _ in try await b.item(item.name) }) else { return false }
         // An SSH key's useful half is public: copy that, never the private key.
         if detail.kind == .ssh {
             guard let key = detail.fields.first(where: { $0.label == "public key" })?.value else { return false }
@@ -623,13 +650,13 @@ final class AppModel: ObservableObject {
         }
         let field = detail.fields.first(where: { $0.kind == .concealed })?.label
             ?? (detail.hasNotes ? "notes" : nil)
-        guard let field, let value = await reveal(item.name, field: field, from: .quickAccess) else { return false }
+        guard let field, let value = await reveal(item.name, field: field, from: place) else { return false }
         Clipboard.copySecret(value)
         return true
     }
 
-    func copyOTP(for item: ItemSummary) async -> Bool {
-        guard let code = await call(.quickAccess, do: { b, _ in try await b.otp(item.name) }) else { return false }
+    func copyOTP(for item: ItemSummary, from place: Place) async -> Bool {
+        guard let code = await call(place, do: { b, _ in try await b.otp(item.name) }) else { return false }
         Clipboard.copySecret(code.code)
         return true
     }
