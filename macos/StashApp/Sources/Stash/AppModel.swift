@@ -50,6 +50,9 @@ final class AppModel: ObservableObject {
             guard breachCheck != oldValue else { return }
             settings?.set(breachCheck, forKey: Self.breachCheckKey)
             breachStatus = .idle
+            // Otherwise unlocking does it. Settings opens on any screen,
+            // even before there's a vault.
+            guard screen == .unlocked else { return }
             Task { await refreshFindings() }
         }
     }

@@ -30,7 +30,7 @@ pub struct Options {
 /// Only standard fields marked for the phone go there (see
 /// [`stash_core::field::STANDARD`]). Notes and custom fields can hold anything
 /// (security answers), recovery codes get someone past a login's 2FA, and a
-/// login's old passwords are of no use there. Labels match however
+/// login's password history is of no use there. Labels match however
 /// they're written ("Password", "one_time password"), and a login keeps its
 /// 2FA whatever it's called, so nothing standard is lost to how it was
 /// written.

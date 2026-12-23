@@ -186,8 +186,8 @@ pub struct Item {
     /// has no `masked`.
     #[serde(default, rename = "summary", skip_serializing_if = "Option::is_none")]
     pub summary_text: Option<String>,
-    /// A login's last few replaced passwords, newest first. Written only by
-    /// edits. Versions of stash from before it ignore it, and lose it if
+    /// A login's last few replaced passwords, newest first. Written by
+    /// edits, and when a login replaces one. Versions of stash from before it ignore it, and lose it if
     /// they edit the item.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub password_history: Vec<OldPassword>,
@@ -552,7 +552,8 @@ impl Item {
         self.add_to_history(old, now);
     }
 
-    /// Carry on the history of the login this one replaces.
+    /// Carry on the history of the login this one replaces, and its
+    /// dismissed warning if the password is the same.
     pub(crate) fn continue_history(&mut self, mut replaced: Item, now: u64) {
         if self.kind != Kind::Login || replaced.kind != Kind::Login {
             return;
@@ -565,7 +566,9 @@ impl Item {
                 .filter(|p| !p.is_empty())
         };
         let old = password(&replaced);
-        if let Some(old) = old.filter(|old| password(self).as_ref() != Some(old)) {
+        if old == password(self) {
+            self.dismissed = replaced.dismissed;
+        } else if let Some(old) = old {
             self.add_to_history(&old, now);
         }
     }

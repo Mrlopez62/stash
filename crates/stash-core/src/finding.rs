@@ -44,6 +44,8 @@ pub(crate) struct Login {
     url: Option<String>,
     /// Every site it's saved for.
     sites: Vec<String>,
+    /// Words in those websites' addresses.
+    site_words: Vec<String>,
     password: Zeroizing<String>,
     dismissed: Option<Dismissed>,
 }
@@ -62,6 +64,12 @@ impl Login {
                 .filter(|f| f.kind == FieldKind::Url)
                 .filter_map(|f| site::same_site_key(&f.value))
                 .collect(),
+            site_words: item
+                .fields
+                .iter()
+                .filter(|f| f.kind == FieldKind::Url)
+                .flat_map(|f| site::host_words(&f.value))
+                .collect(),
             password: Zeroizing::new(password.value.clone()),
             dismissed: item.dismissed,
         })
@@ -77,17 +85,28 @@ impl Login {
     fn is_weak(&self) -> bool {
         // What someone attacking this account would try first.
         let mut known: Vec<&str> = Vec::new();
-        if let Some(username) = &self.username {
-            known.push(username);
-            known.extend(username.split('@'));
-        }
-        for site in &self.sites {
-            known.push(site);
-            known.extend(site.split('.').next());
-        }
-        known.extend(self.name.rsplit('/').next());
+        let username = self.username.as_deref().unwrap_or_default();
+        known.push(username);
+        known.extend(username.split('@'));
+        known.extend(self.sites.iter().map(String::as_str));
+        known.extend(self.site_words.iter().map(String::as_str));
+        known.extend(self.name.split('/'));
+        let parts = [words(username), words(&self.name)].concat();
+        known.extend(parts.iter().map(String::as_str));
+        known.retain(|w| !w.is_empty());
+        // It copies the password into memory stash can't wipe: see "Secrets
+        // left lying around in memory" in the threat model.
         zxcvbn(&self.password, &known).score() < STRONG
     }
+}
+
+/// The words in a name or address, without ones too short to matter (`com`,
+/// `www`).
+pub(crate) fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Every login with something wrong, worst first and dismissed ones last.
@@ -182,8 +201,11 @@ impl Shape {
 
     fn of(password: &str) -> Self {
         let lower = Zeroizing::new(password.to_lowercase());
+        // Sized first: growing would leave copies behind.
+        let mut chars = Zeroizing::new(Vec::with_capacity(lower.len()));
+        chars.extend(lower.chars());
         Self {
-            chars: Zeroizing::new(lower.chars().collect()),
+            chars,
             stem: Zeroizing::new(lower.trim_matches(|c: char| !c.is_alphabetic()).to_owned()),
         }
     }
@@ -264,6 +286,19 @@ mod tests {
             assert!(own.is_weak(), "{easy}");
             assert!(!login("x", "me", "x.com", easy).is_weak(), "{easy}");
         }
+        // Wherever the word is in the address, username, or item name.
+        for (name, user, site) in [
+            ("x", "me", "https://velocifero.x.com/login"),
+            ("x", "me", "http://velocifero"),
+            ("x", "ana.velocifero@x.com", "x.com"),
+            ("velocifero/me", "me", "x.com"),
+            ("work/velocifero-2", "me", "x.com"),
+        ] {
+            assert!(
+                login(name, user, site, "velocifero87").is_weak(),
+                "{name} {user} {site}"
+            );
+        }
     }
 
     #[test]
@@ -342,6 +377,7 @@ mod tests {
                     username: l.username.clone(),
                     url: l.url.clone(),
                     sites: l.sites.clone(),
+                    site_words: l.site_words.clone(),
                     password: l.password.clone(),
                     dismissed: l.dismissed,
                 })

@@ -961,6 +961,20 @@ mod tests {
     }
 
     #[test]
+    fn only_a_logins_warning_can_be_dismissed() {
+        let mut f = Fixture::new();
+        f.ok(
+            "save",
+            json!({ "name": "wifi", "kind": "note", "fields": [], "notes": "n" }),
+        );
+        let (c, _) = f.err(
+            "dismiss_finding",
+            json!({ "name": "wifi", "dismissed": true, "breached": false }),
+        );
+        assert_eq!(c, code::INVALID_PARAMS);
+    }
+
+    #[test]
     fn breaches_are_looked_up_by_prefix_and_only_shown_if_asked() {
         let mut f = Fixture::new();
         f.ok(

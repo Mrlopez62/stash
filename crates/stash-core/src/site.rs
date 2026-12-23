@@ -188,13 +188,24 @@ pub fn same_site_key(saved: &str) -> Option<String> {
     })
 }
 
+/// The parts of a saved website's host long enough to be a guess at its
+/// password: `accounts` and `example` for `accounts.example.co.uk`.
+pub(crate) fn host_words(saved: &str) -> Vec<String> {
+    website_url(saved)
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .map(|host| crate::finding::words(&host))
+        .unwrap_or_default()
+}
+
 /// The standard address for changing a password on a saved website:
 /// `https://github.com/.well-known/change-password`. Sites that support it
 /// send you on to the right page; not all do. `None` for local and IP
-/// addresses, which won't.
+/// addresses, which won't, and for http on its own port, where https is
+/// unlikely to answer.
 pub fn change_password_url(saved: &str) -> Option<String> {
     let url = website_url(saved)?;
     match site_of(&url)? {
+        Site::Domain(_) if url.scheme() == "http" && url.port().is_some() => None,
         Site::Domain(_) => {
             // Rebuilt from the host, so nothing else saved in the address
             // (a query, a username) comes along.
@@ -233,7 +244,12 @@ mod tests {
             to("http://me:pw@accounts.example.com/login?next=/x#y"),
             expected
         );
+        assert_eq!(
+            to("example.com:8443").as_deref(),
+            Some("https://example.com:8443/.well-known/change-password")
+        );
         for none in [
+            "http://example.com:8080",
             "http://localhost:3000",
             "192.168.1.1",
             "intranet",

@@ -27,8 +27,7 @@ const SUFFIX_LEN: usize = 35;
 #[derive(Default)]
 pub struct Breaches {
     /// By the password's tag: how often it's been seen in breaches (0 for
-    /// never), and when that was looked up,
-    /// in Unix seconds.
+    /// never), and when that was looked up, in Unix seconds.
     known: HashMap<[u8; 32], (u64, u64)>,
 }
 
@@ -183,6 +182,8 @@ mod tests {
         let now = unix_now();
         assert!(b.to_check_at(&v, now + FRESH_FOR - 60).unwrap().is_empty());
         assert_eq!(b.to_check_at(&v, now + FRESH_FOR + 60).unwrap(), [PREFIX]);
+        // Nor is one trusted from after the clock was set back.
+        assert_eq!(b.to_check_at(&v, now - 60).unwrap(), [PREFIX]);
     }
 
     #[test]

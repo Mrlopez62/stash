@@ -4,6 +4,8 @@ import Testing
 
 /// A backend that answers each request from a script: errors first, in
 /// order, then success. It records the password each request came with.
+/// On the main actor, since the model sends some requests at the same time.
+@MainActor
 final class ScriptedBackend: VaultBackend {
     /// Errors to throw, per method, before it succeeds.
     var script: [String: [BackendError]] = [:]
@@ -71,13 +73,13 @@ final class ScriptedBackend: VaultBackend {
     }
     func breachPrefixes() async throws -> [String] {
         try answer("breach_prefixes")
-        await during["breach_prefixes"]?()
+        during["breach_prefixes"]?()
         return prefixes
     }
     func breachAnswer(prefix: String, answer text: String) async throws {
         try answer("breach_answer")
         prefixes.removeAll { $0 == prefix }
-        await during["breach_answer"]?()
+        during["breach_answer"]?()
     }
     func revealOldPassword(_ name: String, index: Int, replaced: Int) async throws -> String {
         try answer("reveal_old_password")

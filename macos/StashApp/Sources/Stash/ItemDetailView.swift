@@ -99,7 +99,12 @@ struct InspectorView: View {
                     }
                 }
 
-                if !detail.passwordHistory.isEmpty { PasswordHistoryView(replaced: detail.passwordHistory) }
+                if !detail.passwordHistory.isEmpty {
+                    PasswordHistoryView(replaced: detail.passwordHistory)
+                        // Start over when it changes, so a revealed password
+                        // can't end up under another's date.
+                        .id(detail.passwordHistory)
+                }
 
                 VStack(alignment: .leading, spacing: 8) {
                     Eyebrow(text: "Use in code")
@@ -330,12 +335,15 @@ extension View {
     /// Hide a revealed value again 30 seconds after it was last revealed.
     func hidesAfterAWhile(_ revealed: Binding<String?>) -> some View {
         // Hiding it, or revealing it again, starts this over.
-        task(id: revealed.wrappedValue) {
-            guard revealed.wrappedValue != nil,
-                  (try? await Task.sleep(for: .seconds(30))) != nil else { return }
-            revealed.wrappedValue = nil
-        }
+        task(id: revealed.wrappedValue) { await hide(revealed, after: .seconds(30)) }
     }
+}
+
+/// Hide a revealed value after `delay`, unless cancelled first.
+@MainActor
+func hide(_ revealed: Binding<String?>, after delay: Duration) async {
+    guard revealed.wrappedValue != nil, (try? await Task.sleep(for: delay)) != nil else { return }
+    revealed.wrappedValue = nil
 }
 
 struct CountdownRing: View {

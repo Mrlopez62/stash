@@ -53,7 +53,7 @@ A shell's unlock, kept for a while by a background helper so later commands in t
 _Avoid_: Login, cache
 
 **Weak password**:
-A login's current password that could be guessed easily, judged by how guessable it is rather than by which characters it has. The login's own username and website count as easy guesses.
+A login's current password that could be guessed easily, judged by how guessable it is rather than by which characters it has. The login's own username, website, and item name count as easy guesses.
 _Avoid_: Unsafe password, simple password
 
 **Reused password**:

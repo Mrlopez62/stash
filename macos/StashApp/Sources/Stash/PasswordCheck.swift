@@ -176,7 +176,7 @@ struct PasswordCheckPane: View {
 
     private var summary: String {
         switch active.count {
-        case 0: "No warnings."
+        case 0: model.findingsChecked ? "No warnings." : "Not checked."
         case 1: "1 login has a password you should change."
         default: "\(active.count) logins have passwords you should change."
         }

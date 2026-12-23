@@ -15,7 +15,7 @@ Find a vault's unsafe passwords, and change as many of them as possible for the 
 
 ## Finding unsafe passwords
 
-Only a login's **current password** is checked, not secrets, custom fields, or old passwords.
+Only a login's **current password** is checked, not secrets, custom fields, or the password history.
 
 | Finding | Rule | Ticked for bulk reset |
 |---|---|---|

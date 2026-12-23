@@ -233,6 +233,28 @@ mod tests {
         let item = vault.item("github").unwrap();
         let history: Vec<_> = item.password_history.iter().map(|o| &o.password).collect();
         assert_eq!(history, ["b", "a"]);
+        // So does a `previous password` field from an older version, and a
+        // dismissed warning stays while the password does.
+        let mut older = Item::login(None, "d", None);
+        older.set("previous password", FieldKind::Concealed, "z");
+        older.dismissed = Some(crate::item::Dismissed { breached: false });
+        vault.put("older", &older, false).unwrap();
+        let replace = |vault: &mut Vault, password: &str| {
+            let new = Item::login(None, password, None);
+            vault.add_item("older", &new, true).unwrap();
+            vault.item("older").unwrap()
+        };
+        let same = replace(&mut vault, "d");
+        assert!(same.dismissed.is_some());
+        assert_eq!(same.password_history[0].password, "z");
+        let changed = replace(&mut vault, "e");
+        assert!(changed.dismissed.is_none());
+        let history: Vec<_> = changed
+            .password_history
+            .iter()
+            .map(|o| &o.password)
+            .collect();
+        assert_eq!(history, ["d", "z"]);
         // Only a login carries it on.
         vault.add_item("github", &Item::note("n"), true).unwrap();
         assert!(vault.item("github").unwrap().password_history.is_empty());

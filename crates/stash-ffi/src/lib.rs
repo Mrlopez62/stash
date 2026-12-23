@@ -172,8 +172,8 @@ pub unsafe extern "C" fn stash_edit_item(
     let result = serde_json::from_str::<Edit>(edit)
         .map_err(|e| format!("invalid edit: {e}"))
         .and_then(|mut edit| {
-            // The phone has no screen that shows old passwords, or clears
-            // them, so it doesn't keep any.
+            // The phone has no screen that shows a password history, or
+            // clears it, so it doesn't keep one.
             edit.changes.push(Change::ClearPasswordHistory);
             v.vault.edit(name, &edit).map_err(|e| e.to_string())
         });
@@ -767,7 +767,7 @@ mod tests {
         .unwrap();
         take(unsafe { stash_otp(v, renamed.as_ptr(), ptr::null_mut()) });
 
-        // The phone keeps no old passwords: nothing there shows them.
+        // The phone keeps no password history: nothing there shows it.
         edit(
             &renamed,
             json!({"changes": [{"op": "set_main", "value": "another"}]}),

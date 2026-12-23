@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import Stash
 
@@ -23,6 +24,13 @@ actor FakeLookup: BreachLookup {
     }
 }
 
+/// Settings with the breach check already on, so turning it on doesn't start
+/// a check in the background of a test that runs its own. Saves nothing.
+final class BreachCheckOn: UserDefaults {
+    override func bool(forKey: String) -> Bool { true }
+    override func set(_ value: Bool, forKey: String) {}
+}
+
 @MainActor
 struct PasswordCheckTests {
     let backend = ScriptedBackend()
@@ -43,8 +51,7 @@ struct PasswordCheckTests {
         backend.prefixes = (0..<20).map { String(format: "%05X", $0) }
         let all = Set(backend.prefixes)
         let lookup = FakeLookup()
-        let model = AppModel(backend: backend, lookup: lookup)
-        model.breachCheck = true
+        let model = AppModel(backend: backend, lookup: lookup, settings: BreachCheckOn())
         await model.checkBreaches()
         #expect(await lookup.asked.count == 20)
         #expect(await Set(lookup.asked) == all)
@@ -54,8 +61,7 @@ struct PasswordCheckTests {
     @Test func aFailedLookupSaysSoAndCanBeTriedAgain() async {
         backend.prefixes = ["5BAA6"]
         let lookup = FakeLookup(failing: true)
-        let model = AppModel(backend: backend, lookup: lookup)
-        model.breachCheck = true
+        let model = AppModel(backend: backend, lookup: lookup, settings: BreachCheckOn())
         await model.checkBreaches()
         #expect(model.breachStatus == .failed("offline"))
         // It's shown there, not as an error over the window.
@@ -69,8 +75,7 @@ struct PasswordCheckTests {
     func turningItOffStopsAtOnce(during request: String, sent: Int) async {
         backend.prefixes = (0..<20).map { String(format: "%05X", $0) }
         let lookup = FakeLookup()
-        let model = AppModel(backend: backend, lookup: lookup)
-        model.breachCheck = true
+        let model = AppModel(backend: backend, lookup: lookup, settings: BreachCheckOn())
         backend.during[request] = { model.breachCheck = false }
         await model.checkBreaches()
         // At most the ones already on their way.
@@ -80,8 +85,7 @@ struct PasswordCheckTests {
 
     @Test func breachesFoundBeforeAFailureStillShow() async {
         backend.prefixes = ["5BAA6"]
-        let model = AppModel(backend: backend, lookup: FakeLookup(failing: true))
-        model.breachCheck = true
+        let model = AppModel(backend: backend, lookup: FakeLookup(failing: true), settings: BreachCheckOn())
         backend.found = [PasswordFinding(name: "github", breached: 3)]
         await model.checkBreaches()
         #expect(model.breachStatus == .failed("offline"))
@@ -89,25 +93,50 @@ struct PasswordCheckTests {
     }
 
     @Test func anEmptyListSaysOnlyWhatWasChecked() async {
-        let model = AppModel(backend: backend, lookup: FakeLookup())
-        #expect(model.noFindingsNote == "Your passwords haven't been checked.")
-        await model.reload()
-        #expect(model.noFindingsNote.hasSuffix("Breaches haven't been checked."))
-        model.breachCheck = true
+        let off = AppModel(backend: backend, lookup: FakeLookup())
+        #expect(off.noFindingsNote == "Your passwords haven't been checked.")
+        await off.reload()
+        #expect(off.noFindingsNote.hasSuffix("Breaches haven't been checked."))
+
+        let model = AppModel(backend: backend, lookup: FakeLookup(), settings: BreachCheckOn())
         await model.checkBreaches()
         #expect(model.noFindingsNote == "No weak, reused, similar, or known breached passwords found.")
         backend.found = [PasswordFinding(name: "github", weak: true, dismissed: true)]
-        await model.reload()
+        await model.checkBreaches()
         #expect(model.noFindingsNote == "No warnings except the ones you dismissed.")
         backend.script["findings+breaches"] = [ScriptedBackend.failed]
-        await model.reload()
+        await model.checkBreaches()
+        #expect(!model.findingsChecked)
         #expect(model.noFindingsNote == "Your passwords haven't been checked.")
+    }
+
+    @Test func turningItOnBeforeThereIsAVaultLeavesTheScreenAlone() async {
+        let model = AppModel(backend: backend, lookup: FakeLookup())
+        model.screen = .createVault
+        backend.script["findings+breaches"] = [ScriptedBackend.locked]
+        model.breachCheck = true
+        for _ in 0..<100 { await Task.yield() }
+        #expect(model.screen == .createVault)
+        #expect(backend.sent.isEmpty)
+    }
+
+    @Test func aRevealedValueHidesUnlessItsTimerWasCancelled() async {
+        var shown: String? = "first"
+        let revealed = Binding(get: { shown }, set: { shown = $0 })
+        // Hidden and revealed again: the first timer is cancelled.
+        let first = Task { await hide(revealed, after: .seconds(60)) }
+        await Task.yield()
+        shown = "second"
+        first.cancel()
+        await first.value
+        #expect(shown == "second")
+        await hide(revealed, after: .zero)
+        #expect(shown == nil)
     }
 
     @Test(.timeLimit(.minutes(1))) func aSlowNetworkDoesntHoldUpASave() async {
         backend.prefixes = ["5BAA6"]
-        let model = AppModel(backend: backend, lookup: FakeLookup(hangs: true))
-        model.breachCheck = true
+        let model = AppModel(backend: backend, lookup: FakeLookup(hangs: true), settings: BreachCheckOn())
         let start = ContinuousClock.now
         await model.reload()
         #expect(ContinuousClock.now - start < .seconds(10))
