@@ -653,14 +653,14 @@ fn import_preview(params: &Value) -> Reply {
                 "username": e.item.username(),
                 "website": e.item.url(),
                 "subtitle": e.item.subtitle(),
-                "warnings": e.warnings,
+                "warnings": e.remarks().iter().map(|r| text::clean(r, 300)).collect::<Vec<_>>(),
             })
         })
         .collect();
     let skipped: Vec<Value> = found
         .skipped
         .iter()
-        .map(|s| json!({ "title": text::clean(&s.title, 120), "why": s.why }))
+        .map(|s| json!({ "title": text::clean(&s.title, 120), "why": text::clean(&s.why, 300) }))
         .collect();
     Ok(json!({ "format": found.format, "entries": entries, "skipped": skipped }))
 }

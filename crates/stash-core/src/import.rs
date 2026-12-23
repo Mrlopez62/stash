@@ -6,7 +6,10 @@
 //! [`read`] turns a file into stash items with suggested names; it never
 //! touches a vault. Anything it can't turn into a valid item (a card number
 //! that fails its checksum, say) is listed in [`Import::skipped`] with the
-//! reason, never dropped silently.
+//! reason, and any part of an item that can't come along (a passkey, an
+//! attached file) in [`Entry::left_out`]: nothing is dropped silently,
+//! except old passwords and housekeeping like dates, tags, and favorites.
+//! Data the reader doesn't know counts as left out.
 //!
 //! Exports hold every password in plain text. Callers keep the file's bytes
 //! in `Zeroizing` memory; the parsed strings here are wiped when the items
@@ -40,8 +43,22 @@ pub struct Entry {
     /// A valid stash name for it (it may still clash with an existing item).
     pub name: String,
     pub item: Item,
-    /// Parts that couldn't come along, like a 2FA secret that isn't valid.
+    /// Anything else to know, like that it became a note.
     pub warnings: Vec<String>,
+    /// Parts that couldn't come along, like a passkey, so only the file has
+    /// them. Names from the file, never values.
+    pub left_out: Vec<String>,
+}
+
+impl Entry {
+    /// The warnings, and what was left out, for display.
+    pub fn remarks(&self) -> Vec<String> {
+        let mut remarks = self.warnings.clone();
+        if !self.left_out.is_empty() {
+            remarks.push(format!("left out {}", self.left_out.join(", ")));
+        }
+        remarks
+    }
 }
 
 /// Something in the file that won't be imported, and why.
@@ -49,6 +66,9 @@ pub struct Entry {
 pub struct Skipped {
     pub title: String,
     pub why: String,
+    /// There was nothing in it, except perhaps a title or a website, so
+    /// nothing is lost without the file.
+    pub empty: bool,
 }
 
 /// Read an export file (its whole contents).
@@ -88,6 +108,46 @@ struct LoginParts {
     untitled: bool,
     /// A single secret value (an API key), not a login.
     as_secret: bool,
+    /// What the reader already knows won't come along.
+    left_out: Vec<String>,
+}
+
+/// A name from the file, for [`Entry::left_out`].
+fn quoted(name: &str) -> String {
+    match name.trim() {
+        "" => "an unnamed field".into(),
+        name => format!("“{name}”"),
+    }
+}
+
+/// "2 more websites", if there are any.
+fn more_websites(n: usize) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some("another website".into()),
+        n => Some(format!("{n} more websites")),
+    }
+}
+
+/// Is there any data in it? `false` is a checkbox's default.
+fn has_data(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(false) => false,
+        Value::Bool(true) | Value::Number(_) => true,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => a.iter().any(has_data),
+        Value::Object(o) => o.values().any(has_data),
+    }
+}
+
+/// The keys of `object` with data in them that aren't in `known`.
+fn unknown_keys<'a>(object: &'a Value, known: &'a [&str]) -> impl Iterator<Item = String> + 'a {
+    object
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, value)| !known.contains(&key.as_str()) && has_data(value))
+        .map(|(key, _)| quoted(key))
 }
 
 fn nonempty(s: Option<&str>) -> Option<String> {
@@ -100,7 +160,19 @@ impl LoginParts {
     fn into_entry(self) -> Entry {
         let is_note = self.note_only
             || (self.password.is_empty() && self.username.is_none() && self.url.is_none());
-        let mut warnings = Vec::new();
+        let mut left_out = self.left_out;
+        if is_note {
+            // `note_only`: a note has no place for these.
+            for (what, there) in [
+                ("its username", self.username.is_some()),
+                ("its password", !self.password.is_empty()),
+                ("its website", self.url.is_some()),
+            ] {
+                if there {
+                    left_out.push(what.into());
+                }
+            }
+        }
         let mut item = if is_note {
             Item::note(self.notes.as_str())
         } else if self.as_secret {
@@ -125,13 +197,21 @@ impl LoginParts {
         if let Some(otp) = self.otp.filter(|o| !o.trim().is_empty()) {
             match otp::Totp::parse(&otp) {
                 Ok(_) if !is_note => item.set(OTP_LABEL, FieldKind::Otp, otp.trim()),
-                Ok(_) => warnings.push("its 2FA secret was left out (notes don't hold 2FA)".into()),
-                Err(e) => warnings.push(format!("its 2FA secret was left out ({e})")),
+                Ok(_) => left_out.push("its 2FA secret (notes don't hold 2FA)".into()),
+                Err(e) => left_out.push(format!("its 2FA secret ({e})")),
             }
         }
-        for (label, value, concealed) in self.extra {
-            let label = label.trim().to_lowercase();
-            if label.is_empty() || value.trim().is_empty() || item.labeled(&label).is_some() {
+        for (name, value, concealed) in self.extra {
+            let label = name.trim().to_lowercase();
+            if value.trim().is_empty() {
+                continue;
+            }
+            let taken = item.labeled(&label);
+            if label.is_empty() || taken.is_some() {
+                // A repeated name, unless it's the same value again.
+                if taken.is_none_or(|f| f.value != value.trim()) {
+                    left_out.push(quoted(&name));
+                }
                 continue;
             }
             let kind = if concealed {
@@ -151,7 +231,8 @@ impl LoginParts {
             name: name::suggest(kind, self.folder.as_deref(), titled, self.url.as_deref()),
             title: self.title,
             item,
-            warnings,
+            warnings: Vec::new(),
+            left_out,
         }
     }
 }
@@ -201,6 +282,26 @@ fn csv_rows(text: &str) -> Vec<Vec<Zeroizing<String>>> {
     rows
 }
 
+/// Columns that hold housekeeping, not anything to miss.
+const CSV_HOUSEKEEPING: &[&str] = &[
+    "category",
+    "createtime",
+    "fav",
+    "favorite",
+    "formactionorigin",
+    "guid",
+    "httprealm",
+    "id",
+    "modifytime",
+    "reprompt",
+    "tags",
+    "timecreated",
+    "timelastused",
+    "timepasswordchanged",
+    "uuid",
+    "vault",
+];
+
 fn csv_export(text: &str) -> Result<Import, Error> {
     let mut rows = csv_rows(text).into_iter();
     let header: Vec<String> = rows
@@ -236,6 +337,8 @@ fn csv_export(text: &str) -> Result<Import, Error> {
         ));
     }
 
+    let read = [title, url, username, password, notes, otp, folder, kind];
+
     let format = if header == ["title", "url", "username", "password", "notes", "otpauth"] {
         "Safari or Apple Passwords"
     } else if header.iter().any(|h| h == "httprealm") {
@@ -263,6 +366,22 @@ fn csv_export(text: &str) -> Result<Import, Error> {
         let get = |c: Option<usize>| c.and_then(|c| row.get(c)).map(|v| v.as_str());
         let url_value = nonempty(get(url));
         let kind_value = get(kind).unwrap_or("").trim().to_lowercase();
+        let user = nonempty(get(username)).or_else(|| nonempty(get(email)));
+        // Every other column with something in it, email included if there's
+        // a username too.
+        let left_out: Vec<String> = row
+            .iter()
+            .enumerate()
+            .filter(|(c, v)| {
+                !v.trim().is_empty()
+                    && !read.contains(&Some(*c))
+                    && !header
+                        .get(*c)
+                        .is_some_and(|h| CSV_HOUSEKEEPING.contains(&h.as_str()))
+                    && !(Some(*c) == email && user.as_deref() == Some(v.trim()))
+            })
+            .map(|(c, _)| quoted(header.get(c).map_or("", String::as_str)))
+            .collect();
         let parts = LoginParts {
             untitled: nonempty(get(title)).is_none(),
             as_secret: false,
@@ -274,16 +393,27 @@ fn csv_export(text: &str) -> Result<Import, Error> {
             note_only: url_value.as_deref() == Some("http://sn")
                 || matches!(kind_value.as_str(), "note" | "securenote" | "secure note"),
             url: url_value.filter(|u| u != "http://sn"),
-            username: nonempty(get(username)).or_else(|| nonempty(get(email))),
+            username: user,
             password: Zeroizing::new(get(password).unwrap_or("").to_owned()),
             notes: Zeroizing::new(get(notes).unwrap_or("").trim().to_owned()),
             otp: get(otp).map(|o| Zeroizing::new(o.to_owned())),
             extra: Vec::new(),
+            left_out,
         };
-        if parts.password.is_empty() && parts.notes.is_empty() && parts.username.is_none() {
+        if parts.password.is_empty()
+            && parts.notes.is_empty()
+            && parts.username.is_none()
+            && parts.otp.as_ref().is_none_or(|o| o.trim().is_empty())
+        {
+            let empty = parts.left_out.is_empty();
             import.skipped.push(Skipped {
                 title: parts.title,
-                why: "it's empty".into(),
+                why: if empty {
+                    "it's empty".into()
+                } else {
+                    format!("stash can't import {}", parts.left_out.join(", "))
+                },
+                empty,
             });
             continue;
         }
@@ -297,6 +427,31 @@ fn csv_export(text: &str) -> Result<Import, Error> {
 fn str_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
+
+/// What a Bitwarden item holds besides what's read below: housekeeping, and
+/// old passwords.
+const BITWARDEN_KNOWN: &[&str] = &[
+    "archivedDate",
+    "card",
+    "collectionIds",
+    "creationDate",
+    "deletedDate",
+    "favorite",
+    "fields",
+    "folderId",
+    "id",
+    "identity",
+    "key",
+    "login",
+    "name",
+    "notes",
+    "organizationId",
+    "passwordHistory",
+    "reprompt",
+    "revisionDate",
+    "secureNote",
+    "type",
+];
 
 fn bitwarden(text: &str) -> Result<Import, Error> {
     let root: Value = serde_json::from_str(text)
@@ -335,23 +490,45 @@ fn bitwarden(text: &str) -> Result<Import, Error> {
             .into_iter()
             .flatten()
             .filter(|f| f.get("type").and_then(Value::as_u64) != Some(3))
-            .filter_map(|f| {
-                Some((
-                    str_at(f, "name")?.to_owned(),
+            .map(|f| {
+                (
+                    str_at(f, "name").unwrap_or("").to_owned(),
                     Zeroizing::new(f.get("value").map(json_text).unwrap_or_default()),
                     f.get("type").and_then(Value::as_u64) == Some(1),
-                ))
+                )
             })
             .collect();
+        let mut left_out: Vec<String> = unknown_keys(item, BITWARDEN_KNOWN).collect();
         match item.get("type").and_then(Value::as_u64) {
             Some(1) => {
                 let login = item.get("login").cloned().unwrap_or(Value::Null);
-                let url = login
+                let mut urls = login
                     .get("uris")
                     .and_then(Value::as_array)
-                    .and_then(|u| u.first())
-                    .and_then(|u| str_at(u, "uri"))
-                    .and_then(|u| nonempty(Some(u)));
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|u| nonempty(str_at(u, "uri")));
+                let url = urls.next();
+                left_out.extend(more_websites(
+                    urls.filter(|u| Some(u) != url.as_ref()).count(),
+                ));
+                if login.get("fido2Credentials").is_some_and(has_data) {
+                    left_out.push("a passkey".into());
+                }
+                left_out.extend(unknown_keys(
+                    &login,
+                    &[
+                        "autofillOnPageLoad",
+                        "fido2Credentials",
+                        "password",
+                        "passwordRevisionDate",
+                        "totp",
+                        // The first of `uris`, in old exports.
+                        "uri",
+                        "uris",
+                        "username",
+                    ],
+                ));
                 import.entries.push(
                     LoginParts {
                         title,
@@ -367,6 +544,7 @@ fn bitwarden(text: &str) -> Result<Import, Error> {
                         note_only: false,
                         untitled: false,
                         as_secret: false,
+                        left_out,
                     }
                     .into_entry(),
                 );
@@ -377,6 +555,7 @@ fn bitwarden(text: &str) -> Result<Import, Error> {
                     folder,
                     notes,
                     extra,
+                    left_out,
                     note_only: true,
                     ..LoginParts::default()
                 }
@@ -385,6 +564,27 @@ fn bitwarden(text: &str) -> Result<Import, Error> {
             Some(3) => {
                 let card = item.get("card").cloned().unwrap_or(Value::Null);
                 let expiry = expiry(str_at(&card, "expMonth"), str_at(&card, "expYear"));
+                if expiry.is_none() && ["expMonth", "expYear"].iter().any(|k| has_data(&card[*k])) {
+                    left_out.push("its expiry date".into());
+                }
+                left_out.extend(
+                    extra
+                        .iter()
+                        .filter(|(_, value, _)| !value.trim().is_empty())
+                        .map(|(name, ..)| quoted(name)),
+                );
+                left_out.extend(unknown_keys(
+                    &card,
+                    &[
+                        "brand",
+                        "cardholderName",
+                        "code",
+                        "expMonth",
+                        "expYear",
+                        "number",
+                    ],
+                ));
+                let empty = !has_data(&card) && notes.trim().is_empty() && left_out.is_empty();
                 let built = Item::card(&CardDetails {
                     cardholder: str_at(&card, "cardholderName"),
                     number: str_at(&card, "number").unwrap_or(""),
@@ -392,7 +592,7 @@ fn bitwarden(text: &str) -> Result<Import, Error> {
                     cvv: str_at(&card, "code"),
                     ..CardDetails::default()
                 });
-                push_built(&mut import, title, folder, notes, built);
+                push_built(&mut import, title, folder, notes, built, left_out, empty);
             }
             Some(4) => {
                 // An identity: its details as a note.
@@ -412,6 +612,7 @@ fn bitwarden(text: &str) -> Result<Import, Error> {
                         folder,
                         notes: Zeroizing::new(text.trim().to_owned()),
                         extra,
+                        left_out,
                         note_only: true,
                         ..LoginParts::default()
                     }
@@ -421,6 +622,7 @@ fn bitwarden(text: &str) -> Result<Import, Error> {
             _ => import.skipped.push(Skipped {
                 title,
                 why: "stash doesn't import this kind of Bitwarden item".into(),
+                empty: false,
             }),
         }
     }
@@ -436,13 +638,16 @@ fn json_text(v: &Value) -> String {
     }
 }
 
-/// Add a card or bank account, or list why it couldn't be.
+/// Add a card or bank account, or list why it couldn't be (`empty` if there
+/// was nothing in it).
 fn push_built(
     import: &mut Import,
     title: String,
     folder: Option<String>,
     notes: Zeroizing<String>,
     built: Result<Item, Error>,
+    left_out: Vec<String>,
+    empty: bool,
 ) {
     match built {
         Ok(mut item) => {
@@ -453,11 +658,17 @@ fn push_built(
                 title,
                 item,
                 warnings: Vec::new(),
+                left_out,
             });
         }
         Err(e) => import.skipped.push(Skipped {
             title,
-            why: e.to_string(),
+            why: if empty {
+                "it's empty".into()
+            } else {
+                e.to_string()
+            },
+            empty,
         }),
     }
 }
@@ -490,6 +701,7 @@ struct OpField {
 
 /// A 1Password field value is an object with one key naming its type:
 /// `{"concealed": "..."}`, `{"monthYear": 202708}`, `{"email": {...}}`.
+/// `None` if stash can't read all of it, like an attached file.
 fn op_value(value: &Value) -> Option<(String, Zeroizing<String>)> {
     let (kind, inner) = value.as_object()?.iter().next()?;
     let text = match inner {
@@ -500,14 +712,42 @@ fn op_value(value: &Value) -> Option<(String, Zeroizing<String>)> {
             format!("{:02}/{:02}", n % 100, (n / 100) % 100)
         }
         Value::Number(n) => n.to_string(),
-        Value::Object(map) => map.values().find_map(Value::as_str)?.to_owned(),
+        // One value, or it's something else, like a file's name and id.
+        Value::Object(map) if kind != "email" && kind != "address" => {
+            let mut values = map.values().filter(|v| has_data(v));
+            match (values.next(), values.next()) {
+                (Some(Value::String(only)), None) => only.clone(),
+                _ => return None,
+            }
+        }
+        Value::Object(map) if kind == "email" => str_at(inner, "email_address")
+            .or_else(|| map.values().find_map(Value::as_str))?
+            .to_owned(),
+        // Every line of it, the usual ones in the usual order.
+        Value::Object(map) => {
+            let usual = ["street", "city", "state", "zip", "country"];
+            usual
+                .iter()
+                .filter_map(|k| map.get(*k))
+                .chain(
+                    map.iter()
+                        .filter(|(k, _)| !usual.contains(&k.as_str()))
+                        .map(|(_, v)| v),
+                )
+                .map(json_text)
+                .filter(|v| !v.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
         _ => return None,
     };
     Some((kind.clone(), Zeroizing::new(text)))
 }
 
-fn op_fields(details: &Value) -> Vec<OpField> {
+/// Every field with a value, and the names of those stash can't read.
+fn op_fields(details: &Value) -> (Vec<OpField>, Vec<String>) {
     let mut out = Vec::new();
+    let mut unread = Vec::new();
     for section in details
         .get("sections")
         .and_then(Value::as_array)
@@ -520,7 +760,14 @@ fn op_fields(details: &Value) -> Vec<OpField> {
             .into_iter()
             .flatten()
         {
-            let Some((kind, value)) = field.get("value").and_then(op_value) else {
+            let raw = field.get("value").unwrap_or(&Value::Null);
+            let Some((kind, value)) = op_value(raw) else {
+                if has_data(raw) {
+                    let title = nonempty(str_at(field, "title"));
+                    unread.push(quoted(
+                        title.as_deref().or(str_at(field, "id")).unwrap_or(""),
+                    ));
+                }
                 continue;
             };
             if value.trim().is_empty() {
@@ -535,7 +782,39 @@ fn op_fields(details: &Value) -> Vec<OpField> {
             });
         }
     }
-    out
+    (out, unread)
+}
+
+impl OpField {
+    /// Its name in 1Password.
+    fn label(&self) -> &str {
+        if self.title.is_empty() {
+            &self.id
+        } else {
+            &self.title
+        }
+    }
+}
+
+/// The fields of a card or bank account whose value isn't in the item made
+/// from them. Spacing, punctuation, and case don't count: stash tidies
+/// numbers and dates.
+fn op_unmatched(fields: &[OpField], item: &Item) -> Vec<String> {
+    let tidy = |s: &str| -> Zeroizing<String> {
+        let mut out = Zeroizing::new(String::with_capacity(s.len() * 2));
+        for c in s.chars().filter(|c| c.is_alphanumeric()) {
+            out.extend(c.to_uppercase());
+        }
+        out
+    };
+    let saved: Vec<_> = item.fields.iter().map(|f| tidy(&f.value)).collect();
+    fields
+        .iter()
+        // A card's type is its brand, which its number gives.
+        .filter(|f| !(item.kind == Kind::Card && f.id == "type"))
+        .filter(|f| !saved.contains(&tidy(&f.value)))
+        .map(|f| quoted(f.label()))
+        .collect()
 }
 
 /// The field whose id or title matches one of these (case-insensitive).
@@ -604,18 +883,44 @@ fn one_password(bytes: &[u8]) -> Result<Import, Error> {
                 import.skipped.push(Skipped {
                     title,
                     why: "it's archived in 1Password".into(),
+                    empty: false,
                 });
                 continue;
             }
             let notes = Zeroizing::new(str_at(&details, "notesPlain").unwrap_or("").to_owned());
-            let fields = op_fields(&details);
-            let url = nonempty(str_at(&overview, "url")).or_else(|| {
+            let (fields, mut left_out) = op_fields(&details);
+            let mut urls: Vec<String> = Vec::new();
+            for url in nonempty(str_at(&overview, "url")).into_iter().chain(
                 overview
                     .get("urls")
                     .and_then(Value::as_array)
-                    .and_then(|u| u.first())
-                    .and_then(|u| nonempty(str_at(u, "url")))
-            });
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|u| nonempty(str_at(u, "url"))),
+            ) {
+                if !urls.contains(&url) {
+                    urls.push(url);
+                }
+            }
+            // A document's file, wherever this version of the export says so.
+            if ["documentAttributes", "file"]
+                .iter()
+                .any(|k| has_data(&details[*k]) || has_data(&item[*k]))
+            {
+                left_out.push("its attached file".into());
+            }
+            left_out.extend(unknown_keys(
+                &details,
+                &[
+                    "documentAttributes",
+                    "file",
+                    "loginFields",
+                    "notesPlain",
+                    "password",
+                    "passwordHistory",
+                    "sections",
+                ],
+            ));
             match str_at(item, "categoryUuid").unwrap_or("") {
                 kind @ (category::LOGIN | category::PASSWORD | category::API_CREDENTIAL) => {
                     let login_fields = details.get("loginFields").and_then(Value::as_array);
@@ -636,20 +941,49 @@ fn one_password(bytes: &[u8]) -> Result<Import, Error> {
                     let username = designated("username")
                         .or_else(|| op_find(&fields, &["username"]).map(str::to_owned));
                     let otp = fields.iter().find(|f| f.totp).map(|f| f.value.clone());
-                    let used = ["credential", "password", "username"];
+                    let is_used = |f: &&OpField| {
+                        ["credential", "password", "username"]
+                            .contains(&f.id.to_lowercase().as_str())
+                    };
                     let extra = fields
                         .iter()
-                        .filter(|f| !f.totp && !used.contains(&f.id.to_lowercase().as_str()))
-                        .map(|f| {
-                            let label = if f.title.is_empty() { &f.id } else { &f.title };
-                            (label.clone(), f.value.clone(), f.concealed)
-                        })
+                        .filter(|f| !f.totp && !is_used(f))
+                        .map(|f| (f.label().to_owned(), f.value.clone(), f.concealed))
                         .collect();
+                    // Values with nowhere to go: a second 2FA secret, a
+                    // second password, and what a web form was sent.
+                    let saved = |v: &str| {
+                        v.trim() == password.trim()
+                            || username.as_deref().map(str::trim) == Some(v.trim())
+                            || otp.as_ref().is_some_and(|o| o.as_str() == v)
+                    };
+                    left_out.extend(
+                        fields
+                            .iter()
+                            .filter(|f| (f.totp || is_used(f)) && !saved(&f.value))
+                            .map(|f| quoted(f.label())),
+                    );
+                    if str_at(&details, "password").is_some_and(|p| !p.is_empty() && !saved(p)) {
+                        left_out.push("another password".into());
+                    }
+                    left_out.extend(
+                        login_fields
+                            .into_iter()
+                            .flatten()
+                            // Not the form's checkboxes and buttons.
+                            .filter(|f| !matches!(str_at(f, "fieldType"), Some("B" | "C" | "I")))
+                            .filter(|f| {
+                                str_at(f, "value")
+                                    .is_some_and(|v| !v.trim().is_empty() && !saved(v))
+                            })
+                            .map(|f| quoted(str_at(f, "name").unwrap_or(""))),
+                    );
+                    left_out.extend(more_websites(urls.len().saturating_sub(1)));
                     import.entries.push(
                         LoginParts {
                             title,
                             folder: folder.clone(),
-                            url,
+                            url: urls.into_iter().next(),
                             username: nonempty(username.as_deref()),
                             password: Zeroizing::new(password),
                             notes,
@@ -660,56 +994,83 @@ fn one_password(bytes: &[u8]) -> Result<Import, Error> {
                             // 1Password's Password and API Credential items
                             // are single secrets, like stash's secret items.
                             as_secret: kind != category::LOGIN,
+                            left_out,
                         }
                         .into_entry(),
                     );
                 }
-                category::CARD => {
-                    let built = Item::card(&CardDetails {
-                        cardholder: op_find(
-                            &fields,
-                            &["cardholder", "cardholder name", "name on card"],
-                        ),
-                        number: op_find(&fields, &["ccnum", "number", "card number"]).unwrap_or(""),
-                        expiry: op_find(&fields, &["expiry", "expiry date", "expires"]),
-                        cvv: op_find(&fields, &["cvv", "verification number", "security code"]),
-                        pin: op_find(&fields, &["pin"]),
-                        billing_zip: op_find(&fields, &["zip", "billing zip", "postal code"]),
-                    });
-                    push_built(&mut import, title, folder.clone(), notes, built);
-                }
-                category::BANK => {
-                    let built = Item::bank(&BankDetails {
-                        bank: op_find(&fields, &["bankname", "bank name"]),
-                        holder: op_find(&fields, &["owner", "name on account", "account holder"]),
-                        account_type: op_find(&fields, &["accounttype", "type", "account type"])
+                kind @ (category::CARD | category::BANK) => {
+                    let built = if kind == category::CARD {
+                        Item::card(&CardDetails {
+                            cardholder: op_find(
+                                &fields,
+                                &["cardholder", "cardholder name", "name on card"],
+                            ),
+                            number: op_find(&fields, &["ccnum", "number", "card number"])
+                                .unwrap_or(""),
+                            expiry: op_find(&fields, &["expiry", "expiry date", "expires"]),
+                            cvv: op_find(&fields, &["cvv", "verification number", "security code"]),
+                            pin: op_find(&fields, &["pin"]),
+                            billing_zip: op_find(&fields, &["zip", "billing zip", "postal code"]),
+                        })
+                    } else {
+                        Item::bank(&BankDetails {
+                            bank: op_find(&fields, &["bankname", "bank name"]),
+                            holder: op_find(
+                                &fields,
+                                &["owner", "name on account", "account holder"],
+                            ),
+                            account_type: op_find(
+                                &fields,
+                                &["accounttype", "type", "account type"],
+                            )
                             .map(|t| t.trim()),
-                        routing: op_find(&fields, &["routingno", "routing number"]),
-                        account_number: op_find(&fields, &["accountno", "account number"]),
-                        iban: op_find(&fields, &["iban"]),
-                        swift: op_find(&fields, &["swift"]),
-                        pin: op_find(&fields, &["telephonepin", "pin"]),
-                    });
-                    push_built(&mut import, title, folder.clone(), notes, built);
+                            routing: op_find(&fields, &["routingno", "routing number"]),
+                            account_number: op_find(&fields, &["accountno", "account number"]),
+                            iban: op_find(&fields, &["iban"]),
+                            swift: op_find(&fields, &["swift"]),
+                            pin: op_find(&fields, &["telephonepin", "pin"]),
+                        })
+                    };
+                    if let Ok(item) = &built {
+                        left_out.extend(op_unmatched(&fields, item));
+                    }
+                    if !urls.is_empty() {
+                        left_out.push("its website".into());
+                    }
+                    let empty = fields.is_empty() && notes.trim().is_empty() && left_out.is_empty();
+                    push_built(
+                        &mut import,
+                        title,
+                        folder.clone(),
+                        notes,
+                        built,
+                        left_out,
+                        empty,
+                    );
                 }
                 category::SSH_KEY => import.skipped.push(Skipped {
                     title,
                     why: "SSH keys: export the private key from 1Password, then `stash ssh import`"
                         .into(),
+                    empty: false,
                 }),
                 other => {
                     // Notes, and kinds stash has no form for (identities,
                     // licenses, ...): a note with every field written out.
                     let mut text = notes.as_str().to_owned();
                     for f in &fields {
-                        let label = if f.title.is_empty() { &f.id } else { &f.title };
-                        text.push_str(&format!("\n{label}: {}", f.value.as_str()));
+                        text.push_str(&format!("\n{}: {}", f.label(), f.value.as_str()));
+                    }
+                    for url in &urls {
+                        text.push_str(&format!("\nwebsite: {url}"));
                     }
                     let mut entry = LoginParts {
                         title,
                         folder: folder.clone(),
                         notes: Zeroizing::new(text.trim().to_owned()),
                         note_only: true,
+                        left_out,
                         ..LoginParts::default()
                     }
                     .into_entry();
@@ -796,7 +1157,7 @@ mod tests {
         assert!(aws.item.has_otp());
         let broken = &import.entries[1];
         assert!(!broken.item.has_otp());
-        assert!(broken.warnings[0].contains("2FA secret was left out"));
+        assert!(broken.left_out[0].contains("its 2FA secret ("));
     }
 
     #[test]
@@ -940,5 +1301,148 @@ mod tests {
             summarize(import.entries.iter().map(|e| &e.item)),
             "1 bank account, 1 card, 1 login, 1 note, 1 secret"
         );
+    }
+
+    /// What was left out of each entry.
+    fn left_out(import: &Import) -> Vec<String> {
+        import
+            .entries
+            .iter()
+            .map(|e| e.left_out.join(", "))
+            .collect()
+    }
+
+    #[test]
+    fn csv_columns_it_cant_use_are_left_out() {
+        let bitwarden = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n\
+                         ,1,login,Both,,PIN: 9,0,https://a.example,me,pw,\n\
+                         ,,login,Fields only,,PIN: 9,0,,,,\n\
+                         ,1,login,Nothing,,,0,,,,\n\
+                         ,,login,Codes,,,0,https://b.example,,,JBSWY3DPEHPK3PXP\n";
+        let import = read(bitwarden.as_bytes()).unwrap();
+        assert_eq!(left_out(&import), ["“fields”", ""]);
+        assert!(import.entries[1].item.has_otp());
+        let skipped: Vec<_> = import
+            .skipped
+            .iter()
+            .map(|s| (s.why.as_str(), s.empty))
+            .collect();
+        assert_eq!(
+            skipped,
+            [("stash can't import “fields”", false), ("it's empty", true),]
+        );
+
+        // An email is the username only if there isn't one; a row can also
+        // be longer than the header.
+        let proton = "type,name,url,email,username,password,note,totp,createTime,modifyTime,vault\n\
+                      login,A,https://a.example,me@x.com,me,pw,,,1,2,Personal\n\
+                      login,B,https://b.example,me@x.com,,pw,,,1,2,Personal\n\
+                      login,C,https://c.example,me@x.com,me@x.com,pw,,,1,2,Personal,extra\n\
+                      note,D,https://d.example,,me,pw,text,,1,2,Personal\n";
+        assert_eq!(
+            left_out(&read(proton.as_bytes()).unwrap()),
+            [
+                "“email”",
+                "",
+                "an unnamed field",
+                "its username, its password, its website"
+            ]
+        );
+        // Firefox's own columns are housekeeping.
+        let firefox = "\"url\",\"username\",\"password\",\"httpRealm\",\"formActionOrigin\",\"guid\",\"timeCreated\",\"timeLastUsed\",\"timePasswordChanged\"\n\
+                       \"https://a.example\",\"me\",\"pw\",,\"https://a.example\",\"{1}\",\"1\",\"2\",\"3\"\n";
+        assert_eq!(left_out(&read(firefox.as_bytes()).unwrap()), [""]);
+    }
+
+    #[test]
+    fn bitwarden_parts_it_cant_use_are_left_out() {
+        let json = r#"{"encrypted": false, "items": [
+            {"id": "1", "organizationId": null, "folderId": null, "type": 1, "reprompt": 0,
+             "name": "Plain", "notes": null, "favorite": true, "collectionIds": null,
+             "revisionDate": "2026", "creationDate": "2026", "deletedDate": null,
+             "passwordHistory": [{"lastUsedDate": "2025", "password": "old"}],
+             "login": {"uris": [{"match": null, "uri": "https://a.example"}], "username": "me",
+                       "password": "pw", "totp": null, "fido2Credentials": []}},
+            {"type": 1, "name": "Parts", "sparkles": "x",
+             "fields": [{"name": "Seat", "value": "1A", "type": 0}, {"name": "seat", "value": "2B", "type": 0},
+                        {"name": "seat", "value": "1A", "type": 0}, {"name": null, "value": "v", "type": 1},
+                        {"name": "Linked", "value": null, "type": 3}],
+             "login": {"uris": [{"uri": ""}, {"uri": "https://a.example"}, {"uri": "https://b.example"}],
+                       "username": "me", "password": null, "fido2Credentials": [{"keyValue": "k"}]}},
+            {"type": 3, "name": "Visa", "fields": [{"name": "Bank PIN", "value": "9999", "type": 1}],
+             "card": {"brand": "Visa", "number": "4242424242424242", "expMonth": null, "expYear": "2030"}},
+            {"type": 3, "name": "Blank", "card": {"number": null, "brand": ""}},
+            {"type": 3, "name": "Only a note", "notes": "n", "card": {}}]}"#;
+        let import = read(json.as_bytes()).unwrap();
+        assert_eq!(
+            left_out(&import),
+            [
+                "",
+                "“sparkles”, another website, a passkey, “seat”, an unnamed field",
+                "its expiry date, “Bank PIN”"
+            ]
+        );
+        assert_eq!(import.entries[1].item.url(), Some("https://a.example"));
+        let empty: Vec<bool> = import.skipped.iter().map(|s| s.empty).collect();
+        assert_eq!(empty, [true, false]);
+    }
+
+    #[test]
+    fn onepassword_parts_it_cant_use_are_left_out() {
+        let data = r#"{"accounts": [{"vaults": [{"items": [
+            {"categoryUuid": "001", "overview": {"title": "Login", "url": "https://a.example", "tags": ["t"],
+              "urls": [{"url": "https://a.example"}, {"url": "https://b.example"}, {"url": "https://c.example"}]},
+             "details": {"passwordHistory": [{"value": "old"}], "loginFields": [
+                 {"designation": "username", "value": "me", "name": "u", "fieldType": "T"},
+                 {"designation": "password", "value": "pw", "name": "p", "fieldType": "P"},
+                 {"designation": "", "value": "pw", "name": "p2", "fieldType": "P"},
+                 {"designation": "", "value": "✓", "name": "remember", "fieldType": "C"},
+                 {"designation": "", "value": "branch 7", "name": "branch", "fieldType": "T"}],
+               "sections": [{"fields": [
+                 {"id": "T1", "title": "code", "value": {"totp": "JBSWY3DPEHPK3PXP"}},
+                 {"id": "T2", "title": "second code", "value": {"totp": "GEZDGNBVGY3TQOJQ"}},
+                 {"id": "f", "title": "scan", "value": {"file": {"fileName": "s.pdf", "documentId": "d"}}},
+                 {"id": "m", "title": "mail", "value": {"email": {"email_address": "r@x.com", "provider": "x"}}},
+                 {"id": "n", "title": "nothing", "value": {"string": ""}}]}]}},
+            {"categoryUuid": "002", "overview": {"title": "Visa", "url": "https://bank.example"},
+             "details": {"sections": [{"fields": [
+               {"id": "type", "title": "type", "value": {"creditCardType": "visa"}},
+               {"id": "ccnum", "title": "number", "value": {"creditCardNumber": "4242 4242 4242 4242"}},
+               {"id": "expiry", "title": "expiry date", "value": {"monthYear": 202708}},
+               {"id": "validFrom", "title": "valid from", "value": {"monthYear": 202401}}]}]}},
+            {"categoryUuid": "101", "overview": {"title": "Bank"},
+             "details": {"sections": [{"fields": [
+               {"id": "accountNo", "title": "account number", "value": {"string": "000123456789"}},
+               {"id": "swift", "title": "SWIFT", "value": {"string": "chasus33"}},
+               {"id": "branchPhone", "title": "phone", "value": {"phone": "555-0100"}}]}]}},
+            {"categoryUuid": "006", "overview": {"title": "Scan"},
+             "details": {"documentAttributes": {"fileName": "p.pdf", "documentId": "d1"}}},
+            {"categoryUuid": "004", "overview": {"title": "Me", "url": "https://me.example"},
+             "details": {"sections": [{"fields": [{"id": "address", "title": "address", "value": {"address":
+               {"street": "1 Main St", "city": "Springfield", "country": "us", "zip": "62704", "state": "IL"}}}]}]}},
+            {"categoryUuid": "002", "overview": {"title": "Blank"}, "details": {"sections": []}}
+          ]}]}]}"#;
+        let import = read(&pux(data)).unwrap();
+        assert_eq!(
+            left_out(&import),
+            [
+                "“scan”, “second code”, “branch”, 2 more websites",
+                "“valid from”, its website",
+                "“phone”",
+                "its attached file",
+                ""
+            ]
+        );
+        assert_eq!(value(&import.entries[0], "mail"), "r@x.com");
+        assert_eq!(
+            import.entries[4].item.notes,
+            "address: 1 Main St, Springfield, IL, 62704, us\nwebsite: https://me.example"
+        );
+        assert!(import.skipped[0].empty);
+        // The names, never the values.
+        let remarks: String = import.entries.iter().flat_map(Entry::remarks).collect();
+        for secret in ["branch 7", "GEZD", "555-0100"] {
+            assert!(!remarks.contains(secret), "{remarks}");
+        }
     }
 }
