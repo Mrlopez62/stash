@@ -212,18 +212,21 @@ struct LockView: View {
                 .foregroundStyle(Color.vaultInk)
             }
             HStack {
-                SecureField("Vault password", text: $password, prompt: fieldHint("Vault password"))
-                    .textContentType(.password)
-                    .focused($focused)
-                    .tint(.keyholeAmber) // the cursor
-                    .submitLabel(.go)
-                    .onSubmit(submit)
-                    .font(.plex(16))
+                LabeledField("Vault password") { label in
+                    SecureField(label, text: $password, prompt: fieldHint("Type it to unlock"))
+                        .textContentType(.password)
+                        .focused($focused)
+                        .tint(.keyholeAmber) // the cursor
+                        .submitLabel(.go)
+                        .onSubmit(submit)
+                        .font(.plex(16))
+                }
                 Button(action: submit) {
                     Image(systemName: "arrow.right.circle.fill").font(.system(size: 26))
                 }
+                .accessibilityLabel("Unlock")
                 // Amber only when it's the main way in.
-                .tint(model.faceIDEnrolled ? .inkSecondary : .keyholeAmber)
+                .tint(model.faceIDEnrolled ? .inkSecondary : .amberText)
                 .disabled(password.isEmpty || model.busy)
             }
             .padding(.horizontal, 14).padding(.vertical, 10)

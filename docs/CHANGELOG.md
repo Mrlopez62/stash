@@ -5,16 +5,16 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 ## [Unreleased]
 
 ### Added
-- **Use the Mac app's item list from the keyboard.** Tab to the list or click an item, then use the up and down arrows to move, Return to copy the item's password or main value, and Escape to close it. VoiceOver reads each item as one button, with its copy actions.
+- **Use the Mac app's item list from the keyboard.** Tab to the list or click an item, then use the up and down arrows to move, Return to copy the item's password or main value (⇧Return for its username, ⌥Return for its 2FA code), and Escape to close it. VoiceOver reads each item as one button, with its copy actions.
 
 ### Changed
-- **iPhone forms keep a label above each field,** so you can tell what each one holds once it's filled in. The hints in empty fields are darker, too.
+- **iPhone forms and the lock screen keep a label above each field,** so you can tell what each one holds once it's filled in. The hints in empty fields are darker, too, and VoiceOver names each field, filled or not.
 - **One prompt instead of two when a new request also uses a card.** In an unlocked session, `stash run` and `stash inject` with a new or changed file that asks for a card, bank account, or SSH key, `stash import` with cards or bank accounts, and `stash export --phone` asked for Touch ID (or your master password) twice in a row. Now one prompt covers both, and it starts by saying it uses a card, bank account, or SSH key. Declining it stops the command, so a declined import adds nothing. Before, declining only the cards still imported the rest.
 - **`STASH_PASSWORD` that isn't valid text is an error.** Before, stash ignored it and asked in the terminal.
 
 ### Fixed
 - **The iPhone app's logo is drawn whole.** A dark notch cut through its keyhole.
-- **"Save" and "Scan Card" on the iPhone, and the outline around the field you're typing in on the Mac, are easy to see in light mode.**
+- **"Save", "Scan Card", and the unlock arrow on the iPhone, and the outline around the field you're typing in on the Mac, are easy to see in light mode.**
 - **Copying from the Mac app's item list asks for your master password when it's needed.** For a card or bank account without Touch ID, the copy button did nothing, because the prompt and any error went to Quick Access instead.
 - **The Mac app always shows the item you picked last,** even if an earlier one was slow to load.
 - **An empty category in the Mac app says so,** like "No SSH keys yet", instead of "No items match “”".
