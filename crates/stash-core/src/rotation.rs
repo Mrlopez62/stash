@@ -411,6 +411,8 @@ mod tests {
         for refused in [
             v.add("k", b"x", true),
             v.put("k", &Item::note("x"), true),
+            v.add_item("k", &Item::note("x"), true),
+            v.add_item("k", &Item::login(None, "x", None), true),
             v.remove("k"),
         ] {
             assert!(matches!(refused, Err(Error::UnfinishedRotation(_))));

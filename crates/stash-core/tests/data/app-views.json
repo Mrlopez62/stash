@@ -13,6 +13,7 @@
       "has_notes": false,
       "kind": "secret",
       "name": "api/blob",
+      "password_history": [],
       "rotation": null,
       "subtitle": null,
       "updated": 0
@@ -44,6 +45,7 @@
       "has_notes": false,
       "kind": "secret",
       "name": "api/rotated",
+      "password_history": [],
       "rotation": {
         "asks": [],
         "delete_at": null,
@@ -71,6 +73,7 @@
       "has_notes": false,
       "kind": "secret",
       "name": "api/token",
+      "password_history": [],
       "rotation": {
         "asks": [],
         "delete_at": null,
@@ -111,6 +114,7 @@
       "has_notes": false,
       "kind": "bank",
       "name": "banks/chase",
+      "password_history": [],
       "rotation": null,
       "subtitle": "Chase · Checking •••• 6789",
       "updated": 1700000000
@@ -151,6 +155,7 @@
       "has_notes": false,
       "kind": "card",
       "name": "cards/visa",
+      "password_history": [],
       "rotation": null,
       "subtitle": "Visa •••• 4242 · 08/27",
       "updated": 1700000000
@@ -182,6 +187,7 @@
       "has_notes": true,
       "kind": "login",
       "name": "logins/github",
+      "password_history": [],
       "rotation": null,
       "subtitle": null,
       "updated": 1700000000
@@ -194,6 +200,7 @@
       "has_notes": true,
       "kind": "note",
       "name": "notes/wifi",
+      "password_history": [],
       "rotation": null,
       "subtitle": null,
       "updated": 1700000000
@@ -221,6 +228,7 @@
       "has_notes": false,
       "kind": "ssh",
       "name": "ssh/laptop",
+      "password_history": [],
       "rotation": null,
       "subtitle": "Ed25519 · SHA256:INR0yPSk0yuh…",
       "updated": 1700000000

@@ -25,6 +25,9 @@ pub struct ItemView {
     pub rotation: Option<RotationView>,
     pub created: u64,
     pub updated: u64,
+    /// When each password in a login's history was replaced, newest first
+    /// (0 when unknown). The passwords are revealed one at a time.
+    pub password_history: Vec<u64>,
 }
 
 /// Where a secret's rotation is, and which of its fields that involves, so
@@ -140,6 +143,7 @@ impl ItemView {
             rotation: RotationView::of(item),
             created: item.created,
             updated: item.updated,
+            password_history: item.password_history.iter().map(|o| o.replaced).collect(),
         }
     }
 

@@ -19,6 +19,8 @@ enum EditChange: Equatable {
         var label: String
         var value: String
     }
+    /// Clear a login's password history.
+    case clearPasswordHistory
 
     var params: [String: Any] {
         switch self {
@@ -28,6 +30,7 @@ enum EditChange: Equatable {
             ["op": "rotate", "value": value, "fields": fields.map { ["label": $0.label, "value": $0.value] }]
         case .confirmRevoked: ["op": "confirm_revoked"]
         case .undoRotation: ["op": "undo_rotation"]
+        case .clearPasswordHistory: ["op": "clear_password_history"]
         }
     }
 }

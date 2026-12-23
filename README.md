@@ -47,6 +47,8 @@ open ~/Applications/stash.app
 - **Set up 2FA from the QR code.** In a login's Two-factor field, choose **Scan QR**: stash reads the code straight off your screen, even from a window behind stash. You can also paste or drop a screenshot. It fills in the item's name and username from the code.
 - **Add a login's 2FA to your phone.** The QR button on the one-time password shows a code that Google Authenticator, Authy, or the iOS Passwords app can scan. It never shows the secret as text, and it closes itself after a minute.
 - **Recovery codes.** Paste a site's 2FA backup codes into a login, one per line. They stay hidden until you reveal them, and each has its own copy button.
+- **Password Check.** Lists logins with weak, reused, or similar passwords, says why, and links to where you change them. It can also check for leaked passwords with Have I Been Pwned: that's off until you turn it on, and sends only the first 5 characters of each password's hash.
+- **Password history.** A login keeps its last 5 replaced passwords, hidden until you reveal them, in case a change goes wrong.
 - **Touch ID unlock** and a built-in **password generator**. The app locks itself after 10 idle minutes.
 - **Safer copies.** They're marked concealed, so clipboard-history apps skip them. They stay on this Mac (no Universal Clipboard) and are cleared after 30 seconds.
 - **The same vault as the CLI.** Everything you add in the app works with `stash run`, `stash inject`, and the MCP server, and the other way round.
@@ -297,6 +299,7 @@ stash ls --long                          # kind, username, website, 2FA for ever
 
 stash edit github --generate             # new random password
 stash edit github --otp                  # add or replace 2FA
+stash edit github --clear-history        # clear its password history
 stash edit github --set recovery-email=me@example.com --unset website
 
 stash generate --length 32 --no-symbols  # just a password

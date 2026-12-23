@@ -13,6 +13,9 @@
 //! - **Values only on demand.** `list` and `item` never include passwords,
 //!   2FA secrets, or notes. The app asks for one value at a time (`reveal`,
 //!   `otp`) when you click to show or copy it.
+//! - **No network.** `breach_prefixes` gives the app 5-character hash
+//!   prefixes to look up, and `breach_answer` takes what came back. The
+//!   app never gets a password or a full hash.
 //! - **Card scans only echo.** `scan_card` returns the card number, expiry,
 //!   and name found in text the app itself sent, and keeps nothing.
 
@@ -23,6 +26,7 @@ use std::time::Duration;
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use stash_core::breach::Breaches;
 use stash_core::generate::{self, Rules};
 use stash_core::name::NameRequest;
 use stash_core::otp::Totp;
@@ -157,6 +161,8 @@ struct Server<P: Prompt> {
     vault_path: PathBuf,
     idle_timeout: Duration,
     guard: Guard<P>,
+    /// Which passwords were in breaches, for this run of the app.
+    breaches: Breaches,
 }
 
 impl<P: Prompt> Server<P> {
@@ -173,6 +179,7 @@ impl<P: Prompt> Server<P> {
             guard: Guard::new(vault_path.clone(), policy, prompt),
             vault_path,
             idle_timeout,
+            breaches: Breaches::default(),
         }
     }
 
@@ -208,6 +215,11 @@ impl<P: Prompt> Server<P> {
             "edit" => self.edit(&params),
             "delete" => self.delete(&params),
             "key_uses" => self.key_uses(&params),
+            "findings" => self.findings(&params),
+            "dismiss_finding" => self.dismiss_finding(&params),
+            "breach_prefixes" => self.breach_prefixes(),
+            "breach_answer" => self.breach_answer(&params),
+            "reveal_old_password" => self.reveal_old_password(&params),
             "ssh_generate" => self.ssh_generate(&params),
             "ssh_import" => self.ssh_import(&params),
             "import_preview" => import_preview(&params),
@@ -527,6 +539,89 @@ impl<P: Prompt> Server<P> {
         Ok(json!({}))
     }
 
+    /// What's wrong with the logins' passwords, never the passwords. Says
+    /// nothing about breaches unless `breaches` is true: the user turns that
+    /// on.
+    fn findings(&mut self, params: &Value) -> Reply {
+        let breaches = bool_param(params, "breaches")?;
+        // Locked first, so the borrow of what's known can go alongside.
+        let known = std::mem::take(&mut self.breaches);
+        let reply = self.vault().and_then(|vault| {
+            let found = vault.findings(breaches.then_some(&known))?;
+            Ok(json!({ "findings": found }))
+        });
+        self.breaches = known;
+        reply
+    }
+
+    /// Stop warning about a login's current password, or start again.
+    /// `password_tag` and `breached` come from the warning shown: which
+    /// password it was about, and whether it included a breach.
+    fn dismiss_finding(&mut self, params: &Value) -> Reply {
+        let name = name_param(params, "name")?;
+        let dismissed = bool_param(params, "dismissed")?;
+        let mut vault = self.vault()?;
+        if vault.kind(&name)? != stash_core::Kind::Login {
+            return Err(Failure::params("only logins have password findings"));
+        }
+        if dismissed {
+            let tag = string_param(params, "password_tag")?;
+            vault.dismiss_finding(&name, &tag, bool_param(params, "breached")?)?;
+        } else {
+            let edit = Edit {
+                changes: vec![Change::RestoreFinding],
+                ..Edit::default()
+            };
+            vault.edit(&name, &edit)?;
+        }
+        Ok(json!({}))
+    }
+
+    /// The hash prefixes to look up, for the app to fetch.
+    fn breach_prefixes(&mut self) -> Reply {
+        let known = std::mem::take(&mut self.breaches);
+        let reply = self
+            .vault()
+            .and_then(|vault| Ok(json!({ "prefixes": known.to_check(&vault)? })));
+        self.breaches = known;
+        reply
+    }
+
+    /// The service's answer for one prefix.
+    fn breach_answer(&mut self, params: &Value) -> Reply {
+        let prefix = string_param(params, "prefix")?;
+        let answer = string_param(params, "answer")?;
+        let mut known = std::mem::take(&mut self.breaches);
+        let reply = self.vault().and_then(|vault| {
+            known.record(&vault, &prefix, &answer)?;
+            Ok(json!({}))
+        });
+        self.breaches = known;
+        reply
+    }
+
+    /// One password from a login's history, on demand: by its place, and
+    /// when it was replaced, so a change in the meantime can't show another.
+    fn reveal_old_password(&mut self, params: &Value) -> Reply {
+        let name = name_param(params, "name")?;
+        let number = |key: &str| {
+            params
+                .get(key)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| Failure::params(format!("missing `{key}`")))
+        };
+        let (index, replaced) = (number("index")?, number("replaced")?);
+        let item = self.vault()?.item(&name)?;
+        let old = usize::try_from(index)
+            .ok()
+            .and_then(|i| item.password_history.get(i))
+            .filter(|old| old.replaced == replaced)
+            .ok_or_else(|| {
+                Failure::new(code::NOT_FOUND, "that password is no longer in the history")
+            })?;
+        Ok(json!({ "value": old.password }))
+    }
+
     /// Import the chosen entries (`indices`, from `import_preview`) of an
     /// export file. Never overwrites; cards and bank accounts need the
     /// sensitive key.
@@ -684,6 +779,13 @@ fn string_param(params: &Value, key: &str) -> std::result::Result<String, Failur
         .get(key)
         .and_then(Value::as_str)
         .map(str::to_owned)
+        .ok_or_else(|| Failure::params(format!("missing `{key}`")))
+}
+
+fn bool_param(params: &Value, key: &str) -> std::result::Result<bool, Failure> {
+    params
+        .get(key)
+        .and_then(Value::as_bool)
         .ok_or_else(|| Failure::params(format!("missing `{key}`")))
 }
 
@@ -940,6 +1042,126 @@ mod tests {
         );
         let code = |s: &str| stash_core::otp::Totp::parse(s).unwrap().code_at(0);
         assert_eq!(code(uri), code("JBSWY3DPEHPK3PXP"));
+    }
+
+    #[test]
+    fn findings_say_whats_wrong_without_the_password() {
+        let mut f = Fixture::new();
+        f.github();
+        let r = f.ok("findings", json!({ "breaches": false }));
+        let found = &r["findings"][0];
+        assert_eq!(found["name"], "github");
+        assert_eq!(found["weak"], true);
+        assert_eq!(
+            found["change_url"],
+            "https://github.com/.well-known/change-password"
+        );
+        assert!(!r.to_string().contains("hunter2!"));
+
+        let tag = found["password_tag"].clone();
+        let dismiss = |on: bool| json!({ "name": "github", "dismissed": on, "breached": false, "password_tag": tag });
+        f.ok("dismiss_finding", dismiss(true));
+        let r = f.ok("findings", json!({ "breaches": false }));
+        assert_eq!(r["findings"][0]["dismissed"], true);
+        f.ok("dismiss_finding", dismiss(false));
+        let r = f.ok("findings", json!({ "breaches": false }));
+        assert_eq!(r["findings"][0]["dismissed"], false);
+
+        // The password changed since that warning was shown, say in the
+        // browser: the new one's warning stays.
+        f.ok(
+            "edit",
+            json!({ "name": "github", "edit": { "changes": [{ "op": "set_main", "value": "hunter3!" }] } }),
+        );
+        let (c, why) = f.err("dismiss_finding", dismiss(true));
+        assert_eq!(c, code::FAILED);
+        assert!(why.contains("changed") && !why.contains("hunter"), "{why}");
+        let r = f.ok("findings", json!({ "breaches": false }));
+        assert_eq!(r["findings"][0]["dismissed"], false);
+    }
+
+    #[test]
+    fn only_a_logins_warning_can_be_dismissed() {
+        let mut f = Fixture::new();
+        f.ok(
+            "save",
+            json!({ "name": "wifi", "kind": "note", "fields": [], "notes": "n" }),
+        );
+        let (c, _) = f.err(
+            "dismiss_finding",
+            json!({ "name": "wifi", "dismissed": true, "breached": false, "password_tag": "" }),
+        );
+        assert_eq!(c, code::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn breaches_are_looked_up_by_prefix_and_only_shown_if_asked() {
+        let mut f = Fixture::new();
+        f.ok(
+            "save",
+            json!({ "name": "a", "kind": "login", "fields": [
+                { "label": "password", "kind": "concealed", "value": "password" }]}),
+        );
+        // SHA-1 of "password".
+        let asked = f.ok("breach_prefixes", json!({}));
+        assert_eq!(asked, json!({ "prefixes": ["5BAA6"] }));
+        let (c, _) = f.err(
+            "breach_answer",
+            json!({ "prefix": "5BAA6", "answer": "<html>" }),
+        );
+        assert_eq!(c, code::FAILED);
+        f.ok(
+            "breach_answer",
+            json!({ "prefix": "5BAA6", "answer": "1E4C9B93F3F0682250B6CF8331B7EE68FD8:9\r\n" }),
+        );
+        assert_eq!(f.ok("breach_prefixes", json!({}))["prefixes"], json!([]));
+        let breached = |f: &mut Fixture, on: bool| {
+            f.ok("findings", json!({ "breaches": on }))["findings"][0]["breached"].clone()
+        };
+        assert_eq!(breached(&mut f, true), 9);
+        assert_eq!(breached(&mut f, false), Value::Null);
+
+        // Locked, nothing is said; unlocked again, it's still known.
+        f.ok("lock", json!({}));
+        for (method, params) in [
+            ("findings", json!({ "breaches": true })),
+            ("breach_prefixes", json!({})),
+        ] {
+            assert_eq!(f.err(method, params).0, code::LOCKED);
+        }
+        f.ok(
+            "unlock",
+            json!({ "method": "password", "password": "correct horse" }),
+        );
+        assert_eq!(breached(&mut f, true), 9);
+    }
+
+    #[test]
+    fn old_passwords_are_revealed_one_at_a_time() {
+        let mut f = Fixture::new();
+        f.github();
+        f.ok(
+            "edit",
+            json!({ "name": "github", "edit": { "changes": [
+                { "op": "set_main", "value": "brand-new" }] } }),
+        );
+        let item = f.ok("item", json!({ "name": "github" }));
+        assert!(!item.to_string().contains("hunter2!"));
+        let replaced = item["password_history"][0].clone();
+        let ask = |replaced: &Value| json!({ "name": "github", "index": 0, "replaced": replaced });
+        assert_eq!(
+            f.ok("reveal_old_password", ask(&replaced))["value"],
+            "hunter2!"
+        );
+        let (c, _) = f.err("reveal_old_password", ask(&json!(1)));
+        assert_eq!(c, code::NOT_FOUND);
+        f.ok(
+            "edit",
+            json!({ "name": "github", "edit": { "changes": [
+                { "op": "clear_password_history" }] } }),
+        );
+        let (c, _) = f.err("reveal_old_password", ask(&replaced));
+        assert_eq!(c, code::NOT_FOUND);
     }
 
     #[test]

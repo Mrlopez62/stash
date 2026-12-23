@@ -29,10 +29,14 @@ struct CreateVaultView: View {
         NavigationStack {
             Form {
                 Section {
-                    SecureField("Password", text: $password)
-                        .textContentType(.newPassword)
-                    SecureField("Confirm password", text: $confirm)
-                        .textContentType(.newPassword)
+                    LabeledField("Password") { label in
+                        SecureField(label, text: $password, prompt: fieldHint("At least \(Self.minimumLength) characters"))
+                            .textContentType(.newPassword)
+                    }
+                    LabeledField("Confirm password") { label in
+                        SecureField(label, text: $confirm, prompt: fieldHint("Type it again"))
+                            .textContentType(.newPassword)
+                    }
                 } header: {
                     Text("Choose a password")
                 } footer: {
@@ -167,8 +171,8 @@ struct AddPaymentView: View {
                 case .card: cardFields
                 case .bank: bankFields
                 }
-                // Below the card's details, so the card and its security code
-                // fit on screen together above the keyboard. When editing,
+                // Below the card's details, so the card's back and the security
+                // code field are both in sight above the keyboard. When editing,
                 // the color is set from the card's own screen.
                 if kind == .card, editing == nil {
                     Section("Card Color") {
@@ -177,7 +181,8 @@ struct AddPaymentView: View {
                     }
                 }
                 Section {
-                    TextField(suggestedName, text: $nickname)
+                    TextField("Nickname", text: $nickname, prompt: fieldHint(suggestedName))
+                        .accessibilityLabel("Nickname")
                 } header: {
                     Text("Nickname")
                 }
@@ -234,7 +239,7 @@ struct AddPaymentView: View {
                     // shows what to fix.
                     Button("Save", action: save)
                         .fontWeight(.semibold)
-                        .tint(.keyholeAmber)
+                        .tint(.amberText)
                 }
             }
         }
@@ -249,30 +254,39 @@ struct AddPaymentView: View {
                     Button {
                         scanning = true
                     } label: {
+                        // On the label: the form's own tint would still color the icon.
                         Label("Scan Card", systemImage: "camera.viewfinder")
+                            .foregroundStyle(Color.amberText)
                     }
-                    .tint(.keyholeAmber)
                 }
-                TextField("Card number", text: $draft.number.text)
-                    .keyboardType(.numberPad)
-                    .font(.mono(16))
-                    .onChange(of: draft.number.text) { _, new in
-                        let grouped = CardNumberDisplay.typed(new)
-                        if grouped != new { draft.number.text = grouped }
-                    }
-                    .id(DraftField.cardNumber)
-                TextField("Name on card", text: $draft.cardholder)
-                    .textInputAutocapitalization(.words)
-                // One row, as on the card itself and in the Mac app: it keeps
-                // the card in sight while it turns over for the security code.
-                HStack(spacing: 12) {
-                    TextField("Expiry (MM/YY)", text: $draft.expiry)
+                LabeledField("Card number") { label in
+                    TextField(label, text: $draft.number.text, prompt: fieldHint("1234 5678 9012 3456"))
                         .keyboardType(.numberPad)
                         .font(.mono(16))
+                        .onChange(of: draft.number.text) { _, new in
+                            let grouped = CardNumberDisplay.typed(new)
+                            if grouped != new { draft.number.text = grouped }
+                        }
+                }
+                .id(DraftField.cardNumber)
+                LabeledField("Name on card") { label in
+                    TextField(label, text: $draft.cardholder, prompt: fieldHint("As printed"))
+                        .textInputAutocapitalization(.words)
+                }
+                // One row, as on the card itself and in the Mac app: it keeps
+                // the card's back, where the code shows, in sight while it's typed.
+                HStack(spacing: 12) {
+                    LabeledField("Expiry") { label in
+                        TextField(label, text: $draft.expiry, prompt: fieldHint("MM/YY"))
+                            .keyboardType(.numberPad)
+                            .font(.mono(16))
+                    }
                     Divider()
-                    SecureField("Security code", text: $draft.cvv.text)
-                        .keyboardType(.numberPad)
-                        .focused($cvvFocused)
+                    LabeledField("Security code") { label in
+                        SecureField(label, text: $draft.cvv.text, prompt: fieldHint("CVV"))
+                            .keyboardType(.numberPad)
+                            .focused($cvvFocused)
+                    }
                 }
                 .id(DraftField.expiry)
             } footer: {
@@ -296,10 +310,14 @@ struct AddPaymentView: View {
             }
             .listRowBackground(Color.surface)
             Section {
-                SecureField("PIN", text: $draft.pin.text)
-                    .keyboardType(.numberPad)
-                TextField("Billing ZIP", text: $draft.billingZip)
-                    .keyboardType(.numbersAndPunctuation)
+                LabeledField("PIN") { label in
+                    SecureField(label, text: $draft.pin.text, prompt: fieldHint("Optional"))
+                        .keyboardType(.numberPad)
+                }
+                LabeledField("Billing ZIP") { label in
+                    TextField(label, text: $draft.billingZip, prompt: fieldHint("Optional"))
+                        .keyboardType(.numbersAndPunctuation)
+                }
             }
             .listRowBackground(Color.surface)
         }
@@ -314,10 +332,14 @@ struct AddPaymentView: View {
     private var bankFields: some View {
         Group {
             Section {
-                TextField("Bank", text: $draft.bank)
-                    .textInputAutocapitalization(.words)
-                TextField("Account holder", text: $draft.holder)
-                    .textInputAutocapitalization(.words)
+                LabeledField("Bank") { label in
+                    TextField(label, text: $draft.bank, prompt: fieldHint("Chase"))
+                        .textInputAutocapitalization(.words)
+                }
+                LabeledField("Account holder") { label in
+                    TextField(label, text: $draft.holder, prompt: fieldHint("Name on the account"))
+                        .textInputAutocapitalization(.words)
+                }
                 Picker("Account type", selection: $draft.accountType) {
                     ForEach(ItemDraft.accountTypes, id: \.self) { Text($0.capitalized).tag($0) }
                 }
@@ -325,13 +347,17 @@ struct AddPaymentView: View {
             }
             .listRowBackground(Color.surface)
             Section {
-                TextField("Routing number", text: $draft.routing)
-                    .keyboardType(.numberPad)
-                    .font(.mono(16))
-                    .id(DraftField.routing)
-                SecureField("Account number", text: $draft.accountNumber.text)
-                    .keyboardType(.numberPad)
-                    .id(DraftField.accountNumber)
+                LabeledField("Routing number") { label in
+                    TextField(label, text: $draft.routing, prompt: fieldHint("9 digits (US)"))
+                        .keyboardType(.numberPad)
+                        .font(.mono(16))
+                }
+                .id(DraftField.routing)
+                LabeledField("Account number") { label in
+                    SecureField(label, text: $draft.accountNumber.text, prompt: fieldHint("Up to 17 digits (US)"))
+                        .keyboardType(.numberPad)
+                }
+                .id(DraftField.accountNumber)
             } footer: {
                 if let message = error(.routing) ?? error(.accountNumber) {
                     Text(message).foregroundStyle(Color.danger)
@@ -341,13 +367,17 @@ struct AddPaymentView: View {
             }
             .listRowBackground(Color.surface)
             Section {
-                TextField("IBAN", text: $draft.iban.text)
-                    .textInputAutocapitalization(.characters)
-                    .font(.mono(16))
-                    .id(DraftField.iban)
-                TextField("SWIFT", text: $draft.swift)
-                    .textInputAutocapitalization(.characters)
-                    .font(.mono(16))
+                LabeledField("IBAN") { label in
+                    TextField(label, text: $draft.iban.text, prompt: fieldHint("Optional, outside the US"))
+                        .textInputAutocapitalization(.characters)
+                        .font(.mono(16))
+                }
+                .id(DraftField.iban)
+                LabeledField("SWIFT") { label in
+                    TextField(label, text: $draft.swift, prompt: fieldHint("Optional"))
+                        .textInputAutocapitalization(.characters)
+                        .font(.mono(16))
+                }
             } header: {
                 Text("International")
             } footer: {
@@ -355,8 +385,10 @@ struct AddPaymentView: View {
             }
             .listRowBackground(Color.surface)
             Section {
-                SecureField("PIN", text: $draft.pin.text)
-                    .keyboardType(.numberPad)
+                LabeledField("PIN") { label in
+                    SecureField(label, text: $draft.pin.text, prompt: fieldHint("Optional"))
+                        .keyboardType(.numberPad)
+                }
             }
             .listRowBackground(Color.surface)
         }

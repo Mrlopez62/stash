@@ -83,6 +83,8 @@ struct InspectorView: View {
                         .foregroundStyle(Color.inkSecondary)
                 }
 
+                if let finding = model.finding(for: detail.name) { FindingNotice(finding: finding) }
+
                 if detail.binary {
                     Text("This secret holds binary data. Use `stash get \(detail.name)` in the terminal.")
                         .font(.plex(13))
@@ -110,6 +112,13 @@ struct InspectorView: View {
 
                 if let rotation = detail.rotation, rotation.state == .revoked {
                     OldKeyPanel(detail: detail, rotation: rotation)
+                }
+
+                if !detail.passwordHistory.isEmpty {
+                    PasswordHistoryView(replaced: detail.passwordHistory)
+                        // Start over when it changes, so a revealed password
+                        // can't end up under another's date.
+                        .id(detail.passwordHistory)
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
@@ -310,9 +319,6 @@ struct FieldRow: View {
                     if revealed == nil {
                         Task {
                             revealed = await model.reveal(field.label)
-                            // Hide again after a while.
-                            try? await Task.sleep(for: .seconds(30))
-                            revealed = nil
                         }
                     } else {
                         revealed = nil
@@ -329,6 +335,7 @@ struct FieldRow: View {
                 }
             }
         }
+        .hidesAfterAWhile($revealed)
     }
 
     private func refreshCode() async {
@@ -340,6 +347,21 @@ struct FieldRow: View {
         guard code.count == 6 else { return code }
         return "\(code.prefix(3)) \(code.suffix(3))"
     }
+}
+
+extension View {
+    /// Hide a revealed value again 30 seconds after it was last revealed.
+    func hidesAfterAWhile(_ revealed: Binding<String?>) -> some View {
+        // Hiding it, or revealing it again, starts this over.
+        task(id: revealed.wrappedValue) { await hide(revealed, after: .seconds(30)) }
+    }
+}
+
+/// Hide a revealed value after `delay`, unless cancelled first.
+@MainActor
+func hide(_ revealed: Binding<String?>, after delay: Duration) async {
+    guard revealed.wrappedValue != nil, (try? await Task.sleep(for: delay)) != nil else { return }
+    revealed.wrappedValue = nil
 }
 
 struct CountdownRing: View {

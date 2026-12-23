@@ -32,8 +32,10 @@ struct VaultView: View {
                             .transition(.move(edge: .leading))
                         Rectangle().fill(Color.line).frame(width: 1)
                     }
-                    ItemsPane()
-                        .frame(minWidth: VaultLayout.itemsMin, maxWidth: .infinity)
+                    Group {
+                        if model.filter == .passwordCheck { PasswordCheckPane() } else { ItemsPane() }
+                    }
+                    .frame(minWidth: VaultLayout.itemsMin, maxWidth: .infinity)
                     if docked, let detail = model.detail {
                         Rectangle().fill(Color.line).frame(width: 1)
                         inspector(detail)
@@ -120,6 +122,9 @@ struct Sidebar: View {
                         row(.kind(.card), ItemKind.card.symbol)
                         row(.kind(.bank), ItemKind.bank.symbol)
                         row(.kind(.ssh), ItemKind.ssh.symbol)
+                    }
+                    SidebarSection(title: "Security") {
+                        row(.passwordCheck, "checkmark.shield")
                     }
                     if !model.folders.isEmpty {
                         SidebarSection(title: "Folders") {
@@ -270,7 +275,7 @@ struct ItemsPane: View {
                             + Text(model.scopeCount == 1 ? " item" : " items").font(.plex(13)))
                             .foregroundStyle(Color.inkSecondary)
                             .fixedSize()
-                        SearchField(prompt: "Search \(model.filter.title.lowercased())", text: $model.search)
+                        SearchField(prompt: "Search \(model.filter.phrase)", text: $model.search)
                             .frame(maxWidth: 300)
                         Spacer()
                         Menu {
@@ -334,6 +339,10 @@ struct Columns: Equatable {
 struct ItemTable: View {
     @EnvironmentObject var model: AppModel
     let columns: Columns
+    /// The list has the keyboard: arrows move, Return copies, Escape closes.
+    @FocusState private var focused: Bool
+
+    private var selectionShown: Bool { model.filtered.contains { $0.id == model.selection } }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -355,24 +364,164 @@ struct ItemTable: View {
                            importFile: { model.chooseImportFile() })
                     .frame(maxWidth: .infinity, minHeight: 280)
             } else if model.filtered.isEmpty {
-                Text("No items match “\(model.search)”")
+                Text(model.emptyMessage)
                     .font(.plex(13))
                     .foregroundStyle(Color.inkTertiary)
                     .frame(maxWidth: .infinity, minHeight: 160)
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(model.filtered) { item in
-                            ItemTableRow(item: item, selected: model.selection == item.id, columns: columns)
-                                .onTapGesture { Task { await model.select(model.selection == item.id ? nil : item.id) } }
-                            Rectangle().fill(Color.line.opacity(0.6)).frame(height: 1).padding(.leading, 53)
-                        }
-                    }
-                }
+                list
             }
         }
         // The last row follows the card's corners.
         .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: 12, bottomTrailingRadius: 12, style: .continuous))
+    }
+
+    private var list: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(model.filtered) { item in
+                        let selected = model.selection == item.id
+                        VStack(spacing: 0) {
+                            ItemTableRow(item: item, selected: selected, focused: selected && focused, columns: columns) {
+                                focused = true
+                                Task { await model.select(selected ? nil : item.id) }
+                            }
+                            Rectangle().fill(Color.line.opacity(0.6)).frame(height: 1).padding(.leading, 53)
+                        }
+                        .id(item.id)
+                    }
+                }
+            }
+            .focusable()
+            .focusEffectDisabled()
+            .focused($focused)
+            .onKeyPress(.downArrow) { move(1, proxy) }
+            .onKeyPress(.upArrow) { move(-1, proxy) }
+            .onKeyPress(.return, phases: [.down, .repeat]) { press in
+                // Holding it down copies once, so it asks for approval once.
+                guard press.phase == .down else { return .handled }
+                guard let item = model.filtered.first(where: { $0.id == model.selection }),
+                      let what = RowCopy.pressed(with: press.modifiers),
+                      RowCopy.offered(for: item).contains(what) else { return .ignored }
+                Task { await model.copyFromList(what, of: item) }
+                return .handled
+            }
+            .onKeyPress(.escape) {
+                guard model.selection != nil else { return .ignored }
+                Task { await model.select(nil) }
+                return .handled
+            }
+            // Before anything is selected, the whole list shows it's in use.
+            .overlay {
+                if focused && !selectionShown {
+                    UnevenRoundedRectangle(bottomLeadingRadius: 12, bottomTrailingRadius: 12, style: .continuous)
+                        .strokeBorder(Color.focusRing, lineWidth: 1.5)
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+    }
+
+    private func move(_ step: Int, _ proxy: ScrollViewProxy) -> KeyPress.Result {
+        guard let next = model.neighbor(step) else { return .ignored }
+        if next != model.selection {
+            Task { await model.select(next) }
+        }
+        proxy.scrollTo(next)
+        return .handled
+    }
+}
+
+/// What can be copied from an item's row: the buttons on hover, the keys
+/// with the row selected, and VoiceOver's actions all come from here.
+enum RowCopy: CaseIterable {
+    case username, main, otp
+
+    static func offered(for item: ItemSummary) -> [RowCopy] {
+        // Notes have nothing to copy from the table.
+        guard item.kind != .note else { return [] }
+        return allCases.filter {
+            switch $0 {
+            case .username: item.username != nil
+            case .main: true
+            case .otp: item.hasOtp
+            }
+        }
+    }
+
+    /// The one Return copies with these keys held, if any.
+    static func pressed(with modifiers: EventModifiers) -> RowCopy? {
+        switch modifiers.intersection([.shift, .option, .command, .control]) {
+        case []: .main
+        case .shift: .username
+        // As in Quick Access.
+        case .option: .otp
+        default: nil
+        }
+    }
+
+    var keys: String {
+        switch self {
+        case .username: "⇧↩"
+        case .main: "↩"
+        case .otp: "⌥↩"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .username: "person.crop.circle"
+        case .main: "doc.on.doc"
+        case .otp: "clock"
+        }
+    }
+
+    func title(for kind: ItemKind) -> String {
+        switch self {
+        case .username: "Copy username"
+        case .main: kind.copyTitle
+        case .otp: "Copy 2FA code"
+        }
+    }
+}
+
+extension AppModel {
+    /// Copy from an item's row, and say so.
+    func copyFromList(_ what: RowCopy, of item: ItemSummary) async {
+        switch what {
+        case .username:
+            if let username = item.username { copyPlain(username, label: "username") }
+        case .main:
+            guard await copyPrimary(item, from: .window) else { return }
+            flash(item.kind == .ssh
+                ? "Copied \(item.title)'s public key"
+                : "Copied \(item.title) · clears in \(Int(Clipboard.clearAfter))s")
+        case .otp:
+            if await copyOTP(for: item, from: .window) { flash("Copied 2FA code") }
+        }
+    }
+}
+
+extension ItemSummary {
+    /// The item's row in the list, as VoiceOver reads it: what every column says.
+    var spoken: String {
+        [name, unfinishedRotation == nil ? nil : "old key not confirmed revoked", kind.title, username ?? subtitle, url.flatMap { URL(string: $0)?.host() },
+         hasOtp ? "has 2FA" : nil, updated > 0 ? "updated \(relative(updated))" : nil]
+            .compactMap { $0 }.joined(separator: ", ")
+    }
+}
+
+extension ItemKind {
+    /// What copying an item of this kind from the list copies.
+    var copyTitle: String {
+        switch self {
+        case .login: "Copy password"
+        case .card: "Copy card number"
+        case .bank: "Copy account number"
+        case .ssh: "Copy public key"
+        case .secret, .note: "Copy value"
+        }
     }
 }
 
@@ -380,7 +529,10 @@ struct ItemTableRow: View {
     @EnvironmentObject var model: AppModel
     let item: ItemSummary
     let selected: Bool
+    /// Selected, and the list has the keyboard.
+    let focused: Bool
     let columns: Columns
+    let select: () -> Void
     @ViewState private var hovering = false
 
     var body: some View {
@@ -403,8 +555,7 @@ struct ItemTableRow: View {
             }
             .frame(minWidth: 200, maxWidth: .infinity, alignment: .leading)
             .overlay(alignment: .trailing) {
-                // Notes have nothing to copy from the table.
-                if hovering && item.kind != .note { RowActions(item: item) }
+                if hovering && item.kind != .note { RowActions(item: item, selected: selected) }
             }
 
             if columns.details {
@@ -453,8 +604,22 @@ struct ItemTableRow: View {
         .overlay(alignment: .leading) {
             if selected { Rectangle().fill(Color.keyholeAmber).frame(width: 3) }
         }
+        .overlay {
+            if focused { Rectangle().strokeBorder(Color.focusRing, lineWidth: 1.5).allowsHitTesting(false) }
+        }
         .contentShape(Rectangle())
+        .onTapGesture(perform: select)
         .onHover { hovering = $0 }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(item.spoken)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction(.default, select)
+        // The hover buttons, for VoiceOver.
+        .accessibilityActions {
+            ForEach(RowCopy.offered(for: item), id: \.self) { what in
+                Button(what.title(for: item.kind)) { Task { await model.copyFromList(what, of: item) } }
+            }
+        }
     }
 }
 
@@ -463,34 +628,15 @@ struct ItemTableRow: View {
 struct RowActions: View {
     @EnvironmentObject var model: AppModel
     let item: ItemSummary
+    /// The keys act on the selected row, so only its tooltips name them.
+    let selected: Bool
 
     var body: some View {
         HStack(spacing: 0) {
-            if let username = item.username {
-                IconButton("person.crop.circle", help: "Copy username") { model.copyPlain(username, label: "username") }
-            }
-            if item.kind != .note {
-                IconButton("doc.on.doc", help: {
-                    switch item.kind {
-                    case .login: "Copy password"
-                    case .card: "Copy card number"
-                    case .bank: "Copy account number"
-                    case .ssh: "Copy public key"
-                    default: "Copy value"
-                    }
-                }()) {
-                    Task {
-                        if await model.copyPrimary(item) {
-                            model.flash(item.kind == .ssh
-                                ? "Copied \(item.title)'s public key"
-                                : "Copied \(item.title) · clears in \(Int(Clipboard.clearAfter))s")
-                        }
-                    }
-                }
-            }
-            if item.hasOtp {
-                IconButton("clock", help: "Copy 2FA code") {
-                    Task { if await model.copyOTP(for: item) { model.flash("Copied 2FA code") } }
+            ForEach(RowCopy.offered(for: item), id: \.self) { what in
+                let title = what.title(for: item.kind)
+                IconButton(what.symbol, help: selected ? "\(title) (\(what.keys))" : title) {
+                    Task { await model.copyFromList(what, of: item) }
                 }
             }
         }

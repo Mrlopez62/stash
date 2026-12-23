@@ -59,3 +59,39 @@ _Avoid_: Confirm, consent, gate
 **Session**:
 A shell's unlock, kept for a while by a background helper so later commands in that shell don't ask again.
 _Avoid_: Login, cache
+
+**Weak password**:
+A login's current password that could be guessed easily, judged by how guessable it is rather than by which characters it has. The login's own username, website, and item name count as easy guesses.
+_Avoid_: Unsafe password, simple password
+
+**Reused password**:
+A login's current password that is exactly the same as another account's. Two accounts on one site count.
+_Avoid_: Duplicate password, shared password
+
+**Duplicate login**:
+A login for the same site and username as another login: one account saved twice, so a password they share isn't reused.
+_Avoid_: Reused login
+
+**Similar password**:
+A login's current password that is a small variation of another account's, such as a changed year. It's a milder finding than a reused password.
+_Avoid_: Near match, partial reuse
+
+**Password history**:
+A login's last few replaced passwords, each with the date it was replaced.
+_Avoid_: Old passwords, versions
+
+**Bulk reset**:
+One run that changes the passwords of a fixed list of logins on their own websites, all under a single approval of that list.
+_Avoid_: Auto-fix, mass update
+
+**Breached password**:
+A login's current password that appears in a public collection of leaked passwords. A password that doesn't appear isn't proven safe.
+_Avoid_: Compromised password, hacked password
+
+**Pending password**:
+A new password saved in a login before its site has confirmed the change. The current password stays current until then.
+_Avoid_: Temporary password, draft password
+
+**Critical account**:
+A login whose loss could lock someone out of other accounts or their money, such as email or banking. A bulk reset leaves it out unless the user adds it.
+_Avoid_: Sensitive item, important login
