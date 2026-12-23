@@ -8,6 +8,11 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 - **One prompt instead of two when a new request also uses a card.** In an unlocked session, `stash run` and `stash inject` with a new or changed file that asks for a card, bank account, or SSH key, `stash import` with cards or bank accounts, and `stash export --phone` asked for Touch ID (or your master password) twice in a row. Now one prompt covers both, and it starts by saying it uses a card, bank account, or SSH key. Declining it stops the command, so a declined import adds nothing. Before, declining only the cards still imported the rest.
 - **`STASH_PASSWORD` that isn't valid text is an error.** Before, stash ignored it and asked in the terminal.
 
+### Fixed
+- **`stash import` keeps the export when something in it wasn't imported.** With `--delete-file`, stash deleted the file even if cards were left out, an item couldn't be saved, or it held something stash doesn't import, like an SSH key, and that could be your only copy. Now it keeps the file, says how many items weren't imported or only partly, and reminds you to delete it later. Without the option, it does the same instead of asking. Empty rows don't count, and neither do old passwords, dates, tags, and favorites.
+- **Imports say what they leave out of each item.** Passkeys, attached files, extra websites, custom fields on cards, fields with a repeated name, and columns stash doesn't know were dropped without a word. Now `stash import`, `--dry-run`, and the Mac app's review name them.
+- **Imports bring over a row with only a 2FA secret,** which was skipped as empty, and the whole of a 1Password address, not just one line of it.
+
 ## [0.20.0] - 2026-12-20
 
 This release fixes six security weaknesses: see [GHSA-g37r-wj8h-88m5](https://github.com/Mrlopez62/stash/security/advisories/GHSA-g37r-wj8h-88m5). After upgrading, run `stash lock` once, then `stash browser install` and reload the extension.
