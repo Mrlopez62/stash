@@ -14,7 +14,7 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use stash_core::import::{self, Entry, Skipped};
+use stash_core::import::{self, Entry};
 use stash_core::{Item, Vault};
 use zeroize::Zeroizing;
 
@@ -59,12 +59,16 @@ pub fn import(opts: Options, path: &Path) -> Result<()> {
         eprintln!(
             "  skipping “{}”: {}",
             crate::text::clean(&skipped.title, 60),
-            skipped.why
+            crate::text::clean(&skipped.why, 300)
         );
     }
     for entry in &found.entries {
-        for warning in &entry.warnings {
-            eprintln!("  “{}”: {warning}", crate::text::clean(&entry.title, 60));
+        for remark in entry.remarks() {
+            eprintln!(
+                "  “{}”: {}",
+                crate::text::clean(&entry.title, 60),
+                crate::text::clean(&remark, 300)
+            );
         }
     }
     if opts.dry_run {
@@ -117,6 +121,7 @@ pub fn import(opts: Options, path: &Path) -> Result<()> {
         same,
         renamed,
         failed,
+        partly,
     } = &outcome;
 
     eprintln!(
@@ -145,16 +150,12 @@ pub fn import(opts: Options, path: &Path) -> Result<()> {
     }
     drop(vault);
 
-    match missing(&found.skipped, held_back, failed.len()) {
-        0 => offer_to_delete(&opts)?,
-        n => eprintln!(
-            "Kept {}: {n} item{} in your vault, and the file may be the only copy. It holds passwords in plain text, so delete it once you have what you need from it.",
+    let skipped = found.skipped.iter().filter(|s| !s.empty).count();
+    match missing(skipped + held_back + failed.len(), *partly) {
+        None => offer_to_delete(&opts)?,
+        Some(what) => eprintln!(
+            "Kept {}: {what}, so it may be the only copy. It holds passwords in plain text, so delete it once you have what you need from it.",
             opts.file.display(),
-            if n == 1 {
-                " in it isn't"
-            } else {
-                "s in it aren't"
-            },
         ),
     }
     if !failed.is_empty() {
@@ -163,10 +164,22 @@ pub fn import(opts: Options, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// How many items in the file aren't in the vault: skipped with something
-/// in them, held back, or failed to save.
-fn missing(skipped: &[Skipped], held_back: usize, failed: usize) -> usize {
-    skipped.iter().filter(|s| !s.empty).count() + held_back + failed
+/// What this import didn't bring over, if anything: items not imported at
+/// all, and items without some of their parts.
+fn missing(not_imported: usize, partly: usize) -> Option<String> {
+    let items = |n: usize| format!("{n} item{} in it", if n == 1 { "" } else { "s" });
+    let were = |n: usize| if n == 1 { "was" } else { "were" };
+    match (not_imported, partly) {
+        (0, 0) => None,
+        (n, 0) => Some(format!("{} {}n't imported", items(n), were(n))),
+        (0, p) => Some(format!("{} {} only partly imported", items(p), were(p))),
+        (n, p) => Some(format!(
+            "{} {}n't imported and {p} {} only partly imported",
+            items(n),
+            were(n),
+            were(p)
+        )),
+    }
 }
 
 /// What adding a batch of entries did.
@@ -178,6 +191,9 @@ pub(crate) struct Outcome<'a> {
     pub renamed: Vec<(String, String)>,
     /// Title → why it couldn't be added.
     pub failed: Vec<(String, String)>,
+    /// How many of the added and identical ones had parts left out
+    /// ([`Entry::left_out`]).
+    pub partly: usize,
 }
 
 /// Add entries to the vault, never overwriting: a taken name gets `-2`,
@@ -192,9 +208,11 @@ pub(crate) fn add_all<'a>(
         same: 0,
         renamed: Vec::new(),
         failed: Vec::new(),
+        partly: 0,
     };
     let mut taken = HashSet::new();
     for entry in entries {
+        let failed = outcome.failed.len();
         match place(vault, entry, &taken)? {
             Place::Same => outcome.same += 1,
             Place::Name(name) => match vault.put(&name, &entry.item, false) {
@@ -207,6 +225,9 @@ pub(crate) fn add_all<'a>(
                 }
                 Err(e) => outcome.failed.push((entry.title.clone(), e.to_string())),
             },
+        }
+        if outcome.failed.len() == failed && !entry.left_out.is_empty() {
+            outcome.partly += 1;
         }
     }
     Ok(outcome)
@@ -298,18 +319,16 @@ fn offer_to_delete(opts: &Options) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// Saving fails too rarely to bring about from outside, so that count
-    /// is checked here; `tests/import_delete.rs` covers the others.
     #[test]
-    fn everything_not_in_the_vault_is_missing() {
-        let skipped = |empty| Skipped {
-            title: "x".into(),
-            why: "y".into(),
-            empty,
-        };
-        assert_eq!(missing(&[], 0, 0), 0);
-        assert_eq!(missing(&[skipped(true)], 0, 0), 0);
-        assert_eq!(missing(&[], 0, 1), 1);
-        assert_eq!(missing(&[skipped(true), skipped(false)], 2, 3), 6);
+    fn says_what_wasnt_imported() {
+        let says = |n, p| missing(n, p).unwrap();
+        assert_eq!(missing(0, 0), None);
+        assert_eq!(says(1, 0), "1 item in it wasn't imported");
+        assert_eq!(says(2, 0), "2 items in it weren't imported");
+        assert_eq!(says(0, 1), "1 item in it was only partly imported");
+        assert_eq!(
+            says(1, 2),
+            "1 item in it wasn't imported and 2 were only partly imported"
+        );
     }
 }

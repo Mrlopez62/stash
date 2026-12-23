@@ -101,7 +101,7 @@ fn an_export_with_cards_left_out_is_kept() {
         &out,
         &[
             "Imported 1 item: 1 login",
-            "Kept export.json: 1 item in it isn't in your vault",
+            "Kept export.json: 1 item in it wasn't imported, so",
         ],
     );
     assert!(file.exists(), "the only copy of the card was deleted");
@@ -129,7 +129,7 @@ fn an_export_with_items_stash_cant_import_is_kept() {
         &f.with_password(&["import", "--delete-file", "export.json"]),
         &[
             "Imported 1 item: 1 login",
-            "Kept export.json: 2 items in it aren't in your vault",
+            "Kept export.json: 2 items in it weren't imported, so",
         ],
     );
     assert!(file.exists(), "the only copy of the key was deleted");
@@ -147,5 +147,57 @@ fn an_empty_row_doesnt_keep_the_export() {
         &f.with_password(&["import", "--delete-file", "export.csv"]),
         &["skipping “Blank”: it's empty", "Deleted export.csv"],
     );
+    assert!(!file.exists());
+}
+
+/// Parts of an item count too: the item is in the vault, but the file may
+/// hold the only copy of the rest.
+#[test]
+fn an_export_with_parts_left_out_is_kept() {
+    let f = Fixture::new();
+    let file = f.file(
+        "export.json",
+        r#"{"encrypted":false,"items":[
+            {"type":3,"name":"Visa","card":{"number":"4242424242424242"},
+             "fields":[{"name":"Bank PIN","value":"9999","type":1}]},
+            {"type":1,"name":"Shop","login":{"username":"me","password":"pw",
+             "fido2Credentials":[{"credentialId":"c","keyValue":"k"}]}},
+            {"type":5,"name":"Deploy key","sshKey":{"privateKey":"k"}}]}"#,
+    );
+    let import = ["import", "--delete-file", "export.json"];
+    let kept = "Kept export.json: 1 item in it wasn't imported and 2 were only partly imported, so";
+    let out = f.with_password(&import);
+    assert_said(
+        &out,
+        &[
+            "“Visa”: left out “Bank PIN”",
+            "“Shop”: left out a passkey",
+            kept,
+        ],
+    );
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("9999"));
+    // The same when the items were already there.
+    assert_said(
+        &f.with_password(&import),
+        &["2 already in your vault", kept],
+    );
+    assert!(file.exists(), "the only copy of the passkey was deleted");
+}
+
+/// A row with only a 2FA secret isn't empty: it's imported.
+#[test]
+fn a_row_with_only_a_2fa_secret_is_imported() {
+    let f = Fixture::new();
+    let file = f.file(
+        "export.csv",
+        "Title,URL,Username,Password,Notes,OTPAuth\n\
+         Codes,https://codes.example,,,,otpauth://totp/x?secret=JBSWY3DPEHPK3PXP\n",
+    );
+    assert_said(
+        &f.with_password(&["import", "--delete-file", "export.csv"]),
+        &["Imported 1 item: 1 login", "Deleted export.csv"],
+    );
+    let code = f.with_password(&["otp", "codes"]);
+    assert!(code.status.success(), "{code:?}");
     assert!(!file.exists());
 }
