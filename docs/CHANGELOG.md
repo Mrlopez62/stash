@@ -15,6 +15,8 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 ### Fixed
 - **The iPhone app's logo is drawn whole.** A dark notch cut through its keyhole.
 - **"Save" and "Scan Card" on the iPhone, and the outline around the field you're typing in on the Mac, are easy to see in light mode.**
+- **Copying from the Mac app's item list asks for your master password when it's needed.** For a card or bank account without Touch ID, the copy button did nothing, because the prompt and any error went to Quick Access instead.
+- **The Mac app always shows the item you picked last,** even if an earlier one was slow to load.
 - **An empty category in the Mac app says so,** like "No SSH keys yet", instead of "No items match “”".
 - **`stash import` keeps the export when something in it wasn't imported.** With `--delete-file`, stash deleted the file even if cards were left out, an item couldn't be saved, or it held something stash doesn't import, like an SSH key, and that could be your only copy. Now it keeps the file, says how many items weren't imported or only partly, and reminds you to delete it later. Without the option, it does the same instead of asking. Empty rows don't count, and neither do old passwords, dates, tags, and favorites.
 - **Imports say what they leave out of each item.** Passkeys, attached files, extra websites, custom fields on cards, fields with a repeated name, and columns stash doesn't know were dropped without a word. Now `stash import`, `--dry-run`, and the Mac app's review name them.

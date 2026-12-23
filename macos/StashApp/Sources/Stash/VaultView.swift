@@ -392,7 +392,9 @@ struct ItemTable: View {
             .focused($focused)
             .onKeyPress(.downArrow) { move(1, proxy) }
             .onKeyPress(.upArrow) { move(-1, proxy) }
-            .onKeyPress(.return) {
+            .onKeyPress(.return, phases: [.down, .repeat]) { press in
+                // Holding it down copies once, so it asks for approval once.
+                guard press.phase == .down else { return .handled }
                 guard let item = model.filtered.first(where: { $0.id == model.selection }), item.kind != .note else { return .ignored }
                 Task { await model.copyFromList(item) }
                 return .handled
@@ -426,10 +428,23 @@ struct ItemTable: View {
 extension AppModel {
     /// Copy an item's main value from the list, and say so.
     func copyFromList(_ item: ItemSummary) async {
-        guard await copyPrimary(item) else { return }
+        guard await copyPrimary(item, from: .window) else { return }
         flash(item.kind == .ssh
             ? "Copied \(item.title)'s public key"
             : "Copied \(item.title) · clears in \(Int(Clipboard.clearAfter))s")
+    }
+
+    func copyOTPFromList(_ item: ItemSummary) async {
+        if await copyOTP(for: item, from: .window) { flash("Copied 2FA code") }
+    }
+}
+
+extension ItemSummary {
+    /// The item's row in the list, as VoiceOver reads it: what every column says.
+    var spoken: String {
+        [name, kind.title, username ?? subtitle, url.flatMap { URL(string: $0)?.host() },
+         hasOtp ? "has 2FA" : nil, updated > 0 ? "updated \(relative(updated))" : nil]
+            .compactMap { $0 }.joined(separator: ", ")
     }
 }
 
@@ -526,7 +541,7 @@ struct ItemTableRow: View {
         .onTapGesture(perform: select)
         .onHover { hovering = $0 }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(spoken)
+        .accessibilityLabel(item.spoken)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction(.default, select)
         // The hover buttons, for VoiceOver.
@@ -539,15 +554,10 @@ struct ItemTableRow: View {
             }
             if item.hasOtp {
                 Button("Copy 2FA code") {
-                    Task { if await model.copyOTP(for: item) { model.flash("Copied 2FA code") } }
+                    Task { await model.copyOTPFromList(item) }
                 }
             }
         }
-    }
-
-    private var spoken: String {
-        [item.name, item.kind.title, item.username ?? item.subtitle, item.hasOtp ? "has 2FA" : nil]
-            .compactMap { $0 }.joined(separator: ", ")
     }
 }
 
@@ -569,7 +579,7 @@ struct RowActions: View {
             }
             if item.hasOtp {
                 IconButton("clock", help: "Copy 2FA code") {
-                    Task { if await model.copyOTP(for: item) { model.flash("Copied 2FA code") } }
+                    Task { await model.copyOTPFromList(item) }
                 }
             }
         }

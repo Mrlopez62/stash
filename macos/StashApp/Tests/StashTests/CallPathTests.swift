@@ -9,6 +9,11 @@ final class ScriptedBackend: VaultBackend {
     var script: [String: [BackendError]] = [:]
     /// Each request as `method` or `method(password)`.
     private(set) var sent: [String] = []
+    /// An item whose answer waits for `release()`, like a slow one.
+    var slow: String?
+    private var waiting: CheckedContinuation<Void, Never>?
+    var isWaiting: Bool { waiting != nil }
+    func release() { waiting?.resume(); waiting = nil }
 
     static let locked = BackendError(code: -32001, message: "stash is locked")
     static let cancelled = BackendError(code: -32004, message: "Touch ID was cancelled")
@@ -42,6 +47,7 @@ final class ScriptedBackend: VaultBackend {
     func list() async throws -> [ItemSummary] { try answer("list"); return items }
     func item(_ name: String) async throws -> ItemDetail {
         try answer("item")
+        if name == slow { await withCheckedContinuation { waiting = $0 } }
         let kind = items.first { $0.name == name }?.kind ?? .login
         return ItemDetail(name: name, kind: kind, subtitle: nil, card: nil,
                           fields: [.init(label: kind == .card ? "cvv" : "password", kind: .concealed, value: nil)],
@@ -134,7 +140,7 @@ struct CallPathTests {
         await model.reload()
         backend.script["otp"] = [ScriptedBackend.locked]
 
-        #expect(await model.copyOTP(for: model.items[0]) == false)
+        #expect(await model.copyOTP(for: model.items[0], from: .quickAccess) == false)
         guard case .locked = model.screen else { Issue.record("not locked: \(model.screen)"); return }
         #expect(model.items.isEmpty)
     }
@@ -152,7 +158,7 @@ struct CallPathTests {
         await model.reload()
         backend.script["otp"] = [ScriptedBackend.failed]
 
-        #expect(await model.copyOTP(for: model.items[0]) == false)
+        #expect(await model.copyOTP(for: model.items[0], from: .quickAccess) == false)
         #expect(model.failures[.quickAccess] == "it broke")
         #expect(model.error == nil)
     }
@@ -243,12 +249,40 @@ struct CallPathTests {
         await model.reload()
         backend.script["reveal"] = [ScriptedBackend.needsPassword]
 
-        async let copied = model.copyPrimary(model.items[1])
+        async let copied = model.copyPrimary(model.items[1], from: .quickAccess)
         let asked = await prompt()
         #expect(asked?.place == .quickAccess)
         #expect(asked?.purpose == "Show the cvv of cards/visa")
         model.answerPassword(nil)
         #expect(await copied == false)
+    }
+
+    @Test func copyingFromTheListAsksInTheMainWindow() async {
+        await model.reload()
+        backend.script["reveal"] = [ScriptedBackend.needsPassword]
+
+        async let copied: Void = model.copyFromList(model.items[1])
+        let asked = await prompt()
+        #expect(asked?.place == .window)
+        #expect(asked?.purpose == "Show the cvv of cards/visa")
+        model.answerPassword(nil)
+        await copied
+        #expect(backend.sent.filter { $0.hasPrefix("reveal") } == ["reveal"])
+    }
+
+    @Test func aFailedCopyFromTheListShowsInTheMainWindow() async {
+        await model.reload()
+        backend.script["reveal"] = [ScriptedBackend.failed]
+        backend.script["otp"] = [ScriptedBackend.failed]
+
+        await model.copyFromList(model.items[0])
+        #expect(model.error == "it broke")
+        #expect(model.failures[.quickAccess] == nil)
+
+        model.error = nil
+        await model.copyOTPFromList(model.items[0])
+        #expect(model.error == "it broke")
+        #expect(model.failures[.quickAccess] == nil)
     }
 
     @Test func importAsksForThePasswordToo() async {

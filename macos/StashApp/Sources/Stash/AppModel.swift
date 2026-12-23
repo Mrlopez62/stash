@@ -479,11 +479,12 @@ final class AppModel: ObservableObject {
         return try await backend.scanCard(lines: lines)
     }
 
-    // MARK: - Quick Access
+    // MARK: - Copying without opening an item
 
-    /// Copy an item's main value without opening it.
-    func copyPrimary(_ item: ItemSummary) async -> Bool {
-        guard let detail = await call(.quickAccess, do: { b, _ in try await b.item(item.name) }) else { return false }
+    /// Copy an item's main value. `place` is where the user asked: a
+    /// password prompt or an error shows there, and nowhere else.
+    func copyPrimary(_ item: ItemSummary, from place: Place) async -> Bool {
+        guard let detail = await call(place, do: { b, _ in try await b.item(item.name) }) else { return false }
         // An SSH key's useful half is public: copy that, never the private key.
         if detail.kind == .ssh {
             guard let key = detail.fields.first(where: { $0.label == "public key" })?.value else { return false }
@@ -492,13 +493,13 @@ final class AppModel: ObservableObject {
         }
         let field = detail.fields.first(where: { $0.kind == .concealed })?.label
             ?? (detail.hasNotes ? "notes" : nil)
-        guard let field, let value = await reveal(item.name, field: field, from: .quickAccess) else { return false }
+        guard let field, let value = await reveal(item.name, field: field, from: place) else { return false }
         Clipboard.copySecret(value)
         return true
     }
 
-    func copyOTP(for item: ItemSummary) async -> Bool {
-        guard let code = await call(.quickAccess, do: { b, _ in try await b.otp(item.name) }) else { return false }
+    func copyOTP(for item: ItemSummary, from place: Place) async -> Bool {
+        guard let code = await call(place, do: { b, _ in try await b.otp(item.name) }) else { return false }
         Clipboard.copySecret(code.code)
         return true
     }

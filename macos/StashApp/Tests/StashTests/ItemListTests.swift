@@ -40,6 +40,32 @@ struct ItemListTests {
         #expect(model.neighbor(1) == nil)
     }
 
+    @Test func aSlowItemDoesNotReplaceTheOneMovedTo() async {
+        let backend = ScriptedBackend()
+        let model = AppModel(backend: backend)
+        await model.reload()
+        backend.slow = "github"
+
+        async let first: Void = model.select("github")
+        for _ in 0..<1000 where !backend.isWaiting { await Task.yield() }
+        #expect(backend.isWaiting)
+        await model.select("cards/visa")
+        #expect(model.detail?.name == "cards/visa")
+
+        backend.release()
+        await first
+        #expect(model.selection == "cards/visa")
+        #expect(model.detail?.name == "cards/visa")
+    }
+
+    @Test func voiceOverReadsEveryColumn() {
+        let login = ItemSummary(name: "work/aws", kind: .login, username: "sam", url: "https://aws.amazon.com/console",
+                                hasOtp: true, updated: Int(Date().timeIntervalSince1970) - 2 * 86_400)
+        #expect(login.spoken == "work/aws, \(ItemKind.login.title), sam, aws.amazon.com, has 2FA, updated 2d ago")
+        let bare = ItemSummary(name: "token", kind: .secret, username: nil, url: nil, hasOtp: false, updated: 0)
+        #expect(bare.spoken == "token, \(ItemKind.secret.title)")
+    }
+
     @Test func anEmptyCategorySaysWhatIsMissing() {
         let model = model()
         model.filter = .kind(.ssh)

@@ -383,7 +383,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let field = options.reveal {
             // Left waiting if it asks for the password: the snapshot shows the prompt.
             if options.quickAccessSnapshot, let item = model.items.first(where: { $0.name == options.select }) {
-                Task { _ = await model.copyPrimary(item) }
+                Task { _ = await model.copyPrimary(item, from: .quickAccess) }
             } else {
                 Task { _ = await model.reveal(field) }
             }
