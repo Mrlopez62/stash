@@ -38,31 +38,37 @@ struct LoginFormView: View {
             ScrollViewReader { proxy in
             Form {
                 Section {
-                    TextField("Website", text: $draft.website)
-                        .keyboardType(.URL)
-                    TextField("Username or email", text: $draft.username)
-                        .keyboardType(.emailAddress)
+                    LabeledField("Website") {
+                        TextField("Website", text: $draft.website, prompt: fieldHint("github.com"))
+                            .keyboardType(.URL)
+                    }
+                    LabeledField("Username or email") {
+                        TextField("Username or email", text: $draft.username, prompt: fieldHint("you@example.com"))
+                            .keyboardType(.emailAddress)
+                    }
                 }
                 .listRowBackground(Color.surface)
 
                 Section {
-                    HStack {
-                        Group {
-                            if showPassword {
-                                TextField("Password", text: $draft.secret.text)
-                            } else {
-                                SecureField("Password", text: $draft.secret.text)
+                    LabeledField("Password") {
+                        HStack {
+                            Group {
+                                if showPassword {
+                                    TextField("Password", text: $draft.secret.text, prompt: fieldHint("Type or generate one"))
+                                } else {
+                                    SecureField("Password", text: $draft.secret.text, prompt: fieldHint("Type or generate one"))
+                                }
                             }
+                            .font(.mono(16))
+                            Button {
+                                showPassword.toggle()
+                            } label: {
+                                Image(systemName: showPassword ? "eye.slash" : "eye")
+                            }
+                            .buttonStyle(.borderless)
+                            .tint(.inkSecondary)
+                            .accessibilityLabel(showPassword ? "Hide password" : "Show password")
                         }
-                        .font(.mono(16))
-                        Button {
-                            showPassword.toggle()
-                        } label: {
-                            Image(systemName: showPassword ? "eye.slash" : "eye")
-                        }
-                        .buttonStyle(.borderless)
-                        .tint(.inkSecondary)
-                        .accessibilityLabel(showPassword ? "Hide password" : "Show password")
                     }
                     Button(action: generate) {
                         Label(generated ? "Generate Another" : "Generate a Strong Password", systemImage: "wand.and.stars")
@@ -101,7 +107,9 @@ struct LoginFormView: View {
                             Label("Scan QR Code", systemImage: "qrcode.viewfinder")
                                 .foregroundStyle(Color.ink)
                         }
-                        SecureField("Or paste the setup key", text: $draft.otp.text)
+                        LabeledField("Setup key") {
+                            SecureField("Setup key", text: $draft.otp.text, prompt: fieldHint("Or paste it here"))
+                        }
                     }
                 } header: {
                     Text("Two-Factor Code")
@@ -122,11 +130,10 @@ struct LoginFormView: View {
                             editingRecovery = true
                         }
                     } else {
-                        TextField("One code per line", text: $draft.recoveryCodes.text, axis: .vertical)
+                        TextField("Recovery codes", text: $draft.recoveryCodes.text, prompt: fieldHint("One code per line"), axis: .vertical)
                             .font(.mono(16))
                             .lineLimit(2...10)
                             .keyboardType(.asciiCapable)
-                            .accessibilityLabel("Recovery codes")
                         // The system's button: no "Allow Paste" question.
                         PasteButton(payloadType: String.self) { pasted in
                             Task { @MainActor in addCodes(pasted) }
@@ -144,7 +151,7 @@ struct LoginFormView: View {
                 .listRowBackground(Color.surface)
 
                 Section {
-                    TextField(suggestedName, text: $nickname)
+                    TextField("Nickname", text: $nickname, prompt: fieldHint(suggestedName))
                 } header: {
                     Text("Nickname")
                 }
@@ -194,7 +201,7 @@ struct LoginFormView: View {
                     // shows what to fix.
                     Button("Save", action: save)
                         .fontWeight(.semibold)
-                        .tint(.keyholeAmber)
+                        .tint(.amberText)
                 }
             }
         }

@@ -269,7 +269,7 @@ struct ItemsPane: View {
                             + Text(model.scopeCount == 1 ? " item" : " items").font(.plex(13)))
                             .foregroundStyle(Color.inkSecondary)
                             .fixedSize()
-                        SearchField(prompt: "Search \(model.filter.title.lowercased())", text: $model.search)
+                        SearchField(prompt: "Search \(model.filter.phrase)", text: $model.search)
                             .frame(maxWidth: 300)
                         Spacer()
                         Menu {
@@ -333,6 +333,10 @@ struct Columns: Equatable {
 struct ItemTable: View {
     @EnvironmentObject var model: AppModel
     let columns: Columns
+    /// The list has the keyboard: arrows move, Return copies, Escape closes.
+    @FocusState private var focused: Bool
+
+    private var selectionShown: Bool { model.filtered.contains { $0.id == model.selection } }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -354,24 +358,91 @@ struct ItemTable: View {
                            importFile: { model.chooseImportFile() })
                     .frame(maxWidth: .infinity, minHeight: 280)
             } else if model.filtered.isEmpty {
-                Text("No items match “\(model.search)”")
+                Text(model.emptyMessage)
                     .font(.plex(13))
                     .foregroundStyle(Color.inkTertiary)
                     .frame(maxWidth: .infinity, minHeight: 160)
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(model.filtered) { item in
-                            ItemTableRow(item: item, selected: model.selection == item.id, columns: columns)
-                                .onTapGesture { Task { await model.select(model.selection == item.id ? nil : item.id) } }
-                            Rectangle().fill(Color.line.opacity(0.6)).frame(height: 1).padding(.leading, 53)
-                        }
-                    }
-                }
+                list
             }
         }
         // The last row follows the card's corners.
         .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: 12, bottomTrailingRadius: 12, style: .continuous))
+    }
+
+    private var list: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(model.filtered) { item in
+                        let selected = model.selection == item.id
+                        VStack(spacing: 0) {
+                            ItemTableRow(item: item, selected: selected, focused: selected && focused, columns: columns) {
+                                focused = true
+                                Task { await model.select(selected ? nil : item.id) }
+                            }
+                            Rectangle().fill(Color.line.opacity(0.6)).frame(height: 1).padding(.leading, 53)
+                        }
+                        .id(item.id)
+                    }
+                }
+            }
+            .focusable()
+            .focusEffectDisabled()
+            .focused($focused)
+            .onKeyPress(.downArrow) { move(1, proxy) }
+            .onKeyPress(.upArrow) { move(-1, proxy) }
+            .onKeyPress(.return) {
+                guard let item = model.filtered.first(where: { $0.id == model.selection }), item.kind != .note else { return .ignored }
+                Task { await model.copyFromList(item) }
+                return .handled
+            }
+            .onKeyPress(.escape) {
+                guard model.selection != nil else { return .ignored }
+                Task { await model.select(nil) }
+                return .handled
+            }
+            // Before anything is selected, the whole list shows it's in use.
+            .overlay {
+                if focused && !selectionShown {
+                    UnevenRoundedRectangle(bottomLeadingRadius: 12, bottomTrailingRadius: 12, style: .continuous)
+                        .strokeBorder(Color.focusRing, lineWidth: 1.5)
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+    }
+
+    private func move(_ step: Int, _ proxy: ScrollViewProxy) -> KeyPress.Result {
+        guard let next = model.neighbor(step) else { return .ignored }
+        if next != model.selection {
+            Task { await model.select(next) }
+        }
+        proxy.scrollTo(next)
+        return .handled
+    }
+}
+
+extension AppModel {
+    /// Copy an item's main value from the list, and say so.
+    func copyFromList(_ item: ItemSummary) async {
+        guard await copyPrimary(item) else { return }
+        flash(item.kind == .ssh
+            ? "Copied \(item.title)'s public key"
+            : "Copied \(item.title) · clears in \(Int(Clipboard.clearAfter))s")
+    }
+}
+
+extension ItemKind {
+    /// What copying an item of this kind from the list copies.
+    var copyTitle: String {
+        switch self {
+        case .login: "Copy password"
+        case .card: "Copy card number"
+        case .bank: "Copy account number"
+        case .ssh: "Copy public key"
+        case .secret, .note: "Copy value"
+        }
     }
 }
 
@@ -379,7 +450,10 @@ struct ItemTableRow: View {
     @EnvironmentObject var model: AppModel
     let item: ItemSummary
     let selected: Bool
+    /// Selected, and the list has the keyboard.
+    let focused: Bool
     let columns: Columns
+    let select: () -> Void
     @ViewState private var hovering = false
 
     var body: some View {
@@ -445,8 +519,35 @@ struct ItemTableRow: View {
         .overlay(alignment: .leading) {
             if selected { Rectangle().fill(Color.keyholeAmber).frame(width: 3) }
         }
+        .overlay {
+            if focused { Rectangle().strokeBorder(Color.focusRing, lineWidth: 1.5).allowsHitTesting(false) }
+        }
         .contentShape(Rectangle())
+        .onTapGesture(perform: select)
         .onHover { hovering = $0 }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(spoken)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction(.default, select)
+        // The hover buttons, for VoiceOver.
+        .accessibilityActions {
+            if item.kind != .note {
+                Button(item.kind.copyTitle) { Task { await model.copyFromList(item) } }
+            }
+            if let username = item.username {
+                Button("Copy username") { model.copyPlain(username, label: "username") }
+            }
+            if item.hasOtp {
+                Button("Copy 2FA code") {
+                    Task { if await model.copyOTP(for: item) { model.flash("Copied 2FA code") } }
+                }
+            }
+        }
+    }
+
+    private var spoken: String {
+        [item.name, item.kind.title, item.username ?? item.subtitle, item.hasOtp ? "has 2FA" : nil]
+            .compactMap { $0 }.joined(separator: ", ")
     }
 }
 
@@ -462,22 +563,8 @@ struct RowActions: View {
                 IconButton("person.crop.circle", help: "Copy username") { model.copyPlain(username, label: "username") }
             }
             if item.kind != .note {
-                IconButton("doc.on.doc", help: {
-                    switch item.kind {
-                    case .login: "Copy password"
-                    case .card: "Copy card number"
-                    case .bank: "Copy account number"
-                    case .ssh: "Copy public key"
-                    default: "Copy value"
-                    }
-                }()) {
-                    Task {
-                        if await model.copyPrimary(item) {
-                            model.flash(item.kind == .ssh
-                                ? "Copied \(item.title)'s public key"
-                                : "Copied \(item.title) · clears in \(Int(Clipboard.clearAfter))s")
-                        }
-                    }
+                IconButton("doc.on.doc", help: item.kind.copyTitle) {
+                    Task { await model.copyFromList(item) }
                 }
             }
             if item.hasOtp {

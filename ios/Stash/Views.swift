@@ -212,7 +212,7 @@ struct LockView: View {
                 .foregroundStyle(Color.vaultInk)
             }
             HStack {
-                SecureField("Vault password", text: $password)
+                SecureField("Vault password", text: $password, prompt: fieldHint("Vault password"))
                     .textContentType(.password)
                     .focused($focused)
                     .tint(.keyholeAmber) // the cursor

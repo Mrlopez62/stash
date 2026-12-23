@@ -42,6 +42,9 @@ final class AppModel: ObservableObject {
             case .folder(let f): f
             }
         }
+
+        /// The title inside a sentence: "payment cards", "SSH keys".
+        var phrase: String { self == .kind(.ssh) ? "SSH keys" : title.lowercased() }
     }
 
     enum Sort { case name, updated }
@@ -87,6 +90,25 @@ final class AppModel: ObservableObject {
         }
         case .updated: return shown.sorted { $0.updated > $1.updated }
         }
+    }
+
+    /// The item the arrow keys move to: the next one down or up the list as
+    /// it's shown, stopping at the ends. With nothing selected (or the
+    /// selection filtered out), down starts at the top and up at the bottom.
+    func neighbor(_ step: Int) -> String? {
+        let shown = filtered
+        guard let at = shown.firstIndex(where: { $0.id == selection }) else {
+            return (step > 0 ? shown.first : shown.last)?.id
+        }
+        return shown[min(max(at + step, 0), shown.count - 1)].id
+    }
+
+    /// What the list says when it has nothing to show.
+    var emptyMessage: String {
+        let q = search.trimmingCharacters(in: .whitespaces)
+        if !q.isEmpty { return "No items match “\(q)”" }
+        guard case .kind = filter else { return "Nothing here yet" }
+        return "No \(filter.phrase) yet"
     }
 
     /// In this filter's scope, before searching: for "3 of 12 items".
@@ -275,7 +297,11 @@ final class AppModel: ObservableObject {
             detail = nil
             return
         }
-        if let item = await call(do: { b, _ in try await b.item(name) }) { detail = item }
+        if let item = await call(do: { b, _ in try await b.item(name) }),
+           // Arrowing down the list can move on before this one arrives.
+           selection == name {
+            detail = item
+        }
     }
 
     func reveal(_ field: String) async -> String? {

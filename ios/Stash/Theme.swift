@@ -124,7 +124,8 @@ struct StashMarkKeyhole: Shape {
     func path(in r: CGRect) -> Path {
         let s = r.width / 64
         func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x * s, y: y * s) }
-        var p = Path(ellipseIn: CGRect(x: 36 * s, y: 20 * s, width: 14 * s, height: 14 * s))
+        let head = Path(ellipseIn: CGRect(x: 36 * s, y: 20 * s, width: 14 * s, height: 14 * s))
+        var p = Path()
         p.move(to: pt(39.6, 30))
         p.addLine(to: pt(37.5, 45))
         p.addQuadCurve(to: pt(38.8, 46.5), control: pt(37.3, 46.5))
@@ -132,7 +133,9 @@ struct StashMarkKeyhole: Shape {
         p.addQuadCurve(to: pt(48.5, 45), control: pt(48.7, 46.5))
         p.addLine(to: pt(46.4, 30))
         p.closeSubpath()
-        return p
+        // One merged shape, as on the Mac: overlapping subpaths drawn in opposite
+        // directions would otherwise cancel out and leave a notch.
+        return head.union(p)
     }
 }
 

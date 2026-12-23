@@ -132,7 +132,7 @@ private struct KindTile: View {
                 in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(selected ? Color.keyholeAmber.opacity(0.7) : Color.line,
+                    .strokeBorder(selected ? Color.focusRing : Color.line,
                                   lineWidth: selected ? 1.5 : 1))
             .contentShape(Rectangle())
         }

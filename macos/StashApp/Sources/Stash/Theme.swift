@@ -40,6 +40,9 @@ extension Color {
     static let inkTertiary = Color(light: 0x5F6877, dark: 0x8A93A3)
     static let amberTint = Color(light: 0xFCEFD4, dark: 0x3A2F17)
     static let amberText = Color(light: 0x8A5A00, dark: 0xF5B544)
+    /// The outline of what has the keyboard: amber, darkened in light mode so
+    /// it stands out from white (3:1 or more).
+    static let focusRing = Color(light: 0xB07000, dark: 0xF5B544)
     static let success = Color(light: 0x1F8A5B, dark: 0x7DD3A8)
     static let successTint = Color(light: 0xE3F4EB, dark: 0x173327)
     static let danger = Color(light: 0xC2410C, dark: 0xFF8A65)
@@ -230,7 +233,7 @@ struct FieldBox<Content: View, Trailing: View>: View {
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(
-                    invalid ? Color.danger : focused ? Color.keyholeAmber.opacity(0.7) : Color.line,
+                    invalid ? Color.danger : focused ? Color.focusRing : Color.line,
                     lineWidth: focused || invalid ? 1.5 : 1))
     }
 }
@@ -328,7 +331,7 @@ struct SearchField: View {
         .background(Color.surfaceRaised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(focused ? Color.keyholeAmber.opacity(0.7) : Color.line, lineWidth: focused ? 1.5 : 1))
+                .strokeBorder(focused ? Color.focusRing : Color.line, lineWidth: focused ? 1.5 : 1))
     }
 }
 
