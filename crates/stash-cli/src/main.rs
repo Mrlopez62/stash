@@ -244,7 +244,8 @@ enum Command {
         /// Show what would be imported, and under which names, without importing
         #[arg(long)]
         dry_run: bool,
-        /// Delete the export file afterwards without asking
+        /// Delete the export file afterwards without asking, unless something
+        /// in it wasn't imported
         #[arg(long)]
         delete_file: bool,
     },

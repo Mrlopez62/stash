@@ -4,6 +4,9 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Fixed
+- **`stash import` keeps the export when something in it wasn't imported.** With `--delete-file`, stash deleted the file even if cards were left out, an item couldn't be saved, or it held something stash doesn't import, like an SSH key, and that could be your only copy. Now it keeps the file, says how many items aren't in your vault, and reminds you to delete it later. Without the option, it does the same instead of asking. Empty rows don't count.
+
 ## [0.20.0] - 2026-12-20
 
 This release fixes six security weaknesses: see [GHSA-g37r-wj8h-88m5](https://github.com/Mrlopez62/stash/security/advisories/GHSA-g37r-wj8h-88m5). After upgrading, run `stash lock` once, then `stash browser install` and reload the extension.

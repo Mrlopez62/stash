@@ -167,7 +167,7 @@ The iPhone holds a separate vault with your cards and bank accounts, written by 
 
 `stash import` and the app's File → Import read another password manager's export.
 
-- **The export is the risk.** It holds every password in plain text, in a file any program running as you can read. stash reads it once into memory that's wiped afterwards (JSON and CSV parsing make copies that can't all be), writes nothing else to disk, and offers to delete it. The app deletes it outright rather than moving it to the Trash, where it would stay readable.
+- **The export is the risk.** It holds every password in plain text, in a file any program running as you can read. stash reads it once into memory that's wiped afterwards (JSON and CSV parsing make copies that can't all be), writes nothing else to disk, and offers to delete it. If something in it wasn't imported, the CLI keeps the file, since it may be the only copy, and says to delete it later. The app deletes it outright rather than moving it to the Trash, where it would stay readable.
 - **A fresh approval.** The CLI asks for Touch ID or the master password even in an unlocked session, since one import writes many items. In the app, the import is your own action in an unlocked app; cards and bank accounts still need Touch ID, as when you add them.
 - **Nothing is overwritten.** An existing item with the same name is never replaced, so a crafted export can't swap one of your passwords for an attacker's. A different item gets a `-2` name instead.
 - **The preview carries no secrets.** The app's backend sends the app only names, kinds, usernames, websites, and card summaries ("Visa •••• 4242").

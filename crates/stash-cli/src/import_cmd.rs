@@ -5,16 +5,16 @@
 //! memory that's wiped after, nothing else is written to disk, adding the
 //! items takes a fresh Touch ID or the master password (never a session,
 //! since it writes many items at once), and stash offers to delete the file
-//! afterwards. Nothing in the vault is ever overwritten: a name that's taken
-//! gets a `-2` suffix, unless the existing item is identical, which is then
-//! left alone.
+//! afterwards, unless something in it didn't make it into the vault. Nothing
+//! in the vault is ever overwritten: a name that's taken gets a `-2` suffix,
+//! unless the existing item is identical, which is then left alone.
 
 use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use stash_core::import::{self, Entry};
+use stash_core::import::{self, Entry, Skipped};
 use stash_core::{Item, Vault};
 use zeroize::Zeroizing;
 
@@ -145,11 +145,28 @@ pub fn import(opts: Options, path: &Path) -> Result<()> {
     }
     drop(vault);
 
-    offer_to_delete(&opts)?;
+    match missing(&found.skipped, held_back, failed.len()) {
+        0 => offer_to_delete(&opts)?,
+        n => eprintln!(
+            "Kept {}: {n} item{} in your vault, and the file may be the only copy. It holds passwords in plain text, so delete it once you have what you need from it.",
+            opts.file.display(),
+            if n == 1 {
+                " in it isn't"
+            } else {
+                "s in it aren't"
+            },
+        ),
+    }
     if !failed.is_empty() {
         bail!("{} item(s) couldn't be imported", failed.len());
     }
     Ok(())
+}
+
+/// How many items in the file aren't in the vault: skipped with something
+/// in them, held back, or failed to save.
+fn missing(skipped: &[Skipped], held_back: usize, failed: usize) -> usize {
+    skipped.iter().filter(|s| !s.empty).count() + held_back + failed
 }
 
 /// What adding a batch of entries did.
@@ -275,4 +292,24 @@ fn offer_to_delete(opts: &Options) -> Result<()> {
         eprintln!("Deleted {}", opts.file.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Saving fails too rarely to bring about from outside, so that count
+    /// is checked here; `tests/import_delete.rs` covers the others.
+    #[test]
+    fn everything_not_in_the_vault_is_missing() {
+        let skipped = |empty| Skipped {
+            title: "x".into(),
+            why: "y".into(),
+            empty,
+        };
+        assert_eq!(missing(&[], 0, 0), 0);
+        assert_eq!(missing(&[skipped(true)], 0, 0), 0);
+        assert_eq!(missing(&[], 0, 1), 1);
+        assert_eq!(missing(&[skipped(true), skipped(false)], 2, 3), 6);
+    }
 }

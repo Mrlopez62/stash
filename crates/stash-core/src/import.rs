@@ -49,6 +49,8 @@ pub struct Entry {
 pub struct Skipped {
     pub title: String,
     pub why: String,
+    /// There was nothing in it, so nothing is lost without the file.
+    pub empty: bool,
 }
 
 /// Read an export file (its whole contents).
@@ -284,6 +286,7 @@ fn csv_export(text: &str) -> Result<Import, Error> {
             import.skipped.push(Skipped {
                 title: parts.title,
                 why: "it's empty".into(),
+                empty: true,
             });
             continue;
         }
@@ -421,6 +424,7 @@ fn bitwarden(text: &str) -> Result<Import, Error> {
             _ => import.skipped.push(Skipped {
                 title,
                 why: "stash doesn't import this kind of Bitwarden item".into(),
+                empty: false,
             }),
         }
     }
@@ -458,6 +462,7 @@ fn push_built(
         Err(e) => import.skipped.push(Skipped {
             title,
             why: e.to_string(),
+            empty: false,
         }),
     }
 }
@@ -604,6 +609,7 @@ fn one_password(bytes: &[u8]) -> Result<Import, Error> {
                 import.skipped.push(Skipped {
                     title,
                     why: "it's archived in 1Password".into(),
+                    empty: false,
                 });
                 continue;
             }
@@ -696,6 +702,7 @@ fn one_password(bytes: &[u8]) -> Result<Import, Error> {
                     title,
                     why: "SSH keys: export the private key from 1Password, then `stash ssh import`"
                         .into(),
+                    empty: false,
                 }),
                 other => {
                     // Notes, and kinds stash has no form for (identities,
