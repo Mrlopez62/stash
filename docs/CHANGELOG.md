@@ -11,6 +11,8 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 
 ### Changed
 - **A login's `previous password` field** moves into its password history the next time its password changes. `stash://github#previous-password` still works, and gives the newest old password. Older versions of stash can open these logins, but editing one with them drops its history.
+- **One prompt instead of two when a new request also uses a card.** In an unlocked session, `stash run` and `stash inject` with a new or changed file that asks for a card, bank account, or SSH key, `stash import` with cards or bank accounts, and `stash export --phone` asked for Touch ID (or your master password) twice in a row. Now one prompt covers both, and it starts by saying it uses a card, bank account, or SSH key. Declining it stops the command, so a declined import adds nothing. Before, declining only the cards still imported the rest.
+- **`STASH_PASSWORD` that isn't valid text is an error.** Before, stash ignored it and asked in the terminal.
 
 ## [0.20.0] - 2026-12-20
 

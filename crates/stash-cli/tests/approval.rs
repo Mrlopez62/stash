@@ -1,6 +1,7 @@
 //! End-to-end tests for what one-off commands ask: the exact Touch ID
 //! prompts of each kind of command, from a session and without one.
 
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -10,7 +11,8 @@ use tempfile::TempDir;
 const PASSWORD: &str = "test-master-password";
 
 /// Logs each prompt's reason, and declines once it has shown as many as
-/// `approve` says (all are approved without it).
+/// `approve` says (all are approved without it). With a `main-only` file,
+/// it gives back only the main key.
 fn fake_touch_id(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join("stash-touchid");
@@ -24,7 +26,10 @@ case "$1" in
   unwrap)
     echo "$2" >> "$d/prompts"
     [ -e "$d/approve" ] && [ "$(wc -l < "$d/prompts")" -gt "$(cat "$d/approve")" ] && exit 2
-    read b; echo "${b#fake:}" ;;
+    read b; b="${b#fake:}"
+    # The main key alone: the first 32 bytes, in hex.
+    [ -e "$d/main-only" ] && b="$(printf %.64s "$b")"
+    echo "$b" ;;
   *) exit 1 ;;
 esac
 "#,
@@ -85,7 +90,10 @@ impl Fixture {
     /// Like a user's shell, in the fixture's folder: no password in the
     /// environment, and sessions that last `session` seconds.
     fn stash(&self, session: &str) -> Command {
-        let mut cmd = Command::cargo_bin("stash").unwrap();
+        self.configure(Command::cargo_bin("stash").unwrap(), session)
+    }
+
+    fn configure(&self, mut cmd: Command, session: &str) -> Command {
         cmd.current_dir(self.dir.path())
             // A fixed agent list, so AI agents running on this machine don't pause sessions.
             .env("STASH_AI_AGENTS", "stash-test-agent")
@@ -217,7 +225,7 @@ fn a_session_covers_ordinary_secrets_and_nothing_more() {
 }
 
 #[test]
-fn a_new_file_or_a_batch_with_cards_asks_from_a_session() {
+fn a_new_file_or_a_batch_with_cards_asks_once_from_a_session() {
     let f = Fixture::new();
     f.check(
         "30",
@@ -226,10 +234,7 @@ fn a_new_file_or_a_batch_with_cards_asks_from_a_session() {
             (
                 &["run", "--env-file", "card.env", "--", "true"],
                 "",
-                &[
-                    "give secrets to true: cards/visa#cvv from DIR/card.env",
-                    "use a card, bank account, or SSH key for “run true with cards/visa#cvv from DIR/card.env”",
-                ],
+                &["use a card, bank account, or SSH key to run true with cards/visa#cvv from DIR/card.env"],
             ),
             // The file is trusted now; its card still takes the second key.
             (
@@ -240,18 +245,12 @@ fn a_new_file_or_a_batch_with_cards_asks_from_a_session() {
             (
                 &["inject", "-i", "card.tpl"],
                 "",
-                &[
-                    "write secrets into stdout: cards/visa#cvv from DIR/card.tpl",
-                    "use a card, bank account, or SSH key for “inject cards/visa#cvv into stdout from DIR/card.tpl”",
-                ],
+                &["use a card, bank account, or SSH key to inject cards/visa#cvv into stdout from DIR/card.tpl"],
             ),
             (
                 &["import", "cards.json"],
                 "",
-                &[
-                    "allow stash to import 1 card, 1 login from cards.json",
-                    "use a card, bank account, or SSH key for “import 1 card, 1 login from cards.json”",
-                ],
+                &["use a card, bank account, or SSH key to import 1 card, 1 login from cards.json"],
             ),
         ],
     );
@@ -305,7 +304,7 @@ fn without_a_session_one_unlock_covers_the_whole_request() {
 /// With no cards to copy, `export` stops right after its prompts, before it
 /// asks for the phone vault's password in the terminal.
 #[test]
-fn exporting_for_the_phone_asks_from_a_session() {
+fn exporting_for_the_phone_asks_once_from_a_session() {
     let f = Fixture::new();
     f.check(
         "30",
@@ -319,8 +318,7 @@ fn exporting_for_the_phone_asks_from_a_session() {
         (
             "30",
             &[
-                "allow stash to copy your cards and bank accounts to my.stashvault",
-                "use a card, bank account, or SSH key for “copy your cards and bank accounts to my.stashvault”",
+                "use a card, bank account, or SSH key to copy your cards and bank accounts to my.stashvault",
             ][..],
         ),
         (
@@ -367,13 +365,74 @@ fn declining_an_approval_stops_the_command() {
     assert!(!f.dir.path().join("my.stashvault").exists());
     assert!(!f.dir.path().join("vault.db.trusted").exists());
 
-    // Declining only the cards imports the rest.
+    // Nothing came in from the declined import, not even the login.
+    let (_, out) = f.run("30", &["ls"], "");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "cards/visa\ntoken\n");
+}
+
+/// The unlock approves the import, but Touch ID data from before the second
+/// key can't unlock the cards. Declining the prompt for them still stops it.
+#[test]
+fn declining_the_cards_after_an_unlock_imports_nothing() {
+    let f = Fixture::new();
+    f.file("main-only", "");
     f.approve_only(1);
-    let (shown, out) = f.run("30", &["import", "cards.json"], "");
+    let (shown, out) = f.run("0", &["import", "cards.json"], "");
+    assert_eq!(
+        shown,
+        [
+            "unlock your vault for “import 1 card, 1 login from cards.json”",
+            "use a card, bank account, or SSH key for “import 1 card, 1 login from cards.json”",
+        ]
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(shown.len(), 2, "{shown:?}");
     assert!(
-        stderr.contains("leaving out 1 card(s) and bank account(s): Touch ID was cancelled")
+        !out.status.success()
+            && stderr.contains("Touch ID was cancelled")
+            && !stderr.contains("Imported"),
+        "{stderr}"
+    );
+    let out = f
+        .stash("0")
+        .env("STASH_PASSWORD", PASSWORD)
+        .arg("ls")
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "cards/visa\ntoken\n");
+}
+
+/// Touch ID data from before the second key approves the import, but can't
+/// unlock the cards, and there's no terminal to type the password in.
+#[test]
+fn an_approved_import_leaves_out_cards_it_cant_unlock() {
+    let f = Fixture::new();
+    f.check(
+        "30",
+        &[(&["ls"], "", &["unlock your vault for “list secret names”"])],
+    );
+    f.file("main-only", "");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_stash"));
+    // SAFETY: setsid is async-signal-safe. It leaves the terminal the tests
+    // may run in, so the password prompt can't wait there for an answer.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let out = f
+        .configure(cmd.into(), "30")
+        .args(["import", "cards.json"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        f.prompts()[1..],
+        ["use a card, bank account, or SSH key to import 1 card, 1 login from cards.json"]
+    );
+    assert!(
+        out.status.success()
+            && stderr.contains("leaving out 1 card(s) and bank account(s): ")
             && stderr.contains("Imported 1 item: 1 login"),
         "{stderr}"
     );
