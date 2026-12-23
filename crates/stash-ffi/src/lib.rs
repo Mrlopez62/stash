@@ -20,7 +20,7 @@ use std::ptr;
 
 use serde_json::json;
 use stash_core::otp::Totp;
-use stash_core::{Edit, FieldKind, KdfParams, NewItem, Vault, VaultKeys, generate};
+use stash_core::{Change, Edit, FieldKind, KdfParams, NewItem, Vault, VaultKeys, generate};
 use zeroize::{Zeroize, Zeroizing};
 
 /// An open vault (opaque to C).
@@ -171,7 +171,12 @@ pub unsafe extern "C" fn stash_edit_item(
     };
     let result = serde_json::from_str::<Edit>(edit)
         .map_err(|e| format!("invalid edit: {e}"))
-        .and_then(|edit| v.vault.edit(name, &edit).map_err(|e| e.to_string()));
+        .and_then(|mut edit| {
+            // The phone has no screen that shows a password history, or
+            // clears it, so it doesn't keep one.
+            edit.changes.push(Change::ClearPasswordHistory);
+            v.vault.edit(name, &edit).map_err(|e| e.to_string())
+        });
     match result {
         Ok(()) => true,
         Err(why) => {
@@ -761,6 +766,17 @@ mod tests {
         )
         .unwrap();
         take(unsafe { stash_otp(v, renamed.as_ptr(), ptr::null_mut()) });
+
+        // The phone keeps no password history: nothing there shows it.
+        edit(
+            &renamed,
+            json!({"changes": [{"op": "set_main", "value": "another"}]}),
+        )
+        .unwrap();
+        let shown = take(unsafe { stash_item(v, renamed.as_ptr(), ptr::null_mut()) });
+        let shown: Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(shown["password_history"], json!([]));
+
         assert!(unsafe { stash_otp(v, login_name.as_ptr(), &mut error) }.is_null());
         take(error);
         assert!(edit(&renamed, json!({"rename": "cards/visa-4242"})).is_err());

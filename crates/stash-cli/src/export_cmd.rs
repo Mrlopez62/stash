@@ -30,13 +30,15 @@ pub struct Options {
 /// Only standard fields marked for the phone go there (see
 /// [`stash_core::field::STANDARD`]). Notes and custom fields can hold anything
 /// (security answers), recovery codes get someone past a login's 2FA, and a
-/// login's saved previous password is of no use there. Labels match however
+/// login's password history is of no use there. Labels match however
 /// they're written ("Password", "one_time password"), and a login keeps its
 /// 2FA whatever it's called, so nothing standard is lost to how it was
 /// written.
 fn for_phone(item: &Item) -> Item {
     let mut copy = item.clone();
     copy.notes.clear();
+    copy.password_history.clear();
+    copy.dismissed = None;
     copy.fields.retain(|f| {
         (item.kind == Kind::Login && f.kind == FieldKind::Otp)
             || field::standard(item.kind, &f.label).is_some_and(|s| s.to_phone)
@@ -176,6 +178,10 @@ mod tests {
         let mut login = Item::login(Some("samus"), "secret", Some("https://example.com"));
         login.notes = "recovery codes".to_owned();
         login.set(PREVIOUS_PASSWORD, FieldKind::Concealed, "old");
+        login.password_history.push(stash_core::item::OldPassword {
+            password: "older".into(),
+            replaced: 1,
+        });
         login.set(RECOVERY_CODES, FieldKind::Concealed, "aaaa-1111");
         login.set("security answer", FieldKind::Concealed, "ridley");
         login.set(ONE_TIME_PASSWORD, FieldKind::Otp, "JBSWY3DPEHPK3PXP");
@@ -183,6 +189,7 @@ mod tests {
         assert!(phone.notes.is_empty());
         let labels: Vec<&str> = phone.fields.iter().map(|f| f.label.as_str()).collect();
         assert_eq!(labels, [USERNAME, PASSWORD, WEBSITE, ONE_TIME_PASSWORD]);
+        assert!(phone.password_history.is_empty());
     }
 
     #[test]

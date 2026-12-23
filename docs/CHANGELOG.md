@@ -4,7 +4,14 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Added
+- **Password Check in the Mac app.** A new sidebar list shows logins whose passwords are weak, reused, or a small variation of another's, and each of those logins says why, with links to change it. You can dismiss a warning; it comes back if you change the password or it turns up in a breach. Everything is checked on your Mac.
+- **A breach check, off until you turn it on.** stash can ask [Have I Been Pwned](https://haveibeenpwned.com/Passwords) whether your passwords have leaked. It sends the first 5 characters of each password's hash, never the password or the full hash. It's the only thing that makes stash contact an outside service.
+- **Password history.** A login keeps its last 5 replaced passwords and when each was replaced, whether you changed it in the app, the terminal, or the browser. They stay hidden until revealed, and you can clear them. `stash show --reveal` lists them, and `stash edit --clear-history` forgets them. Replacing a login with `stash add --login --force` keeps its history. They're never exported to the iPhone.
+
 ### Changed
+- **A login's `previous password` field** moves into its password history the next time its password changes. `stash://github#previous-password` still works, and gives the last one replaced. Older versions of stash can open these logins, but editing one with them drops its history.
+- **The Mac app catches up when you come back to it,** so a login you changed in the browser or a terminal shows its new details right away.
 - **One prompt instead of two when a new request also uses a card.** In an unlocked session, `stash run` and `stash inject` with a new or changed file that asks for a card, bank account, or SSH key, `stash import` with cards or bank accounts, and `stash export --phone` asked for Touch ID (or your master password) twice in a row. Now one prompt covers both, and it starts by saying it uses a card, bank account, or SSH key. Declining it stops the command, so a declined import adds nothing. Before, declining only the cards still imported the rest.
 - **`STASH_PASSWORD` that isn't valid text is an error.** Before, stash ignored it and asked in the terminal.
 
@@ -12,6 +19,7 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 - **`stash import` keeps the export when something in it wasn't imported.** With `--delete-file`, stash deleted the file even if cards were left out, an item couldn't be saved, or it held something stash doesn't import, like an SSH key, and that could be your only copy. Now it keeps the file, says how many items weren't imported or only partly, and reminds you to delete it later. Without the option, it does the same instead of asking. Empty rows don't count, and neither do old passwords, dates, tags, and favorites.
 - **Imports say what they leave out of each item.** Passkeys, attached files, extra websites, custom fields on cards, fields with a repeated name, and columns stash doesn't know were dropped without a word. Now `stash import`, `--dry-run`, and the Mac app's review name them.
 - **Imports bring over a row with only a 2FA secret,** which was skipped as empty, and the whole of a 1Password address, not just one line of it.
+- **A revealed value in the Mac app stays up for its full 30 seconds.** Before, hiding a value and revealing it again soon after could hide it early.
 
 ## [0.20.0] - 2026-12-20
 

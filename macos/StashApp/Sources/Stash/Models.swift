@@ -94,6 +94,9 @@ struct ItemDetail: Decodable {
     var binary: Bool
     var created: Int
     var updated: Int
+    /// When each password in a login's history was replaced, newest first
+    /// (0 when unknown).
+    var passwordHistory: [Int] = []
 
     /// A shown field's value, by label.
     func value(_ label: String) -> String? { fields.first { $0.label == label }?.value }

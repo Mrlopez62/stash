@@ -4,6 +4,8 @@ import Testing
 
 /// A backend that answers each request from a script: errors first, in
 /// order, then success. It records the password each request came with.
+/// On the main actor, since the model sends some requests at the same time.
+@MainActor
 final class ScriptedBackend: VaultBackend {
     /// Errors to throw, per method, before it succeeds.
     var script: [String: [BackendError]] = [:]
@@ -57,6 +59,34 @@ final class ScriptedBackend: VaultBackend {
     func save(_ request: SaveRequest, password: String?) async throws { try answer("save", password: password) }
     func edit(_ request: EditRequest, password: String?) async throws { try answer("edit", password: password) }
     func delete(_ name: String) async throws { try answer("delete") }
+    var found: [PasswordFinding] = []
+    private(set) var dismissals: [(finding: PasswordFinding, dismissed: Bool)] = []
+    /// Hash prefixes to look up, until each is answered.
+    var prefixes: [String] = []
+    /// Runs while the model waits for this request.
+    var during: [String: @MainActor () -> Void] = [:]
+    func findings(breaches: Bool) async throws -> [PasswordFinding] {
+        try answer(breaches ? "findings+breaches" : "findings")
+        return found
+    }
+    func dismissFinding(_ finding: PasswordFinding, dismissed: Bool) async throws {
+        dismissals.append((finding, dismissed))
+        try answer("dismiss")
+    }
+    func breachPrefixes() async throws -> [String] {
+        try answer("breach_prefixes")
+        during["breach_prefixes"]?()
+        return prefixes
+    }
+    func breachAnswer(prefix: String, answer text: String) async throws {
+        try answer("breach_answer")
+        prefixes.removeAll { $0 == prefix }
+        during["breach_answer"]?()
+    }
+    func revealOldPassword(_ name: String, index: Int, replaced: Int) async throws -> String {
+        try answer("reveal_old_password")
+        return "old"
+    }
     func generate(length: Int, symbols: Bool) async throws -> String { try answer("generate"); return "pw" }
     func scanCard(lines: [String]) async throws -> ScannedCard { try answer("scan_card"); return ScannedCard() }
     func enableTouchID(password: String) async throws { try answer("enable_touch_id") }

@@ -50,14 +50,16 @@ use secrecy::SecretSlice;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::breach::Breaches;
 use crate::crypto::{self, KdfParams, SALT_LEN, SecretKey};
-use crate::item::{FieldValue, Item, Kind, Summary};
+use crate::finding::{self, Finding};
+use crate::item::{FieldValue, Item, Kind, PASSWORD, Summary};
 use crate::name::NameRequest;
 use crate::new_item;
 use crate::otp::Totp;
 use crate::reference::Reference;
 use crate::view::ItemView;
-use crate::{Edit, Error, Result, unix_now, validate_name};
+use crate::{Change, Edit, Error, Result, unix_now, validate_name};
 
 mod audit_key;
 mod legacy;
@@ -584,11 +586,25 @@ impl Vault {
     /// of one. It's checked as new input first (see [`crate::NewItem`]):
     /// blank fields are left out, and two fields with the same label, a
     /// value a field doesn't allow, a 2FA secret too short to be real, or a
-    /// secret with no value are refused. Then as [`Vault::put`].
+    /// secret with no value are refused. Then as [`Vault::put`], except that
+    /// a login replacing a login carries on its password history.
     pub fn add_item(&mut self, name: &str, item: &Item, replace: bool) -> Result<()> {
         let mut item = item.clone();
         new_item::check(&mut item)?;
-        self.put(name, &item, replace)
+        if !replace || item.kind != Kind::Login || !self.is_current() {
+            return self.put(name, &item, replace);
+        }
+        // Read and written in one transaction, as in `edit`.
+        let sensitive = self.sensitive.as_ref();
+        let tx = begin_write(&mut self.conn, &self.keys, sensitive)?;
+        if let Some(Stored::Structured(old)) = read_stored(&tx, &self.keys, sensitive, name, false)?
+        {
+            item.continue_history(old, unix_now());
+        }
+        seal_item(&self.keys, sensitive, name, &item)?.store(&tx)?;
+        bump_mac(&tx, &self.keys)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Change an existing item, keeping whatever the edit doesn't mention
@@ -821,6 +837,81 @@ impl Vault {
             });
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// What's wrong with the logins' passwords (see [`crate::finding`]),
+    /// with breaches if they've been looked up. Never holds a password.
+    pub fn findings(&self, breaches: Option<&Breaches>) -> Result<Vec<Finding>> {
+        let logins: Vec<finding::Login> = self
+            .logins()?
+            .into_iter()
+            .filter_map(|(name, item)| finding::Login::of(name, &item))
+            .collect();
+        Ok(finding::check(
+            &logins,
+            |password| breaches.and_then(|b| b.count(self, password)),
+            |password| self.password_tag(password).unwrap_or_default(),
+        ))
+    }
+
+    fn password_tag(&self, password: &str) -> Result<String> {
+        let labeled = Zeroizing::new(format!("finding/{password}"));
+        Ok(crypto::to_hex(&self.trust_tag(labeled.as_bytes())?).to_string())
+    }
+
+    /// Stop warning about a login's current password. `password_tag` is the
+    /// [`Finding::password_tag`] of the warning shown: if the password has
+    /// changed since, this fails with [`Error::PasswordChanged`]. `breached`
+    /// says whether that warning included a breach; if not, a breach warns
+    /// again.
+    pub fn dismiss_finding(
+        &mut self,
+        name: &str,
+        password_tag: &str,
+        breached: bool,
+    ) -> Result<()> {
+        let item = self.item(name)?;
+        let password = item
+            .labeled(PASSWORD)
+            .map(|f| Zeroizing::new(f.value.clone()))
+            .unwrap_or_default();
+        if self.password_tag(&password)? != password_tag {
+            return Err(Error::PasswordChanged(name.to_owned()));
+        }
+        // The edit checks it once more, in the same transaction as the save.
+        let edit = Edit {
+            changes: vec![Change::DismissFinding { breached, password }],
+            ..Edit::default()
+        };
+        self.edit(name, &edit)
+    }
+
+    /// Every login's current password, for looking up breaches.
+    pub(crate) fn login_passwords(&self) -> Result<Vec<Zeroizing<String>>> {
+        Ok(self
+            .logins()?
+            .iter()
+            .filter_map(|(_, item)| item.labeled(PASSWORD))
+            .filter(|f| !f.value.is_empty())
+            .map(|f| Zeroizing::new(f.value.clone()))
+            .collect())
+    }
+
+    fn logins(&self) -> Result<Vec<(String, Item)>> {
+        let mut stmt = self.conn.prepare("SELECT id, blob FROM items")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: Vec<u8> = row.get(0)?;
+            let blob: Vec<u8> = row.get(1)?;
+            let payload = crypto::open(&self.keys.item, &self.keys.item_aad(&id), &blob)?;
+            if let (name, Stored::Structured(item)) = decode_item(&payload)?
+                && item.kind == Kind::Login
+            {
+                out.push((name, item));
+            }
+        }
         Ok(out)
     }
 

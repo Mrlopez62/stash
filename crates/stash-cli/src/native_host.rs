@@ -47,7 +47,7 @@ use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
 use stash_core::item::{
     ACCOUNT_HOLDER, ACCOUNT_NUMBER, ACCOUNT_TYPE, BANK_NAME, BILLING_ZIP, CARD_NUMBER, CARDHOLDER,
-    CVV, EXPIRY, IBAN, PASSWORD, PREVIOUS_PASSWORD, ROUTING_NUMBER, SWIFT, Summary,
+    CVV, EXPIRY, IBAN, PASSWORD, ROUTING_NUMBER, SWIFT, Summary,
 };
 use stash_core::{Change, Edit, FieldKind, Item, Kind, Vault, payment, site};
 use zeroize::Zeroizing;
@@ -688,13 +688,10 @@ impl<P: Prompt> Host<P> {
             {
                 (name, "unchanged")
             }
-            Some((name, item)) => {
+            Some((name, _)) => {
+                // The edit keeps the old password in the login's history, so
+                // a mistaken update loses nothing.
                 let mut edit = Edit::default();
-                // Keep the old password, so a mistaken update loses nothing.
-                if let Some(old) = current_password(&item) {
-                    edit.changes
-                        .push(Change::set(PREVIOUS_PASSWORD, FieldKind::Concealed, &old));
-                }
                 edit.changes
                     .push(Change::set(PASSWORD, FieldKind::Concealed, &password));
                 vault.edit(&name, &edit).map_err(|e| e.to_string())?;
@@ -1548,11 +1545,8 @@ mod tests {
         );
         let item = host.vault().unwrap().item("github").unwrap();
         assert_eq!(item.labeled(PASSWORD).unwrap().value, "new-pass!");
-        let previous = item.labeled(PREVIOUS_PASSWORD).unwrap();
-        assert_eq!(
-            (previous.value.as_str(), previous.kind),
-            ("hunter2!", FieldKind::Concealed)
-        );
+        assert_eq!(item.password_history.len(), 1);
+        assert_eq!(item.password_history[0].password, "hunter2!");
         let r = host.respond(&json!({ "id": 2, "type": "save_login", "url": "https://github.com/", "username": "octocat", "password": "new-pass!" }));
         assert_eq!(r["action"], "unchanged");
     }
