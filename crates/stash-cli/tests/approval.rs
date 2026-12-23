@@ -392,6 +392,13 @@ fn declining_the_cards_after_an_unlock_imports_nothing() {
             && !stderr.contains("Imported"),
         "{stderr}"
     );
+    let out = f
+        .stash("0")
+        .env("STASH_PASSWORD", PASSWORD)
+        .arg("ls")
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "cards/visa\ntoken\n");
 }
 
 /// Touch ID data from before the second key approves the import, but can't

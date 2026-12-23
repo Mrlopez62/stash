@@ -22,6 +22,7 @@
 //! Whatever the unlock didn't cover is asked for on one prompt, and
 //! declining that one always stops the command.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -80,16 +81,16 @@ impl<'a> Request<'a> {
     }
 
     /// The files that chose its secrets. Any that are new or changed are
-    /// approved first, and remembered. If that's all a prompt is for, it
-    /// says what they're for (`action`) and lists them.
+    /// approved first, and remembered. The prompt says what they're for
+    /// (`action`) and lists them, unless it also takes the sensitive key.
     pub fn files(mut self, files: &'a [trust::Request], action: impl Into<String>) -> Self {
         self.files = Some((files, action.into()));
         self
     }
 
-    /// A session isn't enough: unless the unlock approved it, it's approved
-    /// on a prompt of its own. If that's all the prompt is for, it says
-    /// `wording`.
+    /// A session isn't enough: unless the unlock approved it, a prompt asks
+    /// for it. The prompt says `wording`, unless it also takes the sensitive
+    /// key.
     pub fn fresh(mut self, wording: impl Into<String>) -> Self {
         self.fresh = Some(wording.into());
         self
@@ -273,15 +274,17 @@ impl<P: Prompt> Approver<P> {
             }
         }
         // What the unlock didn't approve, in its own words.
-        let approval = match (&request.fresh, &request.files) {
-            _ if approved => None,
-            (Some(wording), _) => Some(wording.clone()),
-            (None, Some((_, action))) if !new_files.is_empty() => {
+        let mut wanted = Vec::new();
+        if !approved {
+            wanted.extend(request.fresh.clone());
+            if let Some((_, action)) = &request.files
+                && !new_files.is_empty()
+            {
                 let described: Vec<String> = new_files.iter().map(|f| f.describe()).collect();
-                Some(format!("{action}: {}", described.join("; ")))
+                wanted.push(format!("{action}: {}", described.join("; ")));
             }
-            _ => None,
-        };
+        }
+        let approval = (!wanted.is_empty()).then(|| wanted.join("; "));
         let sensitive = vault.is_current()
             && !vault.has_sensitive()
             && (request.sensitive || needs_sensitive(&vault, request.items.iter().copied())?);
@@ -393,7 +396,7 @@ impl<P: Prompt> Approver<P> {
 
     /// A fresh approval: Touch ID or the master password, never a session.
     /// `reason` is shown on the prompt, and `typed` in the terminal if the
-    /// password is typed instead. Declining the prompt is an error.
+    /// password is typed instead. Declining either is an error.
     ///
     /// With `sensitive`, it also unlocks the sensitive key for this command.
     /// If that couldn't be done, but the request was approved, by this prompt
@@ -422,7 +425,7 @@ impl<P: Prompt> Approver<P> {
         }
         match self.type_password(vault, typed, sensitive) {
             Ok(()) => Ok(None),
-            Err(e) if approved => Ok(Some(e)),
+            Err(e) if approved && !was_cancelled(&e) => Ok(Some(e)),
             Err(e) => Err(e),
         }
     }
@@ -467,6 +470,14 @@ pub fn requested(what: &str) -> String {
     format!("{what}, requested by {}", procinfo::requester_chain(2))
 }
 
+/// Was the master password's prompt cancelled (Ctrl-D), not answered wrong
+/// or impossible to show?
+fn was_cancelled(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::Interrupted))
+}
+
 /// What a command says when Touch ID didn't approve, before it asks for the
 /// master password instead.
 fn words(why: &Refusal) -> String {
@@ -495,9 +506,11 @@ mod tests {
     use crate::unlock::testing::TestPrompt;
 
     /// A terminal that types `password`, or can't be typed in without one.
+    /// With `cancel`, it presses Ctrl-D instead.
     #[derive(Clone, Default)]
     struct TestTerminal {
         password: Rc<RefCell<Option<String>>>,
+        cancel: Rc<RefCell<bool>>,
         told: Rc<RefCell<Vec<String>>>,
     }
 
@@ -506,6 +519,9 @@ mod tests {
             self.told.borrow_mut().push(request.to_owned());
         }
         fn password(&mut self) -> Result<Zeroizing<String>> {
+            if *self.cancel.borrow() {
+                return Err(std::io::Error::from(ErrorKind::UnexpectedEof).into());
+            }
             let password = self.password.borrow().clone();
             Ok(Zeroizing::new(password.context("no terminal")?))
         }
@@ -648,6 +664,16 @@ mod tests {
             .unwrap();
         assert_eq!(f.prompts(), ["allow a copy"]);
 
+        // One that also has a new file names both.
+        let files = f.env_file("V=stash://token\nX=stash://token\n");
+        let both = Request::new("copy")
+            .fresh("allow a copy")
+            .files(&files, "give secrets");
+        f.approver.open(&both).unwrap();
+        let shown = f.prompts();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(shown[0].starts_with("allow a copy; give secrets: token from "));
+
         // A file is asked about once, until what it asks for changes.
         for (contents, asks) in [
             ("V=stash://token\n", true),
@@ -692,18 +718,24 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_sensitive_key_can_leave_the_rest() {
+    fn a_sensitive_key_that_cant_be_unlocked_can_leave_the_rest() {
         let mut f = Fixture::in_session();
         f.prompt.main_only(true);
         let request = Request::new("import").fresh("allow it").sensitive(true);
-        let (vault, refused) = f.approver.open_partly(&request).unwrap();
+        let (vault, no_sensitive) = f.approver.open_partly(&request).unwrap();
         assert!(!vault.has_sensitive());
-        assert_eq!(refused.unwrap().to_string(), "no terminal");
+        assert_eq!(no_sensitive.unwrap().to_string(), "no terminal");
         assert_eq!(f.error(&request), "no terminal");
         // The password can still unlock it.
         *f.terminal.password.borrow_mut() = Some("password".into());
-        let (vault, refused) = f.approver.open_partly(&request).unwrap();
-        assert!(vault.has_sensitive() && refused.is_none());
+        let (vault, no_sensitive) = f.approver.open_partly(&request).unwrap();
+        assert!(vault.has_sensitive() && no_sensitive.is_none());
+        // A wrong one can't, but cancelling it leaves nothing.
+        *f.terminal.password.borrow_mut() = Some("wrong".into());
+        assert!(f.approver.open_partly(&request).unwrap().1.is_some());
+        *f.terminal.cancel.borrow_mut() = true;
+        assert!(f.approver.open_partly(&request).is_err());
+        *f.terminal.cancel.borrow_mut() = false;
 
         // It's the same when the unlock is what approved the request.
         let session = f.approver.session.take();
