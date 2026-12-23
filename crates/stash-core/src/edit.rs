@@ -10,7 +10,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::field::{self, label_key};
 use crate::item::{ACCOUNT_NUMBER, CARD_NUMBER, Dismissed, IBAN, PASSWORD, RECOVERY_CODES};
-use crate::{Error, Field, FieldKind, Item, Kind, Result, unix_now};
+use crate::rotation::{self, NewField, Rotation};
+use crate::{Error, Field, FieldKind, Item, Kind, Result};
 
 /// Changes to one existing item. Clients send it as JSON:
 /// `{"rename": "work/github", "notes": "…", "changes": [{"op": "set",
@@ -29,8 +30,8 @@ pub struct Edit {
 
 /// One change to an item's fields. Labels match ignoring case, spaces, `-`,
 /// and `_`. In JSON, `op` names the change: `set`, `set_main`, `remove`,
-/// `relabel`, `make_login`, `clear_password_history`, `dismiss_finding`, or
-/// `restore_finding`.
+/// `relabel`, `rotate`, `confirm_revoked`, `undo_rotation`, `make_login`,
+/// `clear_password_history`, `dismiss_finding`, or `restore_finding`.
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
@@ -52,6 +53,17 @@ pub enum Change {
     /// can't be: some labels (a card's `cardholder`, a login's `username`)
     /// are shown without revealing anything.
     Relabel { from: String, to: String },
+    /// Replace a secret's value, and any visible fields issued with it (a
+    /// key's ID), keeping the old ones until [`Change::ConfirmRevoked`].
+    Rotate {
+        value: Zeroizing<String>,
+        #[serde(default)]
+        fields: Vec<NewField>,
+    },
+    /// The user says the old key is revoked. It's deleted 3 days later.
+    ConfirmRevoked,
+    /// Put the old key back.
+    UndoRotation,
     /// Turn a secret into a login: its value becomes the password. A login
     /// stays as it is; nothing else can change kind.
     MakeLogin,
@@ -81,10 +93,10 @@ impl Change {
 }
 
 impl Edit {
-    /// Make these changes to `item`, stored as `name`. Not its name: the
-    /// vault does that. A login's replaced password goes to its history,
-    /// whichever client changed it.
-    pub(crate) fn apply(&self, name: &str, item: &mut Item) -> Result<()> {
+    /// Make these changes to `item`, stored as `name`, at `now` (Unix
+    /// seconds). Not its name: the vault does that. A login's replaced
+    /// password goes to its history, whichever client changed it.
+    pub(crate) fn apply(&self, name: &str, item: &mut Item, now: u64) -> Result<()> {
         let before = current_password(item);
         for change in &self.changes {
             match change {
@@ -92,6 +104,9 @@ impl Edit {
                 Change::SetMain { value } => set_main(name, item, value)?,
                 Change::Remove { label } => remove(name, item, label)?,
                 Change::Relabel { from, to } => relabel(name, item, from, to)?,
+                Change::Rotate { value, fields } => item.rotate(name, value, fields, now)?,
+                Change::ConfirmRevoked => item.confirm_revoked(name, now)?,
+                Change::UndoRotation => item.undo_rotation(name)?,
                 Change::MakeLogin => make_login(name, item)?,
                 // After the password change, below.
                 Change::ClearPasswordHistory => {}
@@ -110,7 +125,7 @@ impl Edit {
             // It was a choice about the old password.
             item.dismissed = None;
             if let Some(old) = before {
-                item.remember_password(&old, unix_now());
+                item.remember_password(&old, now);
             }
         }
         if self
@@ -162,6 +177,7 @@ fn new_label(label: &str) -> Result<&str> {
 }
 
 fn set(item: &mut Item, label: &str, kind: Option<FieldKind>, value: &str) -> Result<()> {
+    rotation::check_not_owned(item, label)?;
     let Some(at) = position(item, label) else {
         let field = Field::new(new_label(label)?, kind.unwrap_or(FieldKind::Text), value);
         field::check(item.kind, &field)?;
@@ -220,6 +236,7 @@ fn set_main(name: &str, item: &mut Item, value: &str) -> Result<()> {
 }
 
 fn remove(name: &str, item: &mut Item, label: &str) -> Result<()> {
+    rotation::check_not_owned(item, label)?;
     let Some(at) = position(item, label) else {
         return Ok(());
     };
@@ -235,6 +252,8 @@ fn remove(name: &str, item: &mut Item, label: &str) -> Result<()> {
 
 fn relabel(name: &str, item: &mut Item, from: &str, to: &str) -> Result<()> {
     let to = new_label(to)?;
+    rotation::check_not_owned(item, from)?;
+    rotation::check_not_owned(item, to)?;
     let at =
         position(item, from).ok_or_else(|| Error::NoSuchField(name.to_owned(), from.to_owned()))?;
     if item.fields[at].kind.is_sensitive() {
@@ -250,6 +269,11 @@ fn relabel(name: &str, item: &mut Item, from: &str, to: &str) -> Result<()> {
 fn make_login(name: &str, item: &mut Item) -> Result<()> {
     match item.kind {
         Kind::Login => return Ok(()),
+        Kind::Secret if item.rotation() != Rotation::None => {
+            return Err(invalid(format!(
+                "{name} can't become a login while it keeps an old key (see `stash rotate`)"
+            )));
+        }
         Kind::Secret => {}
         _ => {
             return Err(invalid(format!(
@@ -305,7 +329,7 @@ mod tests {
         .unwrap();
         assert_eq!(edit.rename.as_deref(), Some("work/github"));
         let mut item = login();
-        edit.apply("github", &mut item).unwrap();
+        edit.apply("github", &mut item, 0).unwrap();
         assert_eq!(item.notes, "new");
         let labels: Vec<&str> = item.fields.iter().map(|f| f.label.as_str()).collect();
         assert_eq!(labels, [PASSWORD, WEBSITE, "squad"]);
@@ -336,12 +360,14 @@ mod tests {
         .unwrap()
     }
 
+    const NOW: u64 = 1_700_000_000;
+
     fn apply(item: &mut Item, changes: Vec<Change>) -> Result<()> {
         let edit = Edit {
             changes,
             ..Edit::default()
         };
-        edit.apply("it", item)
+        edit.apply("it", item, NOW)
     }
 
     fn why(result: Result<()>) -> String {
@@ -379,7 +405,7 @@ mod tests {
         let mut item = login();
         apply(&mut item, vec![main("two")]).unwrap();
         assert_eq!(history(&item), ["hunter2!"]);
-        assert!(item.password_history[0].replaced > 0);
+        assert_eq!(item.password_history[0].replaced, NOW);
         // Setting the field, the same password again, and unrelated edits.
         apply(
             &mut item,
@@ -489,7 +515,7 @@ mod tests {
             notes: Some(Zeroizing::new(String::new())),
             ..Edit::default()
         };
-        edit.apply("it", &mut item).unwrap();
+        edit.apply("it", &mut item, 0).unwrap();
         assert_eq!(item.notes, "");
     }
 

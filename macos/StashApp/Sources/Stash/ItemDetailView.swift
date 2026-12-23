@@ -11,6 +11,7 @@ struct InspectorView: View {
     private var title: String { detail.name.split(separator: "/").last.map(String.init) ?? detail.name }
 
     private var rows: [FieldInfo] { detail.listedFields }
+    private var unfinished: Bool { detail.rotation?.state == .unfinished }
 
     var body: some View {
         ScrollView {
@@ -35,8 +36,14 @@ struct InspectorView: View {
                             .disabled(detail.binary)
                         Menu {
                             Button("Copy reference") { model.copyPlain("stash://\(detail.name)", label: "reference") }
+                            if detail.rotation != nil {
+                                // The banner says how to finish an unfinished one.
+                                Button("Replace Key…") { model.replacing = KeyReplacement(detail) }
+                                    .disabled(unfinished)
+                            }
                             Divider()
                             Button("Delete Item…", role: .destructive) { confirmDelete = true }
+                                .disabled(unfinished)
                         } label: {
                             Image(systemName: "ellipsis")
                                 .font(.system(size: 12, weight: .medium))
@@ -84,6 +91,10 @@ struct InspectorView: View {
                         .foregroundStyle(Color.inkSecondary)
                 }
 
+                if let rotation = detail.rotation, unfinished {
+                    OldKeyPanel(detail: detail, rotation: rotation)
+                }
+
                 if !rows.isEmpty || detail.hasNotes {
                     Card(fill: true) {
                         VStack(spacing: 0) {
@@ -97,6 +108,10 @@ struct InspectorView: View {
                             }
                         }
                     }
+                }
+
+                if let rotation = detail.rotation, rotation.state == .revoked {
+                    OldKeyPanel(detail: detail, rotation: rotation)
                 }
 
                 if !detail.passwordHistory.isEmpty {
@@ -204,6 +219,8 @@ struct NotesRow: View {
 struct FieldRow: View {
     @EnvironmentObject var model: AppModel
     let field: FieldInfo
+    /// Shown instead of the field's own label.
+    var title: String?
     /// For card and account numbers: e.g. "•••• 4242" while hidden.
     var maskedPreview: String?
     @ViewState private var revealed: String?
@@ -215,7 +232,7 @@ struct FieldRow: View {
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 5) {
-                Text(displayLabel(field.label))
+                Text(title ?? displayLabel(field.label))
                     .font(.plex(11.5, weight: .medium))
                     .foregroundStyle(Color.inkTertiary)
                 value
@@ -277,6 +294,7 @@ struct FieldRow: View {
             if let v = field.value, let url = URL(string: v), url.scheme != nil {
                 Link(destination: url) {
                     Text(v).font(.plex(13.5)).foregroundStyle(Color.ink).underline(hovering)
+                        .multilineTextAlignment(.leading)
                 }
                 .help("Open in your browser")
             } else {
@@ -307,7 +325,7 @@ struct FieldRow: View {
                     }
                 }
             }
-            IconButton("doc.on.doc", help: "Copy \(displayLabel(field.label).lowercased())") {
+            IconButton("doc.on.doc", help: "Copy \((title ?? displayLabel(field.label)).lowercased())") {
                 Task {
                     switch field.kind {
                     case .otp: await model.copyOTP()

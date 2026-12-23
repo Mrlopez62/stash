@@ -10,12 +10,28 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use stash_core::ssh::KeyPair;
-use stash_core::{Item, Kind, Vault};
+use stash_core::{Item, Kind, Replace, Vault};
 use zeroize::Zeroizing;
 
-use crate::ssh_agent;
+use crate::approval::Request;
+use crate::{rotate_cmd, ssh_agent};
 
 const LAUNCH_AGENT_LABEL: &str = "dev.stash.ssh-agent";
+
+/// The request that adds an SSH key. It always asks, since it takes the
+/// sensitive key, so with `force` its prompt also says what that replaces.
+pub fn adding(add: String, name: &str, force: bool) -> Request<'_> {
+    if !force {
+        return Request::new(add).sensitive(true);
+    }
+    let wording = rotate_cmd::overwrite_wording(&add);
+    Request::new(wording.clone())
+        .sensitive(true)
+        .look(move |vault| {
+            let replace = rotate_cmd::overwrites(vault, name)?;
+            Ok((replace == Replace::Anything).then(|| wording.clone()))
+        })
+}
 
 pub fn generate(vault: &mut Vault, name: &str, comment: Option<&str>, force: bool) -> Result<()> {
     check_can_add(vault, name, force)?;

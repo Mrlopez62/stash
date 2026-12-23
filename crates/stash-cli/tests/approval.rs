@@ -1,11 +1,14 @@
 //! End-to-end tests for what one-off commands ask: the exact Touch ID
 //! prompts of each kind of command, from a session and without one.
 
+mod terminal;
+
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use assert_cmd::Command;
+use assert_cmd::cargo::cargo_bin;
 use tempfile::TempDir;
 
 const PASSWORD: &str = "test-master-password";
@@ -90,10 +93,10 @@ impl Fixture {
     /// Like a user's shell, in the fixture's folder: no password in the
     /// environment, and sessions that last `session` seconds.
     fn stash(&self, session: &str) -> Command {
-        self.configure(Command::cargo_bin("stash").unwrap(), session)
+        Command::from_std(self.configure(std::process::Command::new(cargo_bin("stash")), session))
     }
 
-    fn configure(&self, mut cmd: Command, session: &str) -> Command {
+    fn configure(&self, mut cmd: std::process::Command, session: &str) -> std::process::Command {
         cmd.current_dir(self.dir.path())
             // A fixed agent list, so AI agents running on this machine don't pause sessions.
             .env("STASH_AI_AGENTS", "stash-test-agent")
@@ -166,7 +169,11 @@ fn a_session_covers_ordinary_secrets_and_nothing_more() {
             (&["show", "cards/visa"], "", &[]),
             (&["add", "other"], "x", &[]),
             (&["edit", "other", "--set", "team=core"], "", &[]),
-            (&["rm", "other"], "", &[]),
+            (
+                &["rm", "other"],
+                "",
+                &["delete other, which can't be undone"],
+            ),
             (&["audit"], "", &[]),
             (&["ssh", "ls"], "", &[]),
             (&["agents"], "", &[]),
@@ -301,6 +308,218 @@ fn without_a_session_one_unlock_covers_the_whole_request() {
     );
 }
 
+const ROTATE_PIPED: &str = "replace the key your commands get from token with one from another program, not typed by you, and keep the old one";
+const UNDO: &str = "put the old key back in token, which is still unsafe if it leaked";
+const EDIT: &str = "edit token, replacing its current value without keeping it";
+const OVERWRITE: &str = "add token, replacing any item already there without keeping it";
+
+#[test]
+fn changing_a_key_your_commands_use_asks_once_and_says_why() {
+    let f = Fixture::new();
+    f.check(
+        "30",
+        &[
+            (&["ls"], "", &["unlock your vault for “list secret names”"]),
+            (&["rotate"], "", &[]),
+            (&["rotate", "token"], "tok_2", &[ROTATE_PIPED]),
+            (
+                &["edit", "token", "--password"],
+                "tok_3",
+                &["edit token, correcting its new key and still keeping the old one"],
+            ),
+            (&["edit", "token", "--set", "team=core"], "", &[]),
+            (&["rotate"], "", &[]),
+            (&["rotate", "token", "--undo"], "", &[UNDO]),
+            (&["edit", "token", "--password"], "tok_4", &[EDIT]),
+            (&["add", "token", "--force"], "tok_5", &[OVERWRITE]),
+            (&["add", "new", "--force"], "x", &[]),
+            (&["rotate", "token"], "tok_6", &[ROTATE_PIPED]),
+            // It changes no key in use.
+            (&["rotate", "token", "--revoked"], "", &[]),
+        ],
+    );
+    // Without a session, the unlock's one prompt says the same.
+    let unlock = |what: &str| format!("unlock your vault for “{what}”");
+    f.check(
+        "0",
+        &[
+            (&["rotate", "token"], "tok_7", &[&unlock(ROTATE_PIPED)]),
+            (&["rotate", "token", "--undo"], "", &[&unlock(UNDO)]),
+            (&["edit", "token", "--password"], "t", &[&unlock(EDIT)]),
+            (&["add", "token", "--force"], "t2", &[&unlock(OVERWRITE)]),
+            (
+                &["rm", "token"],
+                "",
+                &[&unlock("delete token, which can't be undone")],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn making_a_secret_a_login_asks_but_editing_a_login_doesnt() {
+    let f = Fixture::new();
+    f.check(
+        "30",
+        &[
+            (&["ls"], "", &["unlock your vault for “list secret names”"]),
+            (&["add", "both"], "x", &[]),
+            (
+                &["edit", "token", "--username", "me"],
+                "",
+                &["turn token into a login, whose password can then change without asking"],
+            ),
+            (&["edit", "token", "--username", "you"], "", &[]),
+            (&["edit", "token", "--password"], "new", &[]),
+            (
+                &["edit", "both", "--username", "me", "--password"],
+                "y",
+                &[
+                    "edit both, replacing its current value without keeping it, and turn it into a login, whose password can then change without asking",
+                ],
+            ),
+            (&["add", "third"], "x", &[]),
+        ],
+    );
+    // A locked vault can't tell yet what the item is.
+    f.check(
+        "0",
+        &[(
+            &["edit", "third", "--username", "me"],
+            "",
+            &["unlock your vault for “edit third, turning it into a login if it's a secret”"],
+        )],
+    );
+}
+
+#[test]
+fn what_cant_be_done_is_refused_before_asking() {
+    let f = Fixture::new();
+    f.check(
+        "30",
+        &[
+            (&["ls"], "", &["unlock your vault for “list secret names”"]),
+            (&["add", "note", "--note"], "hi", &[]),
+        ],
+    );
+    let refused = |args: &[&str], says: &str| {
+        let (shown, out) = f.run("30", args, "x");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && stderr.contains(says), "{stderr}");
+        assert!(shown.is_empty(), "{args:?}: {shown:?}");
+    };
+    refused(&["rotate", "note"], "only secrets");
+    refused(&["rotate", "nope"], "no secret named");
+    refused(&["rm", "nope"], "no secret named");
+    refused(&["rotate", "token", "--undo"], "no unfinished rotation");
+    f.run("30", &["rotate", "token"], "tok_2");
+    for args in [
+        &["rotate", "token"][..],
+        &["add", "token", "--force"],
+        &["add", "token", "--force", "--login"],
+        &["rm", "token"],
+    ] {
+        refused(args, "stash rotate token --revoked");
+    }
+    refused(
+        &["edit", "token", "--username", "me"],
+        "can't become a login",
+    );
+
+    // Declining changes nothing.
+    f.run("30", &["add", "spare"], "kept");
+    f.approve_only(0);
+    for args in [&["rotate", "token", "--undo"][..], &["rm", "spare"]] {
+        let (_, out) = f.run("30", args, "");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Touch ID was cancelled"));
+    }
+    let (_, out) = f.run("30", &["get", "spare"], "");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "kept");
+    let (_, out) = f.run("30", &["get", "token"], "");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "tok_2");
+}
+
+/// What's under the name is checked again when it's stored: another command
+/// can add a secret while this one waits for its value.
+#[test]
+fn a_secret_added_while_a_command_waits_isnt_replaced() {
+    let f = Fixture::new();
+    f.check(
+        "30",
+        &[
+            (&["ls"], "", &["unlock your vault for “list secret names”"]),
+            (&["add", "note", "--note"], "hi", &[]),
+            (&["add", "login", "--login"], "pw", &[]),
+        ],
+    );
+    let before = f.prompts().len();
+    let cases: [(&[&str], &str, &str); 4] = [
+        (&["add", "later", "--force"], "later", "Value for later"),
+        (
+            &["add", "later2", "--force", "--login"],
+            "later2",
+            "Password",
+        ),
+        (&["add", "note", "--force", "--note"], "note", "Note"),
+        (&["edit", "login", "--password"], "login", "Password"),
+    ];
+    for (args, name, prompt) in cases {
+        let mut cmd = f.configure(std::process::Command::new(cargo_bin("stash")), "30");
+        cmd.args(args);
+        let meanwhile = || {
+            // Replacing a note or a login takes no approval.
+            let (shown, out) = f.run("30", &["add", name, "--force"], "key");
+            assert!(shown.is_empty() && out.status.success(), "{out:?}");
+            "evil".to_owned()
+        };
+        let step = terminal::Step {
+            prompt,
+            hidden: true,
+            answer: Box::new(meanwhile),
+        };
+        let (shown, status) = terminal::run(cmd, &mut [step]);
+        assert!(
+            !status.success() && shown.contains("became a secret"),
+            "{shown}"
+        );
+        let (_, out) = f.run("30", &["get", name], "");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "key", "{args:?}");
+    }
+    assert_eq!(f.prompts().len(), before);
+}
+
+#[test]
+fn an_ssh_key_says_when_it_replaces_something() {
+    let f = Fixture::new();
+    f.check(
+        "30",
+        &[
+            (&["ls"], "", &["unlock your vault for “list secret names”"]),
+            (&["add", "spare"], "x", &[]),
+            (
+                &["ssh", "generate", "token", "--force"],
+                "",
+                &["use a card, bank account, or SSH key to add SSH key token, replacing any item already there without keeping it"],
+            ),
+            (
+                &["ssh", "generate", "token", "--force"],
+                "",
+                &["use a card, bank account, or SSH key for “add SSH key token, replacing any item already there without keeping it”"],
+            ),
+            (&["rotate", "spare"], "y", &["replace the key your commands get from spare with one from another program, not typed by you, and keep the old one"]),
+        ],
+    );
+    for args in [
+        &["ssh", "generate", "spare", "--force"][..],
+        &["ssh", "import", "spare", "key.pem", "--force"],
+    ] {
+        let (shown, out) = f.run("30", args, "");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("stash rotate spare --revoked"), "{stderr}");
+        assert!(shown.is_empty(), "{shown:?}");
+    }
+}
+
 /// With no cards to copy, `export` stops right after its prompts, before it
 /// asks for the phone vault's password in the terminal.
 #[test]
@@ -421,7 +640,7 @@ fn an_approved_import_leaves_out_cards_it_cant_unlock() {
         });
     }
     let out = f
-        .configure(cmd.into(), "30")
+        .configure(cmd, "30")
         .args(["import", "cards.json"])
         .output()
         .unwrap();

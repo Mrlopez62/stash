@@ -16,6 +16,8 @@ final class AppModel: ObservableObject {
     @Published var toast: String?
     /// The open editor sheet, if any.
     @Published var editor: EditorTarget?
+    /// The secret whose key is being replaced, while its sheet is open.
+    @Published var replacing: KeyReplacement?
     /// The export file being imported, while its sheet is open.
     @Published var importFile: ImportFile?
     /// The lock screen asks for Touch ID by itself only once, when the app
@@ -271,6 +273,7 @@ final class AppModel: ObservableObject {
         detail = nil
         selection = nil
         editor = nil
+        replacing = nil
         importFile = nil
         cancelPasswordPrompt()
         screen = .locked
@@ -312,6 +315,32 @@ final class AppModel: ObservableObject {
         return true
     }
 
+    /// The editor, an import, or the key sheet is over the vault.
+    var sheetOpen: Bool { editor != nil || importFile != nil || replacing != nil }
+
+    /// While you fetch a new key at its provider: uses the vault once a
+    /// minute, so it doesn't lock under the open sheet, for half an hour at
+    /// most. After that it locks when idle as usual, and this closes the
+    /// sheet then, rather than when you save what you typed. Runs until it's
+    /// cancelled.
+    func keepUnlocked(for name: String, every wait: Duration = .seconds(60), times: Int = 30) async {
+        var left = times
+        while (try? await Task.sleep(for: wait)) != nil, screen == .unlocked, let backend {
+            do {
+                if left > 0 {
+                    left -= 1
+                    _ = try await backend.item(name)
+                } else if try await backend.status().locked {
+                    becameLocked()
+                }
+            } catch let e as BackendError where e.isLocked {
+                becameLocked()
+            } catch {
+                // Not worth interrupting for: saving says what's wrong.
+            }
+        }
+    }
+
     // MARK: - Items
 
     func reload() async {
@@ -329,7 +358,7 @@ final class AppModel: ObservableObject {
     /// the browser or a terminal. Not while something is open or running, or
     /// an error is showing: this would close or clear it.
     func cameBack() async {
-        guard screen == .unlocked, !busy, editor == nil, importFile == nil, passwordPrompt == nil, error == nil else { return }
+        guard screen == .unlocked, !busy, !sheetOpen, passwordPrompt == nil, error == nil else { return }
         await reload()
     }
 
@@ -528,9 +557,9 @@ final class AppModel: ObservableObject {
         return true
     }
 
-    func edit(_ request: EditRequest) async -> Bool {
+    func edit(_ request: EditRequest, purpose: String? = nil) async -> Bool {
         if request.isEmpty { return true }
-        guard await call(.window, "Save changes to \(request.name)", do: { b, password in
+        guard await call(.window, purpose ?? "Save changes to \(request.name)", do: { b, password in
             try await b.edit(request, password: password)
         }) != nil else { return false }
         await reload()
@@ -538,8 +567,36 @@ final class AppModel: ObservableObject {
         return true
     }
 
+    // MARK: Replacing a key
+
+    func keyUses(_ name: String) async -> KeyUses? {
+        await call { b, _ in try await b.keyUses(name) }
+    }
+
+    /// Replace a secret's key, keeping the old one. False if it wasn't.
+    func replaceKey(_ replacement: KeyReplacement) async -> Bool {
+        await edit(replacement.request, purpose: "Replace the key in \(replacement.name)")
+    }
+
+    /// The user says the old key is revoked, which finishes the rotation.
+    func confirmRevoked(_ name: String) async -> Bool {
+        guard await edit(EditRequest(name: name, changes: [.confirmRevoked]),
+                         purpose: "Confirm the old key of \(name) is revoked") else { return false }
+        flash("Finished replacing the key")
+        return true
+    }
+
+    func putOldKeyBack(_ name: String) async -> Bool {
+        guard await edit(EditRequest(name: name, changes: [.undoRotation]),
+                         purpose: "Put the old key back in \(name)") else { return false }
+        flash("Put the old key back")
+        return true
+    }
+
     func delete(_ name: String) async {
-        guard await call(do: { b, _ in try await b.delete(name) }) != nil else { return }
+        guard await call(.window, "Delete \(name)", do: { b, password in
+            try await b.delete(name, password: password)
+        }) != nil else { return }
         selection = nil
         detail = nil
         await reload()
@@ -670,7 +727,8 @@ final class MockBackend: VaultBackend {
         return [
             .init(name: "github", kind: .login, username: "octocat", url: "https://github.com", hasOtp: true, updated: now - 7_200),
             .init(name: "openai/api-key", kind: .secret, username: nil, url: nil, hasOtp: false, updated: now - 86_400),
-            .init(name: "stripe/secret-key", kind: .secret, username: nil, url: nil, hasOtp: false, updated: now - 3 * 86_400),
+            .init(name: "stripe/secret-key", kind: .secret, username: nil, url: nil, hasOtp: false, updated: now - 3 * 86_400,
+                  unfinishedRotation: "2026-12-19"),
             .init(name: "stripe/dashboard", kind: .login, username: "billing@acme.dev", url: "https://dashboard.stripe.com", hasOtp: true, updated: now - 5 * 86_400),
             .init(name: "work/aws-console", kind: .login, username: "s.aran@acme.dev", url: "https://console.aws.amazon.com", hasOtp: true, updated: now - 9 * 86_400),
             .init(name: "work/vercel", kind: .login, username: "samus", url: "https://vercel.com", hasOtp: false, updated: now - 12 * 86_400),
@@ -689,6 +747,11 @@ final class MockBackend: VaultBackend {
             .init(name: "notes/recovery-codes", kind: .note, username: nil, url: nil, hasOtp: false, updated: now - 90 * 86_400),
         ]
     }()
+
+    /// Secrets that keep an old key.
+    private var rotations: [String: RotationInfo.State] = [
+        "stripe/secret-key": .unfinished, "cloudflare/api-token": .revoked,
+    ]
 
     /// Snapshots of the lock screen stay locked (Touch ID "cancelled").
     let stayLocked: Bool
@@ -718,6 +781,7 @@ final class MockBackend: VaultBackend {
     func item(_ name: String) async throws -> ItemDetail {
         let summary = items.first { $0.name == name }!
         var fields: [FieldInfo] = []
+        var rotation: RotationInfo?
         switch summary.kind {
         case .login:
             fields = [
@@ -730,7 +794,22 @@ final class MockBackend: VaultBackend {
                 fields.append(.init(label: ItemText.recoveryCodes, kind: .concealed, value: nil))
             }
         case .secret:
-            fields = [.init(label: "value", kind: .concealed, value: nil)]
+            fields = [
+                .init(label: "value", kind: .concealed, value: nil),
+                .init(label: "key id", kind: .text, value: "AKIAIOSFODNN7EXAMPLE"),
+                .init(label: "key page", kind: .url, value: "https://example.com/settings/api-keys"),
+            ]
+            let state = rotations[name] ?? .none
+            let kept: [FieldInfo] = state == .none ? [] : [
+                .init(label: "value before rotation", kind: .concealed, value: nil),
+                .init(label: "key id before rotation", kind: .text, value: "AKIAI44QH8DHBEXAMPLE"),
+                .init(label: "replaced on", kind: .text, value: "2026-12-19"),
+            ]
+            fields += kept
+            rotation = RotationInfo(
+                state: state, replacedOn: state == .none ? nil : "2026-12-19",
+                deleteAt: state == .revoked ? Int(Date().timeIntervalSince1970) + 2 * 86_400 : nil,
+                keyPage: "https://example.com/settings/api-keys", asks: ["key id"], keeps: kept.map(\.label))
         case .note:
             fields = []
         case .card:
@@ -771,7 +850,7 @@ final class MockBackend: VaultBackend {
             }
         }
         return .init(name: name, kind: summary.kind, subtitle: summary.subtitle, card: card, fields: fields,
-                     hasNotes: summary.kind == .login || summary.kind == .note, binary: false,
+                     hasNotes: summary.kind == .login || summary.kind == .note, binary: false, rotation: rotation,
                      created: summary.updated, updated: summary.updated,
                      passwordHistory: name == "linear" ? [summary.updated, summary.updated - 200 * 86_400] : [])
     }
@@ -789,6 +868,14 @@ final class MockBackend: VaultBackend {
     func otp(_ name: String) async throws -> OTPCode { .init(code: "482913", remaining: 18, period: 30) }
     func otpLink(_ name: String) async throws -> OTPLink {
         .init(uri: "otpauth://totp/\(name):octocat?secret=JBSWY3DPEHPK3PXP&issuer=\(name)", issuer: name, account: "octocat")
+    }
+    func keyUses(_ name: String) async throws -> KeyUses {
+        .init(uses: [
+            .init(day: "2026-12-21", client: "claude-code", what: "npm run deploy -- --env production", cwd: "~/code/site"),
+            .init(day: "2026-12-14", client: "cursor", what: "curl https://api.example.com/v1/models", cwd: "~/code/bot"),
+            .init(day: "2026-12-09", client: "claude-code", what: "npm test", cwd: "~/code/site"),
+            .init(day: "2026-12-02", client: "claude-code", what: "npm run seed", cwd: "~/code/site"),
+        ], more: 0)
     }
     func suggestName(_ request: NameRequest) async throws -> String {
         // Sample data only: the real rule is the core's.
@@ -812,13 +899,22 @@ final class MockBackend: VaultBackend {
             case let .set("website", _, value): items[i].url = value
             case .remove("username"): items[i].username = nil
             case .remove("website"): items[i].url = nil
+            case .rotate:
+                rotations[request.name] = .unfinished
+                items[i].unfinishedRotation = "2026-12-22"
+            case .confirmRevoked:
+                rotations[request.name] = .revoked
+                items[i].unfinishedRotation = nil
+            case .undoRotation:
+                rotations[request.name] = nil
+                items[i].unfinishedRotation = nil
             default: break
             }
         }
         items[i].name = request.newName
         items[i].updated = Int(Date().timeIntervalSince1970)
     }
-    func delete(_ name: String) async throws {}
+    func delete(_ name: String, password: String?) async throws {}
     private var dismissed: Set<String> = []
     func findings(breaches: Bool) async throws -> [PasswordFinding] {
         let samples: [PasswordFinding] = [

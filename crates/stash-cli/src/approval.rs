@@ -49,7 +49,11 @@ pub struct Request<'a> {
     sensitive: bool,
     files: Option<(&'a [trust::Request], String)>,
     fresh: Option<String>,
+    look: Option<Box<Look<'a>>>,
 }
+
+/// See [`Request::look`].
+type Look<'a> = dyn Fn(&Vault) -> Result<Option<String>> + 'a;
 
 impl<'a> Request<'a> {
     /// `purpose` names the request on its prompts: "get github/token". It
@@ -63,6 +67,7 @@ impl<'a> Request<'a> {
             sensitive: false,
             files: None,
             fresh: None,
+            look: None,
         }
     }
 
@@ -93,6 +98,15 @@ impl<'a> Request<'a> {
     /// key.
     pub fn fresh(mut self, wording: impl Into<String>) -> Self {
         self.fresh = Some(wording.into());
+        self
+    }
+
+    /// Look at the open vault before asking for anything more. An error
+    /// stops the command, so nobody approves what can't be done, and a
+    /// wording needs an approval, as with [`Request::fresh`]: for a command
+    /// that only knows then what it changes.
+    pub fn look(mut self, look: impl Fn(&Vault) -> Result<Option<String>> + 'a) -> Self {
+        self.look = Some(Box::new(look));
         self
     }
 }
@@ -265,6 +279,12 @@ impl<P: Prompt> Approver<P> {
     fn open_partly(&mut self, request: &Request) -> Result<(Vault, Option<anyhow::Error>)> {
         let purpose = &request.purpose;
         let (mut vault, approved) = self.unlock(purpose)?;
+        // Tidying up: if it can't be written now, the next command tries.
+        let _ = vault.delete_due_old_keys(stash_core::unix_now());
+        let changes = match &request.look {
+            Some(look) => look(&vault)?,
+            None => None,
+        };
         let mut new_files = Vec::new();
         if let Some((files, _)) = &request.files {
             for file in *files {
@@ -277,6 +297,7 @@ impl<P: Prompt> Approver<P> {
         let mut wanted = Vec::new();
         if !approved {
             wanted.extend(request.fresh.clone());
+            wanted.extend(changes);
             if let Some((_, action)) = &request.files
                 && !new_files.is_empty()
             {
@@ -621,6 +642,21 @@ mod tests {
         fn error(&mut self, request: &Request) -> String {
             format!("{:#}", self.approver.open(request).err().expect("refused"))
         }
+    }
+
+    #[test]
+    fn a_command_deletes_an_old_key_that_is_due() {
+        use stash_core::FieldKind;
+        let mut f = Fixture::in_session();
+        // Its old key was confirmed revoked long ago.
+        let mut item = Item::secret("new");
+        item.set("value before rotation", FieldKind::Concealed, "old");
+        item.set("old key revoked", FieldKind::Text, "2020-01-01T00:00:00Z");
+        let mut vault = Vault::open(&f.approver.path, b"password").unwrap();
+        vault.put("rotated", &item, false).unwrap();
+        let vault = f.approver.open(&Request::new("list")).unwrap();
+        assert_eq!(vault.item("rotated").unwrap(), Item::secret("new"));
+        assert!(f.prompts().is_empty());
     }
 
     #[test]

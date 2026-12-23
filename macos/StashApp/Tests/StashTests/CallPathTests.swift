@@ -37,8 +37,10 @@ final class ScriptedBackend: VaultBackend {
         }
     }
 
+    /// The backend locked itself, which only a request finds out.
+    var idleLocked = false
     func status() async throws -> VaultStatus {
-        .init(version: "test", vaultPath: "/tmp/vault.db", vaultExists: true, locked: false,
+        .init(version: "test", vaultPath: "/tmp/vault.db", vaultExists: true, locked: idleLocked,
               touchIdAvailable: false, touchIdEnabled: false, needsUpgrade: false,
               minPasswordLength: 8)
     }
@@ -61,10 +63,11 @@ final class ScriptedBackend: VaultBackend {
     }
     func otp(_ name: String) async throws -> OTPCode { try answer("otp"); return .init(code: "123456", remaining: 20, period: 30) }
     func otpLink(_ name: String) async throws -> OTPLink { try answer("otp_uri"); return .init(uri: "otpauth://", issuer: "x", account: "y") }
+    func keyUses(_ name: String) async throws -> KeyUses { try answer("key_uses"); return .init(uses: [], more: 0) }
     func suggestName(_ request: NameRequest) async throws -> String { try answer("suggest_name"); return "x" }
     func save(_ request: SaveRequest, password: String?) async throws { try answer("save", password: password) }
     func edit(_ request: EditRequest, password: String?) async throws { try answer("edit", password: password) }
-    func delete(_ name: String) async throws { try answer("delete") }
+    func delete(_ name: String, password: String?) async throws { try answer("delete", password: password) }
     var found: [PasswordFinding] = []
     private(set) var dismissals: [(finding: PasswordFinding, dismissed: Bool)] = []
     /// Hash prefixes to look up, until each is answered.
@@ -164,6 +167,94 @@ struct CallPathTests {
         #expect(model.detail == nil && model.selection == nil)
         #expect(model.editor == nil && model.importFile == nil)
         #expect(model.error == nil)
+    }
+
+    @Test func replacingAKeyNamesWhatItAsksFor() async {
+        let model = AppModel(backend: MockBackend(locked: false))
+        await model.reload()
+        await model.select("openai/api-key")
+        var draft = KeyReplacement(model.detail!)!
+        draft.value = "new"
+        #expect(await model.replaceKey(draft))
+        #expect(model.detail?.rotation?.state == .unfinished)
+        #expect(model.items.first { $0.name == "openai/api-key" }?.unfinishedRotation != nil)
+        #expect(await model.confirmRevoked("openai/api-key"))
+        #expect(model.detail?.rotation?.state == .revoked)
+
+        for (ask, purpose) in [
+            ({ await self.model.replaceKey(draft) }, "Replace the key in openai/api-key"),
+            ({ await self.model.putOldKeyBack("k") }, "Put the old key back in k"),
+        ] as [(@MainActor () async -> Bool, String)] {
+            backend.script["edit"] = [ScriptedBackend.needsPassword]
+            async let done = ask()
+            #expect(await prompt()?.purpose == purpose)
+            self.model.answerPassword(nil)
+            #expect(await done == false)
+        }
+    }
+
+    @Test func lockingClosesTheKeySheet() async {
+        await openKeySheet()
+        #expect(model.replacing != nil)
+        await model.lock()
+        #expect(model.replacing == nil)
+    }
+
+    private func openKeySheet() async {
+        await model.reload()
+        model.screen = .unlocked
+        model.replacing = KeyReplacement(ItemDetail(
+            name: "k", kind: .secret, subtitle: nil, card: nil, fields: [], hasNotes: false, binary: false,
+            rotation: RotationInfo(), created: 0, updated: 0))
+    }
+
+    @Test func comingBackLeavesTheKeySheetAlone() async {
+        await openKeySheet()
+        let sent = backend.sent
+        await model.cameBack()
+        #expect(backend.sent == sent && model.replacing != nil)
+    }
+
+    @Test func theVaultStaysUnlockedForAWhileUnderTheKeySheet() async {
+        await openKeySheet()
+        let sent = backend.sent.count
+        let keeping = Task { await model.keepUnlocked(for: "k", every: .milliseconds(1), times: 3) }
+        for _ in 0..<500 where backend.sent.count < sent + 3 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        // Then it only looks, which doesn't hold off the idle lock.
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(backend.sent.dropFirst(sent) == ["item", "item", "item"])
+        #expect(model.replacing != nil && model.screen == .unlocked)
+        backend.idleLocked = true
+        await keeping.value
+        #expect(model.replacing == nil && model.screen == .locked)
+    }
+
+    @Test func aLockIsNoticedUnderTheKeySheet() async {
+        await openKeySheet()
+        backend.script["item"] = [ScriptedBackend.locked]
+        await model.keepUnlocked(for: "k", every: .milliseconds(1))
+        #expect(model.replacing == nil && model.screen == .locked)
+    }
+
+    @Test func closingTheKeySheetStopsKeepingItUnlocked() async {
+        await openKeySheet()
+        let keeping = Task { await model.keepUnlocked(for: "k", every: .seconds(60)) }
+        keeping.cancel()
+        await keeping.value
+        #expect(model.screen == .unlocked)
+    }
+
+    @Test func deletingAsksForThePasswordWhereTouchIDCant() async {
+        let model = await opened()
+        backend.script["delete"] = [ScriptedBackend.needsPassword]
+        async let deleted: Void = model.delete("cards/visa")
+        #expect(await prompt()?.purpose == "Delete cards/visa")
+        model.answerPassword("pw")
+        await deleted
+        #expect(backend.sent.filter { $0.hasPrefix("delete") } == ["delete", "delete(pw)"])
+        #expect(model.detail == nil && model.selection == nil)
     }
 
     @Test func quickAccessFollowsTheSameLockPolicy() async {

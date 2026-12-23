@@ -18,6 +18,7 @@ mod new_item;
 pub mod otp;
 pub mod payment;
 pub mod reference;
+pub mod rotation;
 pub mod site;
 pub mod ssh;
 pub mod summary;
@@ -31,7 +32,7 @@ pub use item::{Field, FieldKind, Item, Kind};
 pub use name::{slug, validate_name};
 pub use new_item::NewItem;
 pub use vault::{
-    AuditPublicKey, Listing, MIN_PASSWORD_LEN, Vault, VaultKeys, audit_hybrid_seed,
+    AuditPublicKey, Listing, MIN_PASSWORD_LEN, Replace, Vault, VaultKeys, audit_hybrid_seed,
     check_new_password,
 };
 

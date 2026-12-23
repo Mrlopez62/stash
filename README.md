@@ -208,6 +208,30 @@ If any reference is missing, nothing is written. Existing files are only overwri
 
 `stash get` also accepts a reference: `stash get stash://github/token`.
 
+### Replace a leaked key
+
+```sh
+stash rotate github/token             # step by step: revoke, make a new key, paste it
+stash rotate github/token --revoked   # later, once the old key is revoked
+stash rotate github/token --undo      # the new key doesn't work: put the old one back
+stash rotate                          # rotations you haven't finished
+```
+
+In the Mac app, choose **Replace Key…** from the secret's `…` menu. A secret with an unfinished rotation is marked in the list.
+
+- **You make and revoke keys at the provider;** stash never contacts it. A leak ends when the old key is revoked, so stash keeps the rotation unfinished until you say it is.
+- **The old key is kept** as `github/token#value-before-rotation`, and deleted 3 days after you confirm it's revoked. While a rotation is unfinished, the item can't be deleted or overwritten.
+- **It shows where the key was used,** as far as the audit log knows. That leaves out what you ran yourself, so it also gives you a `grep` for your projects.
+- **Key pairs change together.** Keep the ID as a field on the secret (`stash edit aws/key --set 'access key id=AKIA…'`), and `stash rotate` asks for both.
+- **From another program,** without the new key being shown to you or an AI agent:
+  ```sh
+  aws iam create-access-key --user-name deploy --output json \
+    --query 'AccessKey.{value: SecretAccessKey, "access key id": AccessKeyId}' \
+    | stash rotate aws/key --json
+  ```
+- **Touch ID each time.** Replacing a secret's value changes the key your commands use, so an unlocked session isn't enough. That goes for `stash edit --password`, `stash add --force`, and `stash rm` on a secret too, which don't keep the old value. So does turning a secret into a login, or renaming one in the Mac app, since either would let its key be replaced afterwards without asking.
+- **Save the provider's key page** with `stash edit github/token --set 'key page=https://github.com/settings/tokens'`, and `stash rotate` shows it.
+
 ### Payment cards and bank accounts
 
 ```sh

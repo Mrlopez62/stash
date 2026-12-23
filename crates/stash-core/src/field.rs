@@ -14,9 +14,9 @@ use zeroize::Zeroizing;
 
 use crate::item::{
     ACCOUNT_HOLDER, ACCOUNT_NUMBER, ACCOUNT_TYPE, BANK_NAME, BILLING_ZIP, CARD_COLOR, CARD_COLORS,
-    CARD_NUMBER, CARDHOLDER, CVV, EXPIRY, FINGERPRINT, IBAN, ONE_TIME_PASSWORD, PASSWORD, PIN,
-    PREVIOUS_PASSWORD, PRIVATE_KEY, PUBLIC_KEY, RECOVERY_CODES, ROUTING_NUMBER, SWIFT, USERNAME,
-    WEBSITE,
+    CARD_NUMBER, CARDHOLDER, CVV, EXPIRY, FINGERPRINT, IBAN, KEY_PAGE, KEY_REVOKED,
+    ONE_TIME_PASSWORD, PASSWORD, PIN, PREVIOUS_PASSWORD, PRIVATE_KEY, PUBLIC_KEY, RECOVERY_CODES,
+    REPLACED_ON, ROUTING_NUMBER, SWIFT, USERNAME, VALUE_BEFORE_ROTATION, WEBSITE,
 };
 use crate::otp::Totp;
 use crate::{Error, Field, FieldKind, Kind, Result, payment};
@@ -45,6 +45,8 @@ pub enum Value {
     Upper,
     /// One entry per line, no blank lines or stray spaces: recovery codes.
     Lines,
+    /// An `https://` address, so opening it can't start anything else.
+    HttpsUrl,
     /// Only one of these; an edit to anything else is refused.
     OneOf(&'static [&'static str]),
 }
@@ -84,6 +86,9 @@ impl StandardField {
     pub fn allows(&self, value: &str) -> bool {
         match self.value {
             Value::OneOf(allowed) => allowed.contains(&value),
+            Value::HttpsUrl => {
+                url::Url::parse(value).is_ok_and(|u| u.scheme() == "https" && u.has_host())
+            }
             _ => true,
         }
     }
@@ -97,7 +102,7 @@ impl StandardField {
     /// can't be read (an expiry that doesn't parse is left for `validate`).
     pub(crate) fn clean(&self, value: &str) -> Option<Zeroizing<String>> {
         let clean = match self.value {
-            Value::Any | Value::OneOf(_) => return None,
+            Value::Any | Value::HttpsUrl | Value::OneOf(_) => return None,
             Value::Digits => payment::digits(value),
             Value::Expiry => {
                 let (m, y) = payment::parse_expiry(value).ok()?;
@@ -129,6 +134,7 @@ impl StandardField {
     }
 }
 
+const SECRET: &[Kind] = &[Kind::Secret];
 const LOGIN: &[Kind] = &[Kind::Login];
 const CARD: &[Kind] = &[Kind::Card];
 const BANK: &[Kind] = &[Kind::Bank];
@@ -162,6 +168,28 @@ const fn secret(label: &'static str, kinds: &'static [Kind]) -> StandardField {
 
 /// Every standard field.
 pub static STANDARD: &[StandardField] = &[
+    // Secrets, which never go to the phone. The last three are written only
+    // by a rotation (see `crate::rotation`).
+    StandardField {
+        stored_as: Some(FieldKind::Url),
+        value: Value::HttpsUrl,
+        to_phone: false,
+        ..public(KEY_PAGE, SECRET)
+    },
+    StandardField {
+        to_phone: false,
+        ..secret(VALUE_BEFORE_ROTATION, SECRET)
+    },
+    StandardField {
+        stored_as: Some(FieldKind::Text),
+        to_phone: false,
+        ..public(REPLACED_ON, SECRET)
+    },
+    StandardField {
+        stored_as: Some(FieldKind::Text),
+        to_phone: false,
+        ..public(KEY_REVOKED, SECRET)
+    },
     // Logins.
     public(USERNAME, LOGIN),
     StandardField {
@@ -286,7 +314,10 @@ pub(crate) fn check(kind: Kind, field: &Field) -> Result<()> {
     if let Some(standard) = standard(kind, &field.label)
         && !standard.allows(&field.value)
     {
-        return Err(Error::InvalidItem(format!("unknown {}", standard.label)));
+        return Err(Error::InvalidItem(match standard.value {
+            Value::HttpsUrl => format!("the {} must be an https:// address", standard.label),
+            _ => format!("unknown {}", standard.label),
+        }));
     }
     Ok(())
 }

@@ -25,6 +25,33 @@ struct EditRequestTests {
         .init(label: "Team", kind: .text, value: "core"),
     ]
 
+    @Test func aNewKeyIsSentWithOnlyTheFieldsThatChanged() {
+        let aws = ItemDetail(
+            name: "aws", kind: .secret, subtitle: nil, card: nil,
+            fields: [
+                .init(label: "value", kind: .concealed, value: nil),
+                .init(label: "access key id", kind: .text, value: "AKIAOLD"),
+                .init(label: "team", kind: .text, value: "core"),
+                .init(label: "region", kind: .text, value: "us"),
+            ],
+            hasNotes: false, binary: false,
+            rotation: RotationInfo(keyPage: "http://example.com", asks: ["access key id", "team", "region"]),
+            created: 0, updated: 0)
+        var draft = KeyReplacement(aws)!
+        #expect(draft.keyPage == nil) // Never anything but https.
+        draft.value = " \n"
+        #expect(!draft.hasValue)
+        draft.value = "new-secret\n"
+        draft.fields[0].text = " AKIANEW "
+        draft.fields[1].text = "core"
+        #expect(draft.hasValue)
+        #expect(draft.request.changes == [
+            .rotate(value: "new-secret", fields: [.init(label: "access key id", value: "AKIANEW")]),
+        ])
+        #expect(draft.searchCommand == "grep -rnF 'stash://aws' .")
+        #expect(KeyReplacement(github) == nil)
+    }
+
     @Test func anUntouchedFormSendsNothing() {
         #expect(edit(unchanged).isEmpty)
     }

@@ -55,6 +55,9 @@ struct ItemSummary: Decodable, Identifiable, Hashable {
     var updated: Int
     /// Cards and bank accounts: "Visa •••• 4242 · 08/27".
     var subtitle: String? = nil
+    /// The day a secret's key was replaced ("2026-12-22"), while the old one
+    /// isn't confirmed revoked.
+    var unfinishedRotation: String? = nil
     var id: String { name }
 
     /// The line under the name in a list: the summary, or a login's username.
@@ -84,6 +87,41 @@ struct CardFace: Decodable, Hashable {
     var last4: String
 }
 
+/// Where a secret's rotation is, and which of its fields that involves. The
+/// core decides both.
+struct RotationInfo: Decodable, Equatable {
+    enum State: String, Decodable {
+        /// It holds no old key.
+        case none
+        /// The old key may still work.
+        case unfinished
+        /// The user said the old key is revoked.
+        case revoked
+    }
+
+    var state: State = .none
+    /// "2026-12-22", in UTC.
+    var replacedOn: String? = nil
+    var deleteAt: Int? = nil
+    var keyPage: String? = nil
+    /// The visible fields to ask about when replacing the key.
+    var asks: [String] = []
+    /// The fields the rotation keeps, which can't be edited.
+    var keeps: [String] = []
+
+    /// Only ever an https address.
+    var keyPageURL: URL? {
+        keyPage.flatMap(URL.init(string:)).flatMap { $0.scheme?.lowercased() == "https" ? $0 : nil }
+    }
+
+    /// The day a revoked old key is deleted, here.
+    var deletedOn: String? {
+        deleteAt.map {
+            Date(timeIntervalSince1970: TimeInterval($0)).formatted(.dateTime.day().month(.wide).year())
+        }
+    }
+}
+
 struct ItemDetail: Decodable {
     var name: String
     var kind: ItemKind
@@ -92,6 +130,8 @@ struct ItemDetail: Decodable {
     var fields: [FieldInfo]
     var hasNotes: Bool
     var binary: Bool
+    /// For a secret whose key can be replaced.
+    var rotation: RotationInfo? = nil
     var created: Int
     var updated: Int
     /// When each password in a login's history was replaced, newest first
@@ -101,9 +141,28 @@ struct ItemDetail: Decodable {
     /// A shown field's value, by label.
     func value(_ label: String) -> String? { fields.first { $0.label == label }?.value }
 
-    /// The fields to list: a card's color is shown by the card itself.
+    /// The fields to list: a card's color is shown by the card itself, and
+    /// what a rotation keeps is shown with the old key.
     var listedFields: [FieldInfo] {
-        kind == .card ? fields.filter { $0.label != CardFinish.fieldLabel } : fields
+        kind == .card ? fields.filter { $0.label != CardFinish.fieldLabel } : editableFields
+    }
+
+    /// The fields an editor may change: not what a rotation keeps.
+    var editableFields: [FieldInfo] {
+        guard let kept = rotation?.keeps, !kept.isEmpty else { return fields }
+        return fields.filter { !kept.contains($0.label) }
+    }
+
+    private static let oldSuffix = " before rotation"
+
+    /// The old key's value and the visible fields replaced with it.
+    var oldKeyFields: [FieldInfo] {
+        fields.filter { rotation?.keeps.contains($0.label) == true && $0.label.hasSuffix(Self.oldSuffix) }
+    }
+
+    /// "Old value" for "value before rotation".
+    static func oldKeyTitle(_ label: String) -> String {
+        label.hasSuffix(oldSuffix) ? "Old \(label.dropLast(oldSuffix.count))" : label
     }
 }
 
