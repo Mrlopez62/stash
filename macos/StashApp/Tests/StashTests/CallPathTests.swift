@@ -261,7 +261,7 @@ struct CallPathTests {
         await model.reload()
         backend.script["reveal"] = [ScriptedBackend.needsPassword]
 
-        async let copied: Void = model.copyFromList(model.items[1])
+        async let copied: Void = model.copyFromList(.main, of: model.items[1])
         let asked = await prompt()
         #expect(asked?.place == .window)
         #expect(asked?.purpose == "Show the cvv of cards/visa")
@@ -275,12 +275,12 @@ struct CallPathTests {
         backend.script["reveal"] = [ScriptedBackend.failed]
         backend.script["otp"] = [ScriptedBackend.failed]
 
-        await model.copyFromList(model.items[0])
+        await model.copyFromList(.main, of: model.items[0])
         #expect(model.error == "it broke")
         #expect(model.failures[.quickAccess] == nil)
 
         model.error = nil
-        await model.copyOTPFromList(model.items[0])
+        await model.copyFromList(.otp, of: model.items[0])
         #expect(model.error == "it broke")
         #expect(model.failures[.quickAccess] == nil)
     }

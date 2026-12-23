@@ -395,8 +395,10 @@ struct ItemTable: View {
             .onKeyPress(.return, phases: [.down, .repeat]) { press in
                 // Holding it down copies once, so it asks for approval once.
                 guard press.phase == .down else { return .handled }
-                guard let item = model.filtered.first(where: { $0.id == model.selection }), item.kind != .note else { return .ignored }
-                Task { await model.copyFromList(item) }
+                guard let item = model.filtered.first(where: { $0.id == model.selection }),
+                      let what = RowCopy.pressed(with: press.modifiers),
+                      RowCopy.offered(for: item).contains(what) else { return .ignored }
+                Task { await model.copyFromList(what, of: item) }
                 return .handled
             }
             .onKeyPress(.escape) {
@@ -425,17 +427,73 @@ struct ItemTable: View {
     }
 }
 
-extension AppModel {
-    /// Copy an item's main value from the list, and say so.
-    func copyFromList(_ item: ItemSummary) async {
-        guard await copyPrimary(item, from: .window) else { return }
-        flash(item.kind == .ssh
-            ? "Copied \(item.title)'s public key"
-            : "Copied \(item.title) · clears in \(Int(Clipboard.clearAfter))s")
+/// What can be copied from an item's row: the buttons on hover, the keys
+/// with the row selected, and VoiceOver's actions all come from here.
+enum RowCopy: CaseIterable {
+    case username, main, otp
+
+    static func offered(for item: ItemSummary) -> [RowCopy] {
+        // Notes have nothing to copy from the table.
+        guard item.kind != .note else { return [] }
+        return allCases.filter {
+            switch $0 {
+            case .username: item.username != nil
+            case .main: true
+            case .otp: item.hasOtp
+            }
+        }
     }
 
-    func copyOTPFromList(_ item: ItemSummary) async {
-        if await copyOTP(for: item, from: .window) { flash("Copied 2FA code") }
+    /// The one Return copies with these keys held, if any.
+    static func pressed(with modifiers: EventModifiers) -> RowCopy? {
+        switch modifiers.intersection([.shift, .option, .command, .control]) {
+        case []: .main
+        case .shift: .username
+        // As in Quick Access.
+        case .option: .otp
+        default: nil
+        }
+    }
+
+    var keys: String {
+        switch self {
+        case .username: "⇧↩"
+        case .main: "↩"
+        case .otp: "⌥↩"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .username: "person.crop.circle"
+        case .main: "doc.on.doc"
+        case .otp: "clock"
+        }
+    }
+
+    func title(for kind: ItemKind) -> String {
+        switch self {
+        case .username: "Copy username"
+        case .main: kind.copyTitle
+        case .otp: "Copy 2FA code"
+        }
+    }
+}
+
+extension AppModel {
+    /// Copy from an item's row, and say so.
+    func copyFromList(_ what: RowCopy, of item: ItemSummary) async {
+        switch what {
+        case .username:
+            if let username = item.username { copyPlain(username, label: "username") }
+        case .main:
+            guard await copyPrimary(item, from: .window) else { return }
+            flash(item.kind == .ssh
+                ? "Copied \(item.title)'s public key"
+                : "Copied \(item.title) · clears in \(Int(Clipboard.clearAfter))s")
+        case .otp:
+            if await copyOTP(for: item, from: .window) { flash("Copied 2FA code") }
+        }
     }
 }
 
@@ -484,8 +542,7 @@ struct ItemTableRow: View {
             }
             .frame(minWidth: 200, maxWidth: .infinity, alignment: .leading)
             .overlay(alignment: .trailing) {
-                // Notes have nothing to copy from the table.
-                if hovering && item.kind != .note { RowActions(item: item) }
+                if hovering && item.kind != .note { RowActions(item: item, selected: selected) }
             }
 
             if columns.details {
@@ -546,16 +603,8 @@ struct ItemTableRow: View {
         .accessibilityAction(.default, select)
         // The hover buttons, for VoiceOver.
         .accessibilityActions {
-            if item.kind != .note {
-                Button(item.kind.copyTitle) { Task { await model.copyFromList(item) } }
-            }
-            if let username = item.username {
-                Button("Copy username") { model.copyPlain(username, label: "username") }
-            }
-            if item.hasOtp {
-                Button("Copy 2FA code") {
-                    Task { await model.copyOTPFromList(item) }
-                }
+            ForEach(RowCopy.offered(for: item), id: \.self) { what in
+                Button(what.title(for: item.kind)) { Task { await model.copyFromList(what, of: item) } }
             }
         }
     }
@@ -566,20 +615,15 @@ struct ItemTableRow: View {
 struct RowActions: View {
     @EnvironmentObject var model: AppModel
     let item: ItemSummary
+    /// The keys act on the selected row, so only its tooltips name them.
+    let selected: Bool
 
     var body: some View {
         HStack(spacing: 0) {
-            if let username = item.username {
-                IconButton("person.crop.circle", help: "Copy username") { model.copyPlain(username, label: "username") }
-            }
-            if item.kind != .note {
-                IconButton("doc.on.doc", help: item.kind.copyTitle) {
-                    Task { await model.copyFromList(item) }
-                }
-            }
-            if item.hasOtp {
-                IconButton("clock", help: "Copy 2FA code") {
-                    Task { await model.copyOTPFromList(item) }
+            ForEach(RowCopy.offered(for: item), id: \.self) { what in
+                let title = what.title(for: item.kind)
+                IconButton(what.symbol, help: selected ? "\(title) (\(what.keys))" : title) {
+                    Task { await model.copyFromList(what, of: item) }
                 }
             }
         }

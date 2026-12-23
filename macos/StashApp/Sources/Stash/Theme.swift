@@ -40,8 +40,9 @@ extension Color {
     static let inkTertiary = Color(light: 0x5F6877, dark: 0x8A93A3)
     static let amberTint = Color(light: 0xFCEFD4, dark: 0x3A2F17)
     static let amberText = Color(light: 0x8A5A00, dark: 0xF5B544)
-    /// The outline of what has the keyboard: amber, darkened in light mode so
-    /// it stands out from white (3:1 or more).
+    /// The outline of what has the keyboard, including the tile the arrow keys
+    /// are on when choosing a kind of item: amber, darkened in light mode so it
+    /// stands out from white (3:1 or more).
     static let focusRing = Color(light: 0xB07000, dark: 0xF5B544)
     static let success = Color(light: 0x1F8A5B, dark: 0x7DD3A8)
     static let successTint = Color(light: 0xE3F4EB, dark: 0x173327)

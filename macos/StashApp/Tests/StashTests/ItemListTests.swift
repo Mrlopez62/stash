@@ -1,4 +1,4 @@
-import Foundation
+import SwiftUI
 import Testing
 @testable import Stash
 
@@ -56,6 +56,23 @@ struct ItemListTests {
         await first
         #expect(model.selection == "cards/visa")
         #expect(model.detail?.name == "cards/visa")
+    }
+
+    @Test func aRowOffersOnlyWhatItHas() {
+        let items = model().items
+        #expect(RowCopy.offered(for: items[0]) == [.username, .main, .otp])
+        #expect(RowCopy.offered(for: items[1]) == [.main])
+        let note = ItemSummary(name: "wifi", kind: .note, username: nil, url: nil, hasOtp: false, updated: 0)
+        #expect(RowCopy.offered(for: note).isEmpty)
+    }
+
+    @Test func theKeysHeldWithReturnPickWhatToCopy() {
+        #expect(RowCopy.pressed(with: []) == .main)
+        #expect(RowCopy.pressed(with: .shift) == .username)
+        #expect(RowCopy.pressed(with: .option) == .otp)
+        #expect(RowCopy.pressed(with: [.option, .capsLock]) == .otp)
+        #expect(RowCopy.pressed(with: .command) == nil)
+        #expect(RowCopy.pressed(with: [.shift, .option]) == nil)
     }
 
     @Test func voiceOverReadsEveryColumn() {
