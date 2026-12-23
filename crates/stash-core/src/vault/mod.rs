@@ -59,7 +59,7 @@ use crate::new_item;
 use crate::otp::Totp;
 use crate::reference::Reference;
 use crate::view::ItemView;
-use crate::{Edit, Error, Result, unix_now, validate_name};
+use crate::{Change, Edit, Error, Result, unix_now, validate_name};
 
 mod audit_key;
 mod legacy;
@@ -848,9 +848,43 @@ impl Vault {
             .into_iter()
             .filter_map(|(name, item)| finding::Login::of(name, &item))
             .collect();
-        Ok(finding::check(&logins, |password| {
-            breaches.and_then(|b| b.count(self, password))
-        }))
+        Ok(finding::check(
+            &logins,
+            |password| breaches.and_then(|b| b.count(self, password)),
+            |password| self.password_tag(password).unwrap_or_default(),
+        ))
+    }
+
+    fn password_tag(&self, password: &str) -> Result<String> {
+        let labeled = Zeroizing::new(format!("finding/{password}"));
+        Ok(crypto::to_hex(&self.trust_tag(labeled.as_bytes())?).to_string())
+    }
+
+    /// Stop warning about a login's current password. `password_tag` is the
+    /// [`Finding::password_tag`] of the warning shown: if the password has
+    /// changed since, this fails with [`Error::PasswordChanged`]. `breached`
+    /// says whether that warning included a breach; if not, a breach warns
+    /// again.
+    pub fn dismiss_finding(
+        &mut self,
+        name: &str,
+        password_tag: &str,
+        breached: bool,
+    ) -> Result<()> {
+        let item = self.item(name)?;
+        let password = item
+            .labeled(PASSWORD)
+            .map(|f| Zeroizing::new(f.value.clone()))
+            .unwrap_or_default();
+        if self.password_tag(&password)? != password_tag {
+            return Err(Error::PasswordChanged(name.to_owned()));
+        }
+        // The edit checks it once more, in the same transaction as the save.
+        let edit = Edit {
+            changes: vec![Change::DismissFinding { breached, password }],
+            ..Edit::default()
+        };
+        self.edit(name, &edit)
     }
 
     /// Every login's current password, for looking up breaches.

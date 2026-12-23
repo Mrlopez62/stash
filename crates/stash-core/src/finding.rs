@@ -33,6 +33,10 @@ pub struct Finding {
     pub similar_to: Vec<String>,
     /// The user chose not to be warned about it.
     pub dismissed: bool,
+    /// Stands for the password this is about, so dismissing it can't touch
+    /// a newer one. Says nothing without the vault's key; empty for a vault
+    /// that needs an upgrade, which can't be changed anyway.
+    pub password_tag: String,
     /// Where to change it, if the website is one that may say.
     pub change_url: Option<String>,
 }
@@ -110,8 +114,13 @@ pub(crate) fn words(text: &str) -> Vec<String> {
 }
 
 /// Every login with something wrong, worst first and dismissed ones last.
-/// `breached` says how often a password is in known breaches.
-pub(crate) fn check(logins: &[Login], breached: impl Fn(&str) -> Option<u64>) -> Vec<Finding> {
+/// `breached` says how often a password is in known breaches, and `tag`
+/// makes its [`Finding::password_tag`].
+pub(crate) fn check(
+    logins: &[Login],
+    breached: impl Fn(&str) -> Option<u64>,
+    tag: impl Fn(&str) -> String,
+) -> Vec<Finding> {
     // Logins by password: reuse is within a group, similarity between two.
     let mut groups: BTreeMap<&str, Vec<&Login>> = BTreeMap::new();
     for login in logins {
@@ -145,6 +154,7 @@ pub(crate) fn check(logins: &[Login], breached: impl Fn(&str) -> Option<u64>) ->
     let mut out = Vec::new();
     for (password, group) in &groups {
         let breached = breached(password);
+        let password_tag = tag(password);
         for login in group {
             let weak = login.is_weak();
             let reused_with = others(login, group);
@@ -166,6 +176,7 @@ pub(crate) fn check(logins: &[Login], breached: impl Fn(&str) -> Option<u64>) ->
                 dismissed: login
                     .dismissed
                     .is_some_and(|d| breached.is_none() || d.breached),
+                password_tag: password_tag.clone(),
                 change_url: login.url.as_deref().and_then(site::change_password_url),
             });
         }
@@ -187,13 +198,13 @@ pub(crate) fn check(logins: &[Login], breached: impl Fn(&str) -> Option<u64>) ->
 /// A password, ready to compare with many others.
 struct Shape {
     chars: Zeroizing<Vec<char>>,
-    /// Its letters in the middle, without the digits and symbols people add
-    /// around a word: `summer` for `Summer2024!`.
+    /// Its middle, from the first letter to the last, without the digits and
+    /// symbols people add around a word: `summer` for `Summer2024!`.
     stem: Zeroizing<String>,
 }
 
 impl Shape {
-    /// Shorter stems match by chance.
+    /// Letters. Stems with fewer match by chance.
     const MIN_STEM: usize = 5;
     /// Shorter passwords are within two changes of too much.
     const MIN_LEN: usize = 8;
@@ -213,7 +224,8 @@ impl Shape {
     /// The same word dressed differently, or at most two characters apart,
     /// ignoring case.
     fn similar(&self, other: &Shape) -> bool {
-        if self.stem == other.stem && self.stem.chars().count() >= Self::MIN_STEM {
+        let letters = self.stem.chars().filter(|c| c.is_alphabetic()).count();
+        if self.stem == other.stem && letters >= Self::MIN_STEM {
             return true;
         }
         self.chars.len().min(other.chars.len()) >= Self::MIN_LEN
@@ -254,7 +266,7 @@ mod tests {
     }
 
     fn found(logins: &[Login]) -> Vec<Finding> {
-        check(logins, |_| None)
+        check(logins, |_| None, |_| String::new())
     }
 
     #[test]
@@ -338,6 +350,8 @@ mod tests {
         assert!(similar("correct-horse-1x", "correct-horse-2y"));
         assert!(!similar(GOOD, ALSO_GOOD));
         assert!(!similar("cat1", "cat2"));
+        // Digits inside the stem don't count as letters.
+        assert!(!similar("a1b2c", "a1b2c!!!99999"));
         assert!(!similar("12345678", "87654321"));
 
         let f = found(&[
@@ -382,7 +396,11 @@ mod tests {
                     dismissed: l.dismissed,
                 })
                 .collect();
-            check(&copies, |p| (p == GOOD || p == "hunter2").then_some(7))
+            check(
+                &copies,
+                |p| (p == GOOD || p == "hunter2").then_some(7),
+                |_| String::new(),
+            )
         };
         let f = check_all(&weak, &[&quiet, &leaked]);
         let names: Vec<_> = f.iter().map(|f| f.name.as_str()).collect();

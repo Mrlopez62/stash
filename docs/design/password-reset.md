@@ -26,7 +26,7 @@ Only a login's **current password** is checked, not secrets, custom fields, or t
 
 - **Duplicate logins aren't reuse.** The same site and username saved twice is one account.
 - **It lives in the shared core,** and shows first in the Mac app: a sidebar list, and a notice on each affected login. The app gets findings only, never passwords.
-- **A finding can be dismissed** for one login, such as a site that only allows a short PIN. It comes back if the password changes or turns up in a breach.
+- **A finding can be dismissed** for one login, such as a site that only allows a short PIN. It comes back if the password changes or turns up in a breach. A dismissal covers only the password whose warning was shown: if it changed since, stash refuses and shows what it finds now.
 
 ### The breach check
 

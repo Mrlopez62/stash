@@ -494,25 +494,25 @@ impl<P: Prompt> Server<P> {
     }
 
     /// Stop warning about a login's current password, or start again.
-    /// `breached` says whether the warning shown included a breach.
+    /// `password_tag` and `breached` come from the warning shown: which
+    /// password it was about, and whether it included a breach.
     fn dismiss_finding(&mut self, params: &Value) -> Reply {
         let name = name_param(params, "name")?;
-        let change = if bool_param(params, "dismissed")? {
-            Change::DismissFinding {
-                breached: bool_param(params, "breached")?,
-            }
-        } else {
-            Change::RestoreFinding
-        };
+        let dismissed = bool_param(params, "dismissed")?;
         let mut vault = self.vault()?;
         if vault.kind(&name)? != stash_core::Kind::Login {
             return Err(Failure::params("only logins have password findings"));
         }
-        let edit = Edit {
-            changes: vec![change],
-            ..Edit::default()
-        };
-        vault.edit(&name, &edit)?;
+        if dismissed {
+            let tag = string_param(params, "password_tag")?;
+            vault.dismiss_finding(&name, &tag, bool_param(params, "breached")?)?;
+        } else {
+            let edit = Edit {
+                changes: vec![Change::RestoreFinding],
+                ..Edit::default()
+            };
+            vault.edit(&name, &edit)?;
+        }
         Ok(json!({}))
     }
 
@@ -555,7 +555,9 @@ impl<P: Prompt> Server<P> {
             .ok()
             .and_then(|i| item.password_history.get(i))
             .filter(|old| old.replaced == replaced)
-            .ok_or_else(|| Failure::new(code::NOT_FOUND, "that old password is gone"))?;
+            .ok_or_else(|| {
+                Failure::new(code::NOT_FOUND, "that password is no longer in the history")
+            })?;
         Ok(json!({ "value": old.password }))
     }
 
@@ -951,11 +953,24 @@ mod tests {
         );
         assert!(!r.to_string().contains("hunter2!"));
 
-        let dismiss = |on: bool| json!({ "name": "github", "dismissed": on, "breached": false });
+        let tag = found["password_tag"].clone();
+        let dismiss = |on: bool| json!({ "name": "github", "dismissed": on, "breached": false, "password_tag": tag });
         f.ok("dismiss_finding", dismiss(true));
         let r = f.ok("findings", json!({ "breaches": false }));
         assert_eq!(r["findings"][0]["dismissed"], true);
         f.ok("dismiss_finding", dismiss(false));
+        let r = f.ok("findings", json!({ "breaches": false }));
+        assert_eq!(r["findings"][0]["dismissed"], false);
+
+        // The password changed since that warning was shown, say in the
+        // browser: the new one's warning stays.
+        f.ok(
+            "edit",
+            json!({ "name": "github", "edit": { "changes": [{ "op": "set_main", "value": "hunter3!" }] } }),
+        );
+        let (c, why) = f.err("dismiss_finding", dismiss(true));
+        assert_eq!(c, code::FAILED);
+        assert!(why.contains("changed") && !why.contains("hunter"), "{why}");
         let r = f.ok("findings", json!({ "breaches": false }));
         assert_eq!(r["findings"][0]["dismissed"], false);
     }
@@ -969,7 +984,7 @@ mod tests {
         );
         let (c, _) = f.err(
             "dismiss_finding",
-            json!({ "name": "wifi", "dismissed": true, "breached": false }),
+            json!({ "name": "wifi", "dismissed": true, "breached": false, "password_tag": "" }),
         );
         assert_eq!(c, code::INVALID_PARAMS);
     }

@@ -188,6 +188,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        Task { await model.cameBack() }
+    }
+
     /// `--modeltest`: check the app model's behavior on sample data (no
     /// vault, no backend process). Prints each check and exits 1 on failure.
     private func modeltest() async {
@@ -361,13 +365,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let found = try await b.findings(breaches: false)
             say("\(found.first?.name == "selftest/github" && found[0].weak ? "" : "FAIL: ")findings: \(found.map { "\($0.name) \($0.reasons)" })")
             say("\(try await b.breachPrefixes().allSatisfy { $0.count == 5 } ? "" : "FAIL: ")breach prefixes are 5 characters")
-            try await b.dismissFinding("selftest/github", dismissed: true, breached: false)
+            if let shown = found.first { try await b.dismissFinding(shown, dismissed: true) }
             say("\(try await b.findings(breaches: false).first?.dismissed == true ? "" : "FAIL: ")finding dismissed")
             try await b.edit(EditRequest(name: "selftest/github", changes: [
                 .set(label: "password", kind: .concealed, value: "hunter3!")]), password: nil)
             let changed = try await b.item("selftest/github")
+            if let shown = found.first {
+                let refused = (try? await b.dismissFinding(shown, dismissed: true)) == nil
+                say("\(refused ? "" : "FAIL: ")an out-of-date warning can't be dismissed")
+            }
             let old = try await b.revealOldPassword("selftest/github", index: 0, replaced: changed.passwordHistory.first ?? 0)
-            say("\(old == "hunter2!" ? "" : "FAIL: ")the old password is in the history")
+            say("\(old == "hunter2!" ? "" : "FAIL: ")the replaced password is in the history")
             try await b.edit(EditRequest(name: "selftest/github", changes: [.clearPasswordHistory]), password: nil)
             say("\(try await b.item("selftest/github").passwordHistory.isEmpty ? "" : "FAIL: ")history cleared")
             try await b.delete("selftest/github")
@@ -404,7 +412,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func snapshot(to path: String) async {
         try? await Task.sleep(for: .seconds(1.5))
         if options.passwordCheck { model.filter = .passwordCheck }
-        if options.breachCheck { model.breachCheck = true }
+        // Never with your vault: it would save the setting and look things up.
+        if options.breachCheck, options.mock { model.breachCheck = true }
         if let name = options.select { await model.select(name) }
         if options.quickAccessSnapshot { quickAccess?.show() }
         if let field = options.reveal {
@@ -454,8 +463,8 @@ struct LaunchOptions {
     var snapshot: String?
     var select: String?
     var quickAccessSnapshot = false
-    /// Snapshots: show Password Check, and with the breach check on (sample
-    /// data; nothing is looked up).
+    /// Snapshots: show Password Check, and with the breach check on (only
+    /// with --mock: sample data, and nothing is looked up).
     var passwordCheck = false
     var breachCheck = false
     var selftest = false

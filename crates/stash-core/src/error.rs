@@ -51,6 +51,8 @@ pub enum Error {
     InvalidSshKey(String),
     #[error("that SSH key file needs its passphrase (or the passphrase was wrong)")]
     SshPassphrase,
+    #[error("the password of `{0}` changed after this warning was shown, so it wasn't dismissed")]
+    PasswordChanged(String),
     #[error("invalid password rules: {0}")]
     InvalidRules(String),
     #[error("not a valid 2FA (TOTP) secret: {0}")]

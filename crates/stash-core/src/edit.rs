@@ -60,7 +60,12 @@ pub enum Change {
     ClearPasswordHistory,
     /// Stop warning about a login's current password. `breached` says
     /// whether the warning included a breach; if not, a breach warns again.
-    DismissFinding { breached: bool },
+    /// `password` is the one the warning was about: if the login has another
+    /// by now, this fails with [`Error::PasswordChanged`].
+    DismissFinding {
+        breached: bool,
+        password: Zeroizing<String>,
+    },
     /// Undo `DismissFinding`.
     RestoreFinding,
 }
@@ -90,7 +95,10 @@ impl Edit {
                 Change::MakeLogin => make_login(name, item)?,
                 // After the password change, below.
                 Change::ClearPasswordHistory => {}
-                Change::DismissFinding { breached } => {
+                Change::DismissFinding { breached, password } => {
+                    if before.as_ref() != Some(password) {
+                        return Err(Error::PasswordChanged(name.to_owned()));
+                    }
                     item.dismissed = Some(Dismissed {
                         breached: *breached,
                     });
@@ -433,13 +441,25 @@ mod tests {
 
     #[test]
     fn a_dismissed_finding_comes_back_with_a_new_password() {
+        let dismiss = |breached, password: &str| Change::DismissFinding {
+            breached,
+            password: Zeroizing::new(password.to_owned()),
+        };
         let mut item = login();
-        apply(&mut item, vec![Change::DismissFinding { breached: false }]).unwrap();
+        let password = current_password(&item).unwrap();
+        apply(&mut item, vec![dismiss(false, &password)]).unwrap();
         apply(&mut item, vec![remove(USERNAME)]).unwrap();
         assert!(item.dismissed.is_some());
         apply(&mut item, vec![main("new")]).unwrap();
         assert!(item.dismissed.is_none());
-        apply(&mut item, vec![Change::DismissFinding { breached: true }]).unwrap();
+        // A warning about the password from before says nothing about this one.
+        assert!(matches!(
+            apply(&mut item, vec![dismiss(true, &password)]),
+            Err(Error::PasswordChanged(_))
+        ));
+        assert!(item.dismissed.is_none());
+        apply(&mut item, vec![dismiss(true, "new")]).unwrap();
+        assert!(item.dismissed.is_some());
         apply(&mut item, vec![Change::RestoreFinding]).unwrap();
         assert!(item.dismissed.is_none());
     }

@@ -152,12 +152,45 @@ struct PasswordCheckTests {
         #expect(model.findings.isEmpty && model.screen == .locked)
     }
 
-    @Test func dismissingSaysWhetherABreachWasShown() async {
-        backend.found = [PasswordFinding(name: "github", breached: 3)]
+    @Test func dismissingSendsTheWarningThatWasShown() async {
+        let shown = PasswordFinding(name: "github", breached: 3, passwordTag: "a1")
+        backend.found = [shown]
         let model = AppModel(backend: backend, lookup: FakeLookup())
         await model.reload()
         await model.dismiss(model.findings[0], true)
-        #expect(backend.sent.contains("dismiss(github,true,true)"))
+        #expect(backend.dismissals.count == 1)
+        #expect(backend.dismissals.first?.finding == shown && backend.dismissals.first?.dismissed == true)
+        #expect(model.error == nil)
+    }
+
+    @Test func aRefusedDismissalShowsWhatsTrueNowAndSaysWhy() async {
+        backend.found = [PasswordFinding(name: "github", weak: true, passwordTag: "a1")]
+        let model = AppModel(backend: backend, lookup: FakeLookup())
+        await model.reload()
+        let now = PasswordFinding(name: "github", weak: true, passwordTag: "b2")
+        backend.found = [now]
+        backend.script["dismiss"] = [ScriptedBackend.failed]
+        await model.dismiss(model.findings[0], true)
+        #expect(model.findings == [now])
+        #expect(model.error == "it broke")
+    }
+
+    @Test func comingBackToTheAppChecksAgain() async {
+        let model = AppModel(backend: backend, lookup: FakeLookup())
+        await model.cameBack()
+        #expect(backend.sent.isEmpty)
+        model.screen = .unlocked
+        // Nothing open is closed, and no error is cleared.
+        model.editor = .new(.login)
+        await model.cameBack()
+        model.editor = nil
+        model.error = "it broke"
+        await model.cameBack()
+        #expect(backend.sent.isEmpty && model.error == "it broke")
+        model.error = nil
+        backend.found = [PasswordFinding(name: "github", weak: true)]
+        await model.cameBack()
+        #expect(model.findings == backend.found)
     }
 
     @Test func onlyAHashPrefixIsEverSent() throws {

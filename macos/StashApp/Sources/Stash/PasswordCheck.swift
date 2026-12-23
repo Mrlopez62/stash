@@ -13,6 +13,8 @@ struct PasswordFinding: Decodable, Identifiable, Equatable {
     var reusedWith: [String] = []
     var similarTo: [String] = []
     var dismissed = false
+    /// Which password this is about, for the core: says nothing by itself.
+    var passwordTag = ""
     /// The standard address for changing a password. Not every site has it.
     var changeUrl: String?
     var id: String { name }
@@ -423,7 +425,7 @@ private struct OldPasswordRow: View {
                     }
                 }
             }
-            IconButton("doc.on.doc", help: "Copy old password") {
+            IconButton("doc.on.doc", help: "Copy replaced password") {
                 Task { await model.copyOldPassword(index, replaced: replaced) }
             }
         }

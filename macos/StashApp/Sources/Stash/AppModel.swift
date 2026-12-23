@@ -303,6 +303,14 @@ final class AppModel: ObservableObject {
         await refreshFindings()
     }
 
+    /// The user came back to the app: a login may have changed meanwhile, in
+    /// the browser or a terminal. Not while something is open or running, or
+    /// an error is showing: this would close or clear it.
+    func cameBack() async {
+        guard screen == .unlocked, !busy, editor == nil, importFile == nil, passwordPrompt == nil, error == nil else { return }
+        await reload()
+    }
+
     // MARK: - Password check
 
     func finding(for name: String) -> PasswordFinding? { findings.first { $0.name == name } }
@@ -393,10 +401,13 @@ final class AppModel: ObservableObject {
     }
 
     func dismiss(_ finding: PasswordFinding, _ dismissed: Bool) async {
-        guard await call(do: { b, _ in
-            try await b.dismissFinding(finding.name, dismissed: dismissed, breached: finding.breached != nil)
-        }) != nil else { return }
+        _ = await call { b, _ in try await b.dismissFinding(finding, dismissed: dismissed) }
+        guard screen != .locked else { return }
+        // Refused if the password changed since this was shown: show what's
+        // true now, and still say why (reloading clears the error).
+        let refused = error
         await reload()
+        if screen != .locked, error == nil { error = refused }
     }
 
     func revealOldPassword(_ index: Int, replaced: Int) async -> String? {
@@ -407,7 +418,7 @@ final class AppModel: ObservableObject {
     func copyOldPassword(_ index: Int, replaced: Int) async {
         guard let value = await revealOldPassword(index, replaced: replaced) else { return }
         Clipboard.copySecret(value)
-        flash("Copied old password · clears in \(Int(Clipboard.clearAfter))s")
+        flash("Copied replaced password · clears in \(Int(Clipboard.clearAfter))s")
     }
 
     func clearPasswordHistory() async {
@@ -802,8 +813,8 @@ final class MockBackend: VaultBackend {
                 return sample
             }
     }
-    func dismissFinding(_ name: String, dismissed on: Bool, breached: Bool) async throws {
-        if on { dismissed.insert(name) } else { dismissed.remove(name) }
+    func dismissFinding(_ finding: PasswordFinding, dismissed on: Bool) async throws {
+        if on { dismissed.insert(finding.name) } else { dismissed.remove(finding.name) }
     }
     /// Sample data never contacts anyone.
     func breachPrefixes() async throws -> [String] { [] }

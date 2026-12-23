@@ -60,6 +60,7 @@ final class ScriptedBackend: VaultBackend {
     func edit(_ request: EditRequest, password: String?) async throws { try answer("edit", password: password) }
     func delete(_ name: String) async throws { try answer("delete") }
     var found: [PasswordFinding] = []
+    private(set) var dismissals: [(finding: PasswordFinding, dismissed: Bool)] = []
     /// Hash prefixes to look up, until each is answered.
     var prefixes: [String] = []
     /// Runs while the model waits for this request.
@@ -68,8 +69,9 @@ final class ScriptedBackend: VaultBackend {
         try answer(breaches ? "findings+breaches" : "findings")
         return found
     }
-    func dismissFinding(_ name: String, dismissed: Bool, breached: Bool) async throws {
-        try answer("dismiss(\(name),\(dismissed),\(breached))")
+    func dismissFinding(_ finding: PasswordFinding, dismissed: Bool) async throws {
+        dismissals.append((finding, dismissed))
+        try answer("dismiss")
     }
     func breachPrefixes() async throws -> [String] {
         try answer("breach_prefixes")
