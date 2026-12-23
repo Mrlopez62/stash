@@ -98,17 +98,18 @@ pub fn import(opts: Options, path: &Path) -> Result<()> {
     let request = Request::new(purpose)
         .fresh(wording)
         .sensitive(found.entries.iter().any(|e| e.item.kind.is_sensitive()));
-    // Cards and bank accounts need the sensitive key. If that's declined,
-    // import the rest and say what was left out.
-    let (mut vault, refused) = approval::open_partly(path, &request)?;
+    // Cards and bank accounts need the sensitive key. If the import was
+    // approved but that key couldn't be unlocked, import the rest and say
+    // what was left out.
+    let (mut vault, no_sensitive) = approval::open_partly(path, &request)?;
     let mut held_back = 0;
-    if let Some(e) = refused {
+    if let Some(why) = no_sensitive {
         held_back = found
             .entries
             .iter()
             .filter(|e| e.item.kind.is_sensitive())
             .count();
-        eprintln!("stash: leaving out {held_back} card(s) and bank account(s): {e:#}");
+        eprintln!("stash: leaving out {held_back} card(s) and bank account(s): {why:#}");
     }
     let entries = found
         .entries
