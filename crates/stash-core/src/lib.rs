@@ -16,6 +16,7 @@ mod new_item;
 pub mod otp;
 pub mod payment;
 pub mod reference;
+pub mod rotation;
 pub mod site;
 pub mod ssh;
 pub mod summary;

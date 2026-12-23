@@ -345,7 +345,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let scanned = try await b.scanCard(lines: ["VISA", "4242 4242 4242 4242", "VALID THRU 08/29", "SAMUS ARAN"])
             let expected = ScannedCard(number: "4242424242424242", expiry: "08/29", cardholder: "SAMUS ARAN")
             say("\(scanned == expected ? "" : "FAIL: ")scan card: \(scanned)")
-            try await b.delete("selftest/github")
+            try await b.delete("selftest/github", password: nil)
             // A card needs Touch ID or the master password. Without Touch ID
             // set up (a throwaway vault), the backend asks for the password.
             if !s.touchIdEnabled {
@@ -361,7 +361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try await b.save(card, password: "selftest-password")
                 let number = try await b.reveal("selftest/card", field: "number", password: "selftest-password")
                 say("\(number == "4242424242424242" ? "" : "FAIL: ")card saved and shown with the password")
-                try await b.delete("selftest/card")
+                try await b.delete("selftest/card", password: nil)
             }
             s = try await b.status()
             say("selftest: ok (locked=\(s.locked))")

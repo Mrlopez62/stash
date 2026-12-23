@@ -70,7 +70,7 @@ fn read_otp() -> Result<Zeroizing<String>> {
     Ok(secret)
 }
 
-fn read_text(prompt: &str) -> Result<Zeroizing<String>> {
+pub(crate) fn read_text(prompt: &str) -> Result<Zeroizing<String>> {
     let bytes = read_input(prompt)?;
     let text = String::from_utf8(bytes.to_vec()).context("the value must be text")?;
     Ok(Zeroizing::new(text))
@@ -329,12 +329,56 @@ pub struct EditArgs {
     pub notes: bool,
 }
 
+impl EditArgs {
+    /// Whether it gives the item a new password or main value.
+    pub fn changes_password(&self) -> bool {
+        self.password || self.login.generate
+    }
+
+    /// Whether it gives the item login details. Username, website, and 2FA
+    /// make a secret a login. Custom fields (--set) don't: an API token with
+    /// a `scope` field is still a secret.
+    pub fn touches_login(&self) -> bool {
+        self.login.username.is_some() || self.login.url.is_some() || self.login.otp
+    }
+
+    /// Whether it turns the secret `name` into a login, which takes an
+    /// approval. An error if the secret can't become one.
+    pub fn makes_login(&self, vault: &Vault, name: &str) -> Result<bool> {
+        if !self.touches_login() || vault.kind(name)? != Kind::Secret {
+            return Ok(false);
+        }
+        let edit = Edit {
+            changes: vec![Change::MakeLogin],
+            ..Edit::default()
+        };
+        vault.replaces_secret(name, &edit)?;
+        Ok(true)
+    }
+
+    /// Whether it replaces the value of a secret, which takes an approval.
+    pub fn replaces_secret(&self, vault: &Vault, name: &str) -> Result<bool> {
+        if vault.kind(name)? != Kind::Secret {
+            return Ok(false);
+        }
+        if self.changes_password() {
+            return Ok(true);
+        }
+        // A secret's first field is its value, whatever it's called.
+        let item = vault.item(name)?;
+        let main = item.fields.first().map(|f| field::label_key(&f.label));
+        Ok(self
+            .set
+            .iter()
+            .filter_map(|pair| pair.split_once('='))
+            .any(|(label, _)| Some(field::label_key(label)) == main))
+    }
+}
+
 pub fn edit(vault: &mut Vault, name: &str, args: &EditArgs) -> Result<()> {
     let login = &args.login;
-    let changes_password = args.password || login.generate;
-    // Username, website, and 2FA make an item a login. Custom fields (--set)
-    // don't: an API token with a `scope` field is still a secret.
-    let touches_login = login.username.is_some() || login.url.is_some() || login.otp;
+    let changes_password = args.changes_password();
+    let touches_login = args.touches_login();
     let inputs = [changes_password && !login.generate, login.otp, args.notes];
     if inputs.iter().filter(|&&x| x).count() > 1 && !stdin_is_terminal() {
         bail!("only one of --password, --otp, and --notes can read from piped stdin at a time");

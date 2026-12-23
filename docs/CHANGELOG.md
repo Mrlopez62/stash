@@ -4,7 +4,13 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Added
+- **`stash rotate` replaces a leaked API key or token** and keeps track of the old one. It tells you to revoke a leaked key first, shows where the audit log saw it used, takes the new key, and keeps the old one until you confirm it's revoked at the provider (`--revoked`), then deletes it 3 days later. `--undo` puts the old key back if the new one doesn't work, and `stash rotate` alone lists unfinished rotations. It replaces a key pair's ID along with its secret, and can take the new key from another program, with `--json` for a pair. While a rotation is unfinished, the item can't be deleted or overwritten.
+- **A `key page` for secrets:** the https address where you manage a key, which `stash rotate` shows.
+
 ### Changed
+- **Replacing a secret's value takes Touch ID (or your master password), even in an unlocked session.** `stash edit --password`, `stash edit --generate`, `stash add --force`, and the Mac app's editor now ask once before changing a key your commands use, and say that the old value isn't kept. Logins and scripts using `STASH_PASSWORD` work as before.
+- **Deleting a secret takes Touch ID (or your master password) too,** with `stash rm` or in the Mac app. Otherwise, deleting a key and adding another under its name would replace it without asking. For the same reason, it's needed to turn a secret into a login (`stash edit --username`, `--url`, or `--otp`) or to rename one in the Mac app.
 - **One prompt instead of two when a new request also uses a card.** In an unlocked session, `stash run` and `stash inject` with a new or changed file that asks for a card, bank account, or SSH key, `stash import` with cards or bank accounts, and `stash export --phone` asked for Touch ID (or your master password) twice in a row. Now one prompt covers both, and it starts by saying it uses a card, bank account, or SSH key. Declining it stops the command, so a declined import adds nothing. Before, declining only the cards still imported the rest.
 - **`STASH_PASSWORD` that isn't valid text is an error.** Before, stash ignored it and asked in the terminal.
 

@@ -51,11 +51,13 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::crypto::{self, KdfParams, SALT_LEN, SecretKey};
+use crate::item::REPLACED_ON;
 use crate::item::{FieldValue, Item, Kind, Summary};
 use crate::name::NameRequest;
 use crate::new_item;
 use crate::otp::Totp;
 use crate::reference::Reference;
+use crate::rotation::Rotation;
 use crate::view::ItemView;
 use crate::{Edit, Error, Result, unix_now, validate_name};
 
@@ -91,6 +93,9 @@ pub struct Listing {
     pub url: Option<String>,
     pub has_otp: bool,
     pub updated: u64,
+    /// The day a secret's key was replaced, while its rotation is
+    /// unfinished: the old key may still work.
+    pub unfinished_rotation: Option<String>,
     /// For cards, bank accounts, and SSH keys: what can be shown without
     /// the sensitive key. Never more than the last four digits.
     #[serde(skip)]
@@ -609,7 +614,7 @@ impl Vault {
         let mut item = read_stored(&tx, &self.keys, sensitive, name, true)?
             .ok_or_else(|| Error::NotFound(name.to_owned()))?
             .into_item(name)?;
-        edit.apply(name, &mut item)?;
+        edit.apply(name, &mut item, unix_now())?;
         let sealed = seal_item(&self.keys, sensitive, new_name, &item)?;
         if new_name != name {
             if row(&tx, &self.keys, &sealed.id)?.is_some() {
@@ -624,11 +629,53 @@ impl Vault {
         Ok(())
     }
 
+    /// Whether `edit` would change the value of the secret `name`: the key
+    /// your commands use. Changes nothing.
+    pub fn replaces_secret(&self, name: &str, edit: &Edit) -> Result<bool> {
+        if self.kind(name)? != Kind::Secret {
+            return Ok(false);
+        }
+        let before = self.item(name)?;
+        let mut after = before.clone();
+        edit.apply(name, &mut after, unix_now())?;
+        Ok(before.primary() != after.primary())
+    }
+
+    /// Where the rotation of the secret `name` is.
+    pub fn rotation(&self, name: &str) -> Result<Rotation> {
+        let stored = self
+            .stored(name, false)?
+            .ok_or_else(|| Error::NotFound(name.to_owned()))?;
+        Ok(stored.structured().map_or(Rotation::None, Item::rotation))
+    }
+
+    /// Delete the old keys that were confirmed revoked long enough before
+    /// `now` (see [`crate::rotation`]). Returns how many. Writes nothing if
+    /// none are due.
+    pub fn delete_due_old_keys(&mut self, now: u64) -> Result<usize> {
+        if !self.is_current() {
+            return Ok(0);
+        }
+        if due_old_keys(&self.conn, &self.keys, now)?.is_empty() {
+            return Ok(0);
+        }
+        let tx = begin_write(&mut self.conn, &self.keys, None)?;
+        // Read again under the write lock: another command may have changed them.
+        let due = due_old_keys(&tx, &self.keys, now)?;
+        for (name, item) in &due {
+            seal_item(&self.keys, None, name, item)?.store(&tx)?;
+        }
+        bump_mac(&tx, &self.keys)?;
+        tx.commit()?;
+        Ok(due.len())
+    }
+
     fn write(&mut self, name: &str, sealed: &SealedRow, overwrite: bool) -> Result<()> {
         let tx = begin_write(&mut self.conn, &self.keys, self.sensitive.as_ref())?;
         if !overwrite && row(&tx, &self.keys, &sealed.id)?.is_some() {
             return Err(Error::AlreadyExists(name.to_owned()));
         }
+        check_no_unfinished_rotation(&tx, &self.keys, name)?;
         sealed.store(&tx)?;
         bump_mac(&tx, &self.keys)?;
         tx.commit()?;
@@ -758,6 +805,7 @@ impl Vault {
         }
         let id = self.keys.item_id(name);
         let tx = begin_write(&mut self.conn, &self.keys, None)?;
+        check_no_unfinished_rotation(&tx, &self.keys, name)?;
         let deleted = tx.execute("DELETE FROM items WHERE id = ?1", params![id.as_slice()])?;
         if deleted == 0 {
             return Err(Error::NotFound(name.to_owned()));
@@ -805,6 +853,7 @@ impl Vault {
                     url: None,
                     has_otp: link,
                     updated: 0,
+                    unfinished_rotation: None,
                     summary: None,
                     subtitle: None,
                 },
@@ -815,6 +864,10 @@ impl Vault {
                     url: item.url().map(str::to_owned),
                     has_otp: item.has_otp(),
                     updated: item.updated,
+                    unfinished_rotation: (item.rotation() == Rotation::Unfinished).then(|| {
+                        item.labeled(REPLACED_ON)
+                            .map_or_else(String::new, |f| f.value.clone())
+                    }),
                     summary: item.summary(),
                     subtitle: item.subtitle(),
                 },
@@ -927,6 +980,35 @@ fn row(conn: &Connection, keys: &Keys, id: &[u8]) -> Result<Option<Row>> {
 /// The item stored under `name`. With `full`, a sensitive item is read
 /// from its sealed secret (needing the sensitive key); without, its
 /// redacted copy is returned unless the key is held.
+/// Deleting or replacing an item whose old key may still work would lose
+/// what may be the only copy of it.
+fn check_no_unfinished_rotation(conn: &Connection, keys: &Keys, name: &str) -> Result<()> {
+    match read_stored(conn, keys, None, name, false)? {
+        Some(Stored::Structured(item)) if item.rotation() == Rotation::Unfinished => {
+            Err(Error::UnfinishedRotation(name.to_owned()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The secrets whose confirmed old key is due to be deleted, without it.
+fn due_old_keys(conn: &Connection, keys: &Keys, now: u64) -> Result<Vec<(String, Item)>> {
+    let mut stmt = conn.prepare("SELECT id, blob FROM items")?;
+    let mut rows = stmt.query([])?;
+    let mut due = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: Vec<u8> = row.get(0)?;
+        let blob: Vec<u8> = row.get(1)?;
+        let payload = crypto::open(&keys.item, &keys.item_aad(&id), &blob)?;
+        if let (name, Stored::Structured(mut item)) = decode_item(&payload)?
+            && item.drop_due_old_key(now)
+        {
+            due.push((name, item));
+        }
+    }
+    Ok(due)
+}
+
 fn read_stored(
     conn: &Connection,
     keys: &Keys,

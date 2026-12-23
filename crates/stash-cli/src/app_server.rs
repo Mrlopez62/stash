@@ -26,12 +26,13 @@ use serde_json::{Value, json};
 use stash_core::generate::{self, Rules};
 use stash_core::name::NameRequest;
 use stash_core::otp::Totp;
-use stash_core::{Edit, Error, FieldKind, Item, KdfParams, NewItem, Vault};
+use stash_core::rotation::Rotation;
+use stash_core::{Change, Edit, Error, FieldKind, Item, KdfParams, Kind, NewItem, Vault};
 use stash_core::{card_scan, import};
 use zeroize::Zeroizing;
 
 use crate::unlock::{Guard, Needs, Open, Password, Policy, Prompt, Refusal, TouchId};
-use crate::{text, touchid};
+use crate::{rotate_cmd, text, touchid};
 
 /// JSON-RPC error codes, so the app can react (e.g. show the lock screen).
 mod code {
@@ -239,18 +240,42 @@ impl<P: Prompt> Server<P> {
         params: &Value,
         reason: &str,
     ) -> std::result::Result<Open<'_, P>, Failure> {
+        self.asking_vault(params, reason, SENSITIVE)
+            .map_err(|why| asking_failure(why, "Cards, bank accounts, and SSH keys need"))
+    }
+
+    /// The unlocked vault for one request that has to be approved, in the
+    /// same ways.
+    fn approved_vault(
+        &mut self,
+        params: &Value,
+        reason: &str,
+    ) -> std::result::Result<Open<'_, P>, Failure> {
+        let needs = Needs {
+            approval: true,
+            sensitive: false,
+        };
+        self.asking_vault(params, reason, needs)
+            .map_err(|why| asking_failure(why, "Replacing, renaming, or deleting a secret needs"))
+    }
+
+    fn asking_vault(
+        &mut self,
+        params: &Value,
+        reason: &str,
+        needs: Needs,
+    ) -> std::result::Result<Open<'_, P>, Option<Refusal>> {
         if !self.guard.is_unlocked() {
-            return Err(Failure::new(code::LOCKED, "stash is locked"));
+            return Err(None);
         }
         let opened = match params.get("password").and_then(Value::as_str) {
             Some(password) => {
                 let password = Zeroizing::new(password.to_owned());
-                self.guard
-                    .open_with_password(password.as_bytes(), SENSITIVE)
+                self.guard.open_with_password(password.as_bytes(), needs)
             }
-            None => self.guard.open(reason, SENSITIVE),
+            None => self.guard.open(reason, needs),
         };
-        opened.map_err(sensitive_failure)
+        opened.map_err(Some)
     }
 
     fn status(&mut self) -> Value {
@@ -412,7 +437,15 @@ impl<P: Prompt> Server<P> {
             let reason = format!("save changes to “{name}” in the stash app");
             self.sensitive_vault(params, &reason)?.edit(&name, &edit)?;
         } else {
-            self.vault()?.edit(&name, &edit)?;
+            let wording = secret_edit_wording(&*self.vault()?, &name, &edit)?;
+            if let Some(wording) = wording {
+                // It changes the key your commands use, or would let the next
+                // edit do so without asking, so an unlock isn't enough.
+                let reason = format!("{wording}, in the stash app");
+                self.approved_vault(params, &reason)?.edit(&name, &edit)?;
+            } else {
+                self.vault()?.edit(&name, &edit)?;
+            }
         }
         Ok(json!({}))
     }
@@ -462,7 +495,20 @@ impl<P: Prompt> Server<P> {
 
     fn delete(&mut self, params: &Value) -> Reply {
         let name = name_param(params, "name")?;
-        self.vault()?.remove(&name)?;
+        // What can't be deleted is refused below, before anyone is asked.
+        let asks = {
+            let vault = self.vault()?;
+            vault.is_current()
+                && vault.kind(&name)? == Kind::Secret
+                && vault.rotation(&name)? != Rotation::Unfinished
+        };
+        if asks {
+            let wording = rotate_cmd::delete_wording(&name);
+            let reason = format!("{wording}, in the stash app");
+            self.approved_vault(params, &reason)?.remove(&name)?;
+        } else {
+            self.vault()?.remove(&name)?;
+        }
         Ok(json!({}))
     }
 
@@ -654,20 +700,64 @@ fn unlock_failure(refusal: Refusal) -> Failure {
     }
 }
 
-/// Why the sensitive key wasn't unlocked. Where Touch ID can't do it, the
-/// app asks for the master password instead.
-fn sensitive_failure(refusal: Refusal) -> Failure {
-    let needs_password = |why: &str| Failure::new(code::NEEDS_PASSWORD, why);
+/// Why a request wasn't approved (`None`: the vault is locked). Where Touch
+/// ID can't do it, the app asks for the master password instead. `what`
+/// starts the sentence that says so: "Cards need".
+fn asking_failure(refusal: Option<Refusal>, what: &str) -> Failure {
     match refusal {
-        Refusal::NotSetUp | Refusal::Unavailable(_) => needs_password(
-            "Cards, bank accounts, and SSH keys need Touch ID or your master password.",
+        None => Failure::new(code::LOCKED, "stash is locked"),
+        Some(Refusal::NotSetUp | Refusal::Unavailable(_)) => Failure::new(
+            code::NEEDS_PASSWORD,
+            format!("{what} Touch ID or your master password."),
         ),
-        Refusal::OutOfDate => needs_password(
+        Some(Refusal::OutOfDate) => Failure::new(
+            code::NEEDS_PASSWORD,
             "Touch ID needs updating for this vault: turn it off and on again, or use your master password.",
         ),
-        other => unlock_failure(other),
+        Some(other) => unlock_failure(other),
     }
 }
+
+/// What approving `edit` says, if `name` is a secret and the edit needs an
+/// approval. An edit that can't be done is an error, before anyone is asked.
+fn secret_edit_wording(
+    vault: &Vault,
+    name: &str,
+    edit: &Edit,
+) -> stash_core::Result<Option<String>> {
+    if !vault.is_current() || vault.kind(name)? != Kind::Secret {
+        return Ok(None);
+    }
+    let value = if vault.replaces_secret(name, edit)? {
+        Some(replace_wording(name, edit, vault.rotation(name)?))
+    } else {
+        None
+    };
+    let login = edit.changes.iter().any(|c| matches!(c, Change::MakeLogin));
+    let new_name = edit.rename.as_deref().filter(|new| *new != name);
+    if let Some(new) = new_name {
+        stash_core::validate_name(new)?;
+        if vault.contains(new)? {
+            return Err(Error::AlreadyExists(new.to_owned()));
+        }
+    }
+    Ok(rotate_cmd::secret_edit_wording(
+        name, value, login, new_name,
+    ))
+}
+
+/// What approving an edit that replaces a secret's value says.
+fn replace_wording(name: &str, edit: &Edit, rotation: Rotation) -> String {
+    for change in &edit.changes {
+        match change {
+            Change::Rotate { .. } => return rotate_cmd::rotate_wording(name, false),
+            Change::UndoRotation => return rotate_cmd::undo_wording(name),
+            _ => {}
+        }
+    }
+    rotate_cmd::edit_wording(name, rotation)
+}
+
 /// One value of an item: a field by label, or `notes`.
 fn reveal_value(vault: &Vault, name: &str, field: &str) -> Reply {
     let (name, field) = (name.to_owned(), field.to_owned());
@@ -943,6 +1033,155 @@ mod tests {
             json!({ "name": "work/github", "edit": { "rename": "other" } }),
         );
         assert_eq!(c, code::ALREADY_EXISTS);
+    }
+
+    #[test]
+    fn replacing_a_secrets_value_asks_and_says_why() {
+        let mut f = Fixture::new();
+        f.ok(
+            "save",
+            json!({ "name": "k", "kind": "secret", "fields": [
+            { "label": "value", "kind": "concealed", "value": "one" }] }),
+        );
+        f.github();
+        let edit =
+            |name: &str, change: Value| json!({ "name": name, "edit": { "changes": [change] } });
+        let main = |value: &str| json!({ "op": "set_main", "value": value });
+        let rotate = |value: &str| json!({ "op": "rotate", "value": value });
+        f.prompt.clear();
+
+        // What doesn't change a secret's value asks nothing.
+        f.ok("edit", edit("github", main("other")));
+        f.ok(
+            "edit",
+            edit(
+                "k",
+                json!({ "op": "set", "label": "team", "value": "core" }),
+            ),
+        );
+        assert!(f.prompt.reasons().is_empty());
+
+        f.ok("edit", edit("k", main("two")));
+        f.ok("edit", edit("k", rotate("three")));
+        f.ok("edit", edit("k", main("four")));
+        // Refused before anyone is asked.
+        assert!(
+            f.err("edit", edit("k", rotate("five")))
+                .1
+                .contains("unfinished rotation")
+        );
+        assert!(
+            f.err("delete", json!({ "name": "k" }))
+                .1
+                .contains("unfinished rotation")
+        );
+        f.ok("edit", edit("k", json!({ "op": "undo_rotation" })));
+        assert_eq!(
+            f.prompt.reasons(),
+            [
+                "edit k, replacing its main value without keeping the old one, in the stash app",
+                "replace the key your commands get from k, and keep the old one, in the stash app",
+                "edit k, correcting its new key and still keeping the old one, in the stash app",
+                "put the old key back in k, which is still unsafe if it leaked, in the stash app",
+            ]
+        );
+        let value = json!({ "name": "k", "field": "value" });
+        assert_eq!(f.ok("reveal", value.clone())["value"], "two");
+
+        // Declining changes nothing, and the master password works too.
+        f.prompt.decline(true);
+        assert_eq!(f.err("edit", edit("k", main("no"))).0, code::CANCELLED);
+        assert_eq!(f.ok("reveal", value.clone())["value"], "two");
+        let mut typed = edit("k", main("typed"));
+        typed["password"] = json!("wrong");
+        assert_eq!(f.err("edit", typed.clone()).0, code::WRONG_PASSWORD);
+        typed["password"] = json!("correct horse");
+        f.ok("edit", typed);
+        assert_eq!(f.ok("reveal", value)["value"], "typed");
+    }
+
+    #[test]
+    fn renaming_a_secret_or_making_it_a_login_asks() {
+        let mut f = Fixture::new();
+        f.ok(
+            "save",
+            json!({ "name": "k", "kind": "secret", "fields": [
+            { "label": "value", "kind": "concealed", "value": "one" }] }),
+        );
+        f.github();
+        let edit = |name: &str, edit: Value| json!({ "name": name, "edit": edit });
+        let login = json!({ "op": "make_login" });
+        f.prompt.clear();
+
+        // Nothing to ask: a login, the same name, or what can't be done.
+        f.ok("edit", edit("github", json!({ "rename": "work/github" })));
+        f.ok("edit", edit("k", json!({ "rename": "k", "notes": "hi" })));
+        f.err("edit", edit("k", json!({ "rename": "work/github" })));
+        f.err("edit", edit("k", json!({ "rename": "" })));
+        assert!(f.prompt.reasons().is_empty());
+
+        f.prompt.decline(true);
+        let (c, _) = f.err("edit", edit("k", json!({ "rename": "k2" })));
+        assert_eq!(c, code::CANCELLED);
+        f.ok("item", json!({ "name": "k" }));
+        f.prompt.decline(false);
+        f.prompt.clear();
+
+        f.ok("edit", edit("k", json!({ "rename": "k2" })));
+        f.ok(
+            "edit",
+            edit(
+                "k2",
+                json!({ "rename": "k3", "changes": [
+            { "op": "set_main", "value": "two" }] }),
+            ),
+        );
+        f.ok("edit", edit("k3", json!({ "changes": [login] })));
+        // It's a login now, like any other.
+        f.ok("edit", edit("k3", json!({ "rename": "k4" })));
+        assert_eq!(
+            f.prompt.reasons(),
+            [
+                "rename k to k2, freeing the old name for another key, in the stash app",
+                "edit k2, replacing its main value without keeping the old one, and rename it to k3, freeing the old name for another key, in the stash app",
+                "turn k3 into a login, whose password can then change without asking, in the stash app",
+            ]
+        );
+    }
+
+    #[test]
+    fn deleting_a_secret_asks_but_other_items_dont() {
+        let mut f = Fixture::new();
+        for name in ["k", "k2"] {
+            f.ok(
+                "save",
+                json!({ "name": name, "kind": "secret", "fields": [
+                { "label": "value", "kind": "concealed", "value": "one" }] }),
+            );
+        }
+        f.github();
+        f.prompt.clear();
+
+        f.ok("delete", json!({ "name": "github" }));
+        f.err("delete", json!({ "name": "nope" }));
+        assert!(f.prompt.reasons().is_empty());
+
+        f.prompt.decline(true);
+        assert_eq!(f.err("delete", json!({ "name": "k" })).0, code::CANCELLED);
+        f.ok("item", json!({ "name": "k" }));
+        f.ok(
+            "delete",
+            json!({ "name": "k2", "password": "correct horse" }),
+        );
+        f.err("item", json!({ "name": "k2" }));
+
+        f.prompt.decline(false);
+        f.prompt.clear();
+        f.ok("delete", json!({ "name": "k" }));
+        assert_eq!(
+            f.prompt.reasons(),
+            ["delete k, which can't be undone, in the stash app"]
+        );
     }
 
     #[test]

@@ -64,6 +64,13 @@ fn views() -> Value {
         json!({"kind": "note", "fields": [], "notes": "the password is on the router"}),
     );
     v.add("api/token", b"tok_live_123", false).unwrap();
+    v.add("api/rotated", b"old_live_123", false).unwrap();
+    let rotate = json!({"changes": [
+        {"op": "set", "label": "key page", "value": "https://example.com/keys"},
+        {"op": "rotate", "value": "new_live_123"},
+    ]});
+    v.edit("api/rotated", &serde_json::from_value(rotate).unwrap())
+        .unwrap();
     v.add("api/blob", &[0xff, 0xfe, 0x00], false).unwrap();
     let key = include_str!("data/ed25519");
     let pair = KeyPair::from_openssh(key, None).unwrap();
@@ -88,9 +95,14 @@ fn views() -> Value {
 fn pin_times(value: &mut Value) {
     match value {
         Value::Object(map) => {
+            if map.get("label") == Some(&json!("replaced on")) {
+                map.insert("value".into(), json!("2023-11-14"));
+            }
             for (key, v) in map.iter_mut() {
                 if matches!(key.as_str(), "created" | "updated") && v.as_u64() != Some(0) {
                     *v = json!(1_700_000_000);
+                } else if key == "unfinished_rotation" && v.is_string() {
+                    *v = json!("2023-11-14");
                 } else {
                     pin_times(v);
                 }
@@ -118,6 +130,8 @@ fn the_apps_get_what_the_fixture_says() {
         "backup codes",
         "the password is on the router",
         "tok_live_123",
+        "old_live_123",
+        "new_live_123",
     ] {
         assert!(!text.contains(secret), "{secret}");
     }

@@ -138,6 +138,20 @@ After an unlock, `stash` starts `stash agent` in the background. The agent keeps
 | A program running as you editing an approved file's plain values | ❌ | Approvals cover which secrets go to which variables, not the rest of the file or the command. `NODE_OPTIONS` or a changed script can still misuse secrets given to a command you run. Read a repository before running it. |
 | `STASH_PASSWORD` | — | With the master password in the environment, files aren't asked about: whoever set it can unlock everything anyway. |
 
+## Replacing keys (`stash rotate`)
+
+`stash rotate` swaps a secret's value for a new key you made at its provider, and keeps the old key until you confirm it's revoked. See the [design](design/rotation.md).
+
+- **Revoking is up to you.** stash never contacts a provider and can't check, so a rotation stays unfinished until you say the old key is revoked. Until then the old key may still work for whoever has it.
+- **The old key stays in the vault,** encrypted like any other value and hidden until revealed. It's kept with no time limit while the rotation is unfinished, and for 3 days after you confirm. The next command or unlock then deletes it. The 3 days follow the Mac's clock. Backups and older copies of the vault file still hold it.
+- **Replacing a secret's value needs a fresh approval,** through `stash rotate`, `stash edit`, `stash add --force`, or the Mac app, so nothing can use an unlocked session to swap a key in place. The prompt names the item, says whether the old key is kept, and says when the new one came from another program. It can't show the new value.
+- **Deleting a secret needs one too,** with `stash rm` or in the Mac app, so nothing can delete a secret and add another under its name. While a rotation is unfinished, deleting is refused.
+- **So does turning a secret into a login, or renaming one,** since either would let its key be replaced afterwards without asking.
+- **Not covered: logins.** Changing a login's password, or deleting a login, needs only a session, even if a command uses it through a `stash://` reference. Keep keys that commands use as secrets.
+- **Confirming needs only an unlock.** A program that reaches a session could confirm falsely, which starts the 3 days.
+- **An AI agent that pipes in a new key** keeps it out of its conversation, but wrote the command that made it. It could save a copy, or supply a key it knows. Read the command before approving.
+- **A `key page` must be an `https` address,** and `stash rotate` prints it without opening it. If someone else wrote the item, check the address first.
+
 ## Clipboard copy (`--copy`)
 
 - **No secrets in arguments:** the value reaches `pbcopy` (or `wl-copy` / `xclip`) through a pipe, never as an argument.

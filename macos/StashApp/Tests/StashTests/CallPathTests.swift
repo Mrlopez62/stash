@@ -56,7 +56,7 @@ final class ScriptedBackend: VaultBackend {
     func suggestName(_ request: NameRequest) async throws -> String { try answer("suggest_name"); return "x" }
     func save(_ request: SaveRequest, password: String?) async throws { try answer("save", password: password) }
     func edit(_ request: EditRequest, password: String?) async throws { try answer("edit", password: password) }
-    func delete(_ name: String) async throws { try answer("delete") }
+    func delete(_ name: String, password: String?) async throws { try answer("delete", password: password) }
     func generate(length: Int, symbols: Bool) async throws -> String { try answer("generate"); return "pw" }
     func scanCard(lines: [String]) async throws -> ScannedCard { try answer("scan_card"); return ScannedCard() }
     func enableTouchID(password: String) async throws { try answer("enable_touch_id") }
@@ -128,6 +128,17 @@ struct CallPathTests {
         #expect(model.detail == nil && model.selection == nil)
         #expect(model.editor == nil && model.importFile == nil)
         #expect(model.error == nil)
+    }
+
+    @Test func deletingAsksForThePasswordWhereTouchIDCant() async {
+        let model = await opened()
+        backend.script["delete"] = [ScriptedBackend.needsPassword]
+        async let deleted: Void = model.delete("cards/visa")
+        #expect(await prompt()?.purpose == "Delete cards/visa")
+        model.answerPassword("pw")
+        await deleted
+        #expect(backend.sent.filter { $0.hasPrefix("delete") } == ["delete", "delete(pw)"])
+        #expect(model.detail == nil && model.selection == nil)
     }
 
     @Test func quickAccessFollowsTheSameLockPolicy() async {

@@ -48,7 +48,7 @@ protocol VaultBackend: AnyObject {
     func save(_ request: SaveRequest, password: String?) async throws
     /// Change an existing one.
     func edit(_ request: EditRequest, password: String?) async throws
-    func delete(_ name: String) async throws
+    func delete(_ name: String, password: String?) async throws
     func generate(length: Int, symbols: Bool) async throws -> String
     /// The card details the core finds in one picture's text, line by line.
     /// Needs no unlock; the backend remembers nothing.
@@ -220,7 +220,9 @@ final class RPCBackend: VaultBackend, @unchecked Sendable {
     func importItems(path: String, indices: [Int], names: [String], password: String?) async throws -> ImportResult {
         try await call("import", approved(["path": path, "indices": indices, "names": names], password), as: ImportResult.self)
     }
-    func delete(_ name: String) async throws { _ = try await call("delete", ["name": name]) }
+    func delete(_ name: String, password: String?) async throws {
+        _ = try await call("delete", approved(["name": name], password))
+    }
     func generate(length: Int, symbols: Bool) async throws -> String {
         struct Wrapper: Decodable { let password: String }
         return try await call("generate", ["length": length, "symbols": symbols], as: Wrapper.self).password

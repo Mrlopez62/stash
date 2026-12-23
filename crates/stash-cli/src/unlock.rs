@@ -279,6 +279,7 @@ impl<P: Prompt> Guard<P> {
     /// Take a vault the user just made with a password they typed.
     pub fn adopt(&mut self, mut vault: Vault) {
         vault.lock_sensitive();
+        delete_due_old_keys(&mut vault);
         self.audit_log.pin(&vault);
         self.unlocked = Some((vault, Instant::now()));
     }
@@ -308,7 +309,7 @@ impl<P: Prompt> Guard<P> {
     /// request it was for. The sensitive key, if the unlock brought it,
     /// stays until the request's [`Open`] goes away.
     fn unlock(&mut self, reason: &str) -> Result<bool, Refusal> {
-        let (vault, approved) = match &self.policy.password {
+        let (mut vault, approved) = match &self.policy.password {
             Password::Unlocks(password) | Password::Approves(password) => {
                 let vault = Vault::open(&self.path, password.as_bytes())?;
                 crate::key_change::opened(&self.path, &vault);
@@ -320,6 +321,7 @@ impl<P: Prompt> Guard<P> {
                 (touch_id_unlock(&mut self.prompt, &self.path, reason)?, true)
             }
         };
+        delete_due_old_keys(&mut vault);
         self.audit_log.pin(&vault);
         self.unlocked = Some((vault, Instant::now()));
         Ok(approved)
@@ -339,6 +341,11 @@ impl<P: Prompt> Guard<P> {
     fn vault_mut(&mut self) -> &mut Vault {
         &mut self.unlocked.as_mut().expect("an Open keeps it unlocked").0
     }
+}
+
+/// Tidying up at an unlock: if it can't be written now, the next one tries.
+fn delete_due_old_keys(vault: &mut Vault) {
+    let _ = vault.delete_due_old_keys(stash_core::unix_now());
 }
 
 /// Unlock the vault at `path` on a prompt saying `reason`, with its
@@ -617,6 +624,28 @@ mod tests {
             idle: Duration::from_secs(60),
             pause_after_decline: pause,
             password: Password::None,
+        }
+    }
+
+    #[test]
+    fn an_unlock_deletes_an_old_key_that_is_due() {
+        use stash_core::FieldKind;
+        for typed in [false, true] {
+            let (_dir, mut g, _) = guard(touch_id(false));
+            // Its old key was confirmed revoked long ago.
+            let mut item = Item::secret("new");
+            item.set("value before rotation", FieldKind::Concealed, "old");
+            item.set("old key revoked", FieldKind::Text, "2020-01-01T00:00:00Z");
+            let mut vault = Vault::open(g.path(), b"password").unwrap();
+            vault.put("rotated", &item, false).unwrap();
+            let open = if typed {
+                g.open_with_password(b"password", Needs::default())
+            } else {
+                g.open("unlock", Needs::default())
+            };
+            let Ok(open) = open else { panic!("refused") };
+            let found = open.item("rotated").unwrap();
+            assert_eq!(found, Item::secret("new"));
         }
     }
 

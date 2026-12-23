@@ -16,6 +16,7 @@ mod mask;
 mod mcp;
 mod native_host;
 mod procinfo;
+mod rotate_cmd;
 mod run;
 mod ssh_agent;
 mod ssh_cmd;
@@ -34,7 +35,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use stash_core::reference;
-use stash_core::{KdfParams, Vault};
+use stash_core::rotation::Rotation;
+use stash_core::{KdfParams, Kind, Vault};
 use zeroize::Zeroizing;
 
 use crate::approval::{Request, SESSIONS_WITH_AGENTS, Terminal, Tty};
@@ -85,6 +87,11 @@ enum Command {
         payment: items::PaymentArgs,
     },
     /// Change an item's fields
+    ///
+    /// Replacing a secret's value needs a fresh Touch ID or your master
+    /// password, and doesn't keep the old value: for a leaked key, use
+    /// `stash rotate`. So does giving a secret a username, website, or 2FA,
+    /// which makes it a login.
     #[command(
         after_help = "Examples:\n  stash edit github --generate               # new random password\n  stash edit github --otp                    # add or replace 2FA\n  stash edit github --set recovery-email=me@example.com --unset website"
     )]
@@ -93,6 +100,19 @@ enum Command {
         name: String,
         #[command(flatten)]
         args: items::EditArgs,
+    },
+    /// Replace a leaked API key or token, keeping the old one until it's revoked
+    ///
+    /// You make the new key and revoke the old one at the provider. stash
+    /// swaps the value, shows where the key was used, and keeps the old key
+    /// until 3 days after you confirm it's revoked. Needs a fresh Touch ID or
+    /// your master password, since it changes the key your commands use.
+    #[command(
+        after_help = "Examples:\n  stash rotate github/token              # replace it, step by step\n  stash rotate github/token --revoked    # the old key is revoked: finish\n  stash rotate github/token --undo       # the new key doesn't work: put the old one back\n  stash rotate                           # list unfinished rotations\n  make-key | stash rotate github/token   # take the new key from another program"
+    )]
+    Rotate {
+        #[command(flatten)]
+        args: rotate_cmd::RotateArgs,
     },
     /// Show an item's fields (hidden values stay hidden unless --reveal)
     Show {
@@ -141,7 +161,10 @@ enum Command {
         #[arg(long, short)]
         long: bool,
     },
-    /// Delete a secret
+    /// Delete an item
+    ///
+    /// This can't be undone. Deleting a secret needs a fresh Touch ID or your
+    /// master password, even in an unlocked session.
     #[command(alias = "remove")]
     Rm {
         /// Secret name, e.g. `github/token`
@@ -480,7 +503,23 @@ fn run(cli: Cli) -> Result<ExitCode> {
             payment,
         } => {
             stash_core::validate_name(&name)?;
-            let request = Request::new(format!("add {name}")).sensitive(card || bank);
+            // Replacing a secret changes the key your commands use.
+            let wording = rotate_cmd::overwrite_wording(&name);
+            let purpose = if force {
+                wording.clone()
+            } else {
+                format!("add {name}")
+            };
+            let request = Request::new(purpose).sensitive(card || bank).look(|vault| {
+                if !force || !vault.contains(&name)? {
+                    return Ok(None);
+                }
+                if vault.rotation(&name)? == Rotation::Unfinished {
+                    return Err(stash_core::Error::UnfinishedRotation(name.clone()).into());
+                }
+                let secret = vault.kind(&name)? == Kind::Secret;
+                Ok(secret.then(|| wording.clone()))
+            });
             let mut vault = approval::open(&path, &request)?;
             if login {
                 items::add_login(&mut vault, &name, &fields, force)?;
@@ -508,10 +547,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::Edit { name, args } => {
             stash_core::validate_name(&name)?;
-            let request = Request::new(format!("edit {name}")).items([name.as_str()]);
+            let purpose =
+                rotate_cmd::edit_purpose(&name, args.changes_password(), args.touches_login());
+            let request = Request::new(purpose).items([name.as_str()]).look(|vault| {
+                let login = args.makes_login(vault, &name)?;
+                let value = if args.replaces_secret(vault, &name)? {
+                    Some(rotate_cmd::edit_wording(&name, vault.rotation(&name)?))
+                } else {
+                    None
+                };
+                Ok(rotate_cmd::secret_edit_wording(&name, value, login, None))
+            });
             let mut vault = approval::open(&path, &request)?;
             items::edit(&mut vault, &name, &args)?;
         }
+        Command::Rotate { args } => rotate_cmd::rotate(&args, &path)?,
         Command::Show { name, reveal } => {
             let r = reference::parse_arg(&name)?;
             // Without --reveal it shows no hidden values.
@@ -565,7 +615,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
         Command::Rm { name } => {
-            let mut vault = approval::open(&path, &Request::new(format!("remove {name}")))?;
+            let wording = rotate_cmd::delete_wording(&name);
+            let request = Request::new(wording.clone()).look(|vault| {
+                if !vault.is_current() {
+                    return Err(vault.upgrade_error().into());
+                }
+                if vault.rotation(&name)? == Rotation::Unfinished {
+                    return Err(stash_core::Error::UnfinishedRotation(name.clone()).into());
+                }
+                // Otherwise deleting it and adding another would replace a
+                // key your commands use without asking.
+                let secret = vault.kind(&name)? == Kind::Secret;
+                Ok(secret.then(|| wording.clone()))
+            });
+            let mut vault = approval::open(&path, &request)?;
             vault.remove(&name)?;
             eprintln!("Removed {name}");
         }

@@ -23,7 +23,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::field::{self, Shown, Value, label_key};
 use crate::otp::Totp;
 pub use crate::summary::{Masked, Summary};
-use crate::{Error, payment, ssh};
+use crate::{Error, payment, rotation, ssh};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -209,6 +209,14 @@ pub const ROUTING_NUMBER: &str = "routing number";
 pub const ACCOUNT_NUMBER: &str = "account number";
 pub const IBAN: &str = "iban";
 pub const SWIFT: &str = "swift";
+/// Where to manage a secret at its provider.
+pub const KEY_PAGE: &str = "key page";
+/// What a rotation keeps (see [`crate::rotation`]): the old key, when it was
+/// replaced, and when its owner said it was revoked. Visible fields replaced
+/// with it are kept as `<label> before rotation`.
+pub const VALUE_BEFORE_ROTATION: &str = "value before rotation";
+pub const REPLACED_ON: &str = "replaced on";
+pub const KEY_REVOKED: &str = "old key revoked";
 pub const PRIVATE_KEY: &str = "private key";
 pub const PUBLIC_KEY: &str = "public key";
 pub const FINGERPRINT: &str = "fingerprint";
@@ -524,7 +532,13 @@ impl Item {
         if let Some(f) = self.fields.iter().find(|f| label_key(&f.label) == wanted) {
             return Some(value_of(f));
         }
-        let by_kind = |pred: fn(&Field) -> bool| self.fields.iter().find(|f| pred(f)).map(value_of);
+        // What a rotation keeps is only ever found by its own label.
+        let by_kind = |pred: fn(&Field) -> bool| {
+            self.fields
+                .iter()
+                .find(|f| pred(f) && !rotation::owns(self.kind, &f.label))
+                .map(value_of)
+        };
         // Other names for standard fields: `#pan`, `#cvc`, `#bic`.
         let alias = field::aliased(self.kind, &wanted).map(|f| f.label);
         if let Some(f) = alias.and_then(|label| self.labeled(label)) {

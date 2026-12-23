@@ -22,7 +22,7 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
-use stash_core::date::Date;
+pub(crate) use stash_core::date::format_utc;
 use stash_core::{AuditPublicKey, Vault, audit_hybrid_seed, crypto};
 
 use crate::filelock;
@@ -290,6 +290,56 @@ pub fn read(log: &Log, secret: &[u8; 32], limit: usize) -> Result<Contents> {
     Ok(contents)
 }
 
+/// One way a secret was used, however many times.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Use {
+    /// The last time.
+    pub time: String,
+    pub client: String,
+    /// The command, or the tool if it ran none.
+    pub what: String,
+    pub cwd: Option<String>,
+}
+
+impl Use {
+    pub fn describe(&self) -> String {
+        let day = self.time.split('T').next().unwrap_or_default();
+        let mut line = format!("{day}  {}  {}", self.client, self.what);
+        if let Some(cwd) = &self.cwd {
+            line.push_str(&format!("  in {cwd}"));
+        }
+        line
+    }
+}
+
+/// The approved uses of the item `name` or its fields, latest first. Only
+/// what the log covers: not what the user ran, nor uses under another name.
+pub fn uses(log: &Log, secret: &[u8; 32], name: &str) -> Result<Vec<Use>> {
+    let mut uses: Vec<Use> = Vec::new();
+    for event in read(log, secret, usize::MAX)?.events.into_iter().rev() {
+        let used = event
+            .secrets
+            .iter()
+            .any(|s| s.split('#').next() == Some(name));
+        if !used || event.outcome != Outcome::Approved.as_str() {
+            continue;
+        }
+        let found = Use {
+            time: event.time,
+            client: event.client,
+            what: event.command.unwrap_or(event.tool),
+            cwd: event.cwd,
+        };
+        if !uses
+            .iter()
+            .any(|u| (&u.client, &u.what, &u.cwd) == (&found.client, &found.what, &found.cwd))
+        {
+            uses.push(found);
+        }
+    }
+    Ok(uses)
+}
+
 fn lines(path: &Path) -> Result<Vec<Line>> {
     let file = match File::open(path) {
         Ok(f) => f,
@@ -373,19 +423,6 @@ pub fn now_rfc3339() -> String {
     format_utc(secs)
 }
 
-/// Seconds since the epoch → `YYYY-MM-DDTHH:MM:SSZ`, to avoid a date-time
-/// dependency.
-pub(crate) fn format_utc(secs: u64) -> String {
-    let Date { year, month, day } = Date::from_days((secs / 86_400) as i64);
-    let rem = secs % 86_400;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rem / 3_600,
-        rem % 3_600 / 60,
-        rem % 60
-    )
-}
-
 /// One line for `stash audit`.
 pub fn describe(e: &Event) -> String {
     let mut line = format!(
@@ -467,6 +504,36 @@ mod tests {
         fn reason(&self) -> String {
             self.1.into()
         }
+    }
+
+    #[test]
+    fn uses_of_a_secret_are_grouped_and_only_the_approved_ones() {
+        let dir = TempDir::new().unwrap();
+        let vault = vault(&dir);
+        let log = path_for(vault.path());
+        let mut denied = event(5, "k");
+        denied.outcome = "denied".into();
+        let mut other_command = event(3, "k#id");
+        other_command.command = Some("build".into());
+        for e in [
+            event(1, "k"),
+            event(86_400, "k"),
+            other_command,
+            denied,
+            event(6, "k2"),
+        ] {
+            record(&log, &e).unwrap();
+        }
+        let secret = vault.audit_secret().unwrap();
+        let found: Vec<String> = uses(&log, &secret, "k")
+            .unwrap()
+            .iter()
+            .map(Use::describe)
+            .collect();
+        assert_eq!(
+            found,
+            ["1970-01-01  test  build", "1970-01-02  test  deploy"]
+        );
     }
 
     #[test]

@@ -356,7 +356,9 @@ final class AppModel: ObservableObject {
     }
 
     func delete(_ name: String) async {
-        guard await call(do: { b, _ in try await b.delete(name) }) != nil else { return }
+        guard await call(.window, "Delete \(name)", do: { b, password in
+            try await b.delete(name, password: password)
+        }) != nil else { return }
         selection = nil
         detail = nil
         await reload()
@@ -633,7 +635,7 @@ final class MockBackend: VaultBackend {
         items[i].name = request.newName
         items[i].updated = Int(Date().timeIntervalSince1970)
     }
-    func delete(_ name: String) async throws {}
+    func delete(_ name: String, password: String?) async throws {}
     func generate(length: Int, symbols: Bool) async throws -> String { "q7#Vd!xP2m@Kz9&Lw4$Rt8" }
     func scanCard(lines: [String]) async throws -> ScannedCard {
         // Sample data only: the real reading is the core's.
