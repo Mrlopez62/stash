@@ -20,7 +20,7 @@
 //!   fresh unlock brings it, a session never does.
 //!
 //! Whatever the unlock didn't cover is asked for on one prompt, and
-//! declining that one stops the command.
+//! declining that one always stops the command.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -51,7 +51,10 @@ pub struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
-    /// `purpose` names the request on its prompts: "get github/token".
+    /// `purpose` names the request on its prompts: "get github/token". It
+    /// has to name everything that needs approving, files and secrets too:
+    /// the unlock's prompt, and one that also takes the sensitive key,
+    /// approve all of it by showing only this.
     pub fn new(purpose: impl Into<String>) -> Self {
         Self {
             purpose: purpose.into(),
@@ -77,15 +80,16 @@ impl<'a> Request<'a> {
     }
 
     /// The files that chose its secrets. Any that are new or changed are
-    /// approved first, on a prompt saying what they're for (`action`), and
-    /// remembered.
+    /// approved first, and remembered. If that's all a prompt is for, it
+    /// says what they're for (`action`) and lists them.
     pub fn files(mut self, files: &'a [trust::Request], action: impl Into<String>) -> Self {
         self.files = Some((files, action.into()));
         self
     }
 
-    /// A session isn't enough: it's approved on a prompt saying `wording`,
-    /// unless the unlock already approved it.
+    /// A session isn't enough: unless the unlock approved it, it's approved
+    /// on a prompt of its own. If that's all the prompt is for, it says
+    /// `wording`.
     pub fn fresh(mut self, wording: impl Into<String>) -> Self {
         self.fresh = Some(wording.into());
         self
@@ -253,7 +257,7 @@ impl<P: Prompt> Approver<P> {
     fn open(&mut self, request: &Request) -> Result<Vault> {
         match self.open_partly(request)? {
             (vault, None) => Ok(vault),
-            (_, Some(refused)) => Err(refused),
+            (_, Some(why)) => Err(why),
         }
     }
 
@@ -282,28 +286,25 @@ impl<P: Prompt> Approver<P> {
             && !vault.has_sensitive()
             && (request.sensitive || needs_sensitive(&vault, request.items.iter().copied())?);
 
-        const KIND: &str = "a card, bank account, or SSH key";
-        let refused = match (approval, sensitive) {
+        const SENSITIVE_ITEM: &str = "a card, bank account, or SSH key";
+        let no_sensitive = match (approval, sensitive) {
             (None, false) => None,
             // Nothing to approve but the key itself.
             (None, true) => {
-                let reason = format!("use {KIND} for “{purpose}”");
-                let typed = format!("“{purpose}” uses {KIND}");
-                match self.approve(&mut vault, &reason, &typed, true) {
-                    Ok(refused) => refused,
-                    Err(e) => Some(e),
-                }
+                let reason = format!("use {SENSITIVE_ITEM} for “{purpose}”");
+                let typed = format!("“{purpose}” uses {SENSITIVE_ITEM}");
+                self.approve(&mut vault, &reason, &typed, true, true)?
             }
             (Some(wording), sensitive) => {
                 // One prompt for both. Like the unlock's, the purpose names
                 // everything that's approved. The key comes first, so that's
                 // never the part a long prompt leaves out.
                 let wording = if sensitive {
-                    format!("use {KIND} to {purpose}")
+                    format!("use {SENSITIVE_ITEM} to {purpose}")
                 } else {
                     wording
                 };
-                let answer = self.approve(&mut vault, &wording, &wording, sensitive);
+                let answer = self.approve(&mut vault, &wording, &wording, false, sensitive);
                 if new_files.is_empty() {
                     answer?
                 } else {
@@ -314,7 +315,7 @@ impl<P: Prompt> Approver<P> {
         for file in new_files {
             trust::remember(&vault, file)?;
         }
-        Ok((vault, refused))
+        Ok((vault, no_sensitive))
     }
 
     /// The vault, and whether the unlock counts as approving `purpose`: a
@@ -395,13 +396,14 @@ impl<P: Prompt> Approver<P> {
     /// password is typed instead. Declining the prompt is an error.
     ///
     /// With `sensitive`, it also unlocks the sensitive key for this command.
-    /// If the request was approved but that key couldn't be unlocked, this
-    /// returns why.
+    /// If that couldn't be done, but the request was approved, by this prompt
+    /// or before it (`approved`), this returns why.
     fn approve(
         &mut self,
         vault: &mut Vault,
         reason: &str,
         typed: &str,
+        approved: bool,
         sensitive: bool,
     ) -> Result<Option<anyhow::Error>> {
         let (shown, _) = self.dialog(&requested(reason));
@@ -412,7 +414,7 @@ impl<P: Prompt> Approver<P> {
                 Err(why) => (true, why),
             },
             Err(Refusal::Declined) => bail!("Touch ID was cancelled"),
-            Err(why) => (false, why),
+            Err(why) => (approved, why),
         };
         // Say why the password is needed, unless Touch ID simply isn't set up.
         if why != Refusal::NotSetUp {
@@ -702,6 +704,18 @@ mod tests {
         *f.terminal.password.borrow_mut() = Some("password".into());
         let (vault, refused) = f.approver.open_partly(&request).unwrap();
         assert!(vault.has_sensitive() && refused.is_none());
+
+        // It's the same when the unlock is what approved the request.
+        let session = f.approver.session.take();
+        *f.terminal.password.borrow_mut() = None;
+        let (vault, no_sensitive) = f.approver.open_partly(&request).unwrap();
+        assert!(!vault.has_sensitive() && no_sensitive.is_some());
+        // But declining the prompt for the key leaves nothing.
+        f.prompt.decline_after(1);
+        let declined = f.approver.open_partly(&request).err().unwrap();
+        assert_eq!(declined.to_string(), "Touch ID was cancelled");
+        f.prompt.decline_after(usize::MAX / 2);
+        f.approver.session = session;
 
         // Without an approval there's nothing: declined, or keys that aren't
         // this vault's and no password.

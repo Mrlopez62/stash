@@ -365,24 +365,9 @@ pub fn touch_id_unlock(
 }
 
 /// A fresh approval of `reason` for an open vault: a prompt whose keys
-/// must be this vault's. With `sensitive`, it also unlocks the sensitive
-/// key.
-fn approve(
-    prompt: &mut impl Prompt,
-    vault: &mut Vault,
-    reason: &str,
-    sensitive: bool,
-) -> Result<(), Refusal> {
-    let keys = approval_keys(prompt, vault, reason)?;
-    if sensitive {
-        take_sensitive(vault, &keys)?;
-    }
-    Ok(())
-}
-
-/// A fresh approval of `reason`, and the keys it brought, for
-/// [`take_sensitive`]. For one-off commands, which can use an approval even
-/// if it brings no sensitive key; a long-running process uses [`Open`].
+/// must be this vault's. It returns them, for [`take_sensitive`] if the
+/// request needs that too. For one-off commands; a long-running process
+/// uses [`Open`].
 pub fn approval_keys(
     prompt: &mut impl Prompt,
     vault: &Vault,
@@ -464,7 +449,8 @@ impl<P: Prompt> Open<'_, P> {
             if sensitive {
                 let guard = &mut *self.guard;
                 let (vault, _) = guard.unlocked.as_mut().expect("an Open keeps it unlocked");
-                approve(&mut guard.prompt, vault, &self.reason, true)?;
+                let keys = approval_keys(&mut guard.prompt, vault, &self.reason)?;
+                take_sensitive(vault, &keys)?;
             } else {
                 self.guard.prompt.confirm(&self.reason)?;
             }
@@ -853,15 +839,16 @@ mod tests {
         assert!(vault.has_sensitive(), "the unlock's own prompt brings it");
         vault.lock_sensitive();
 
-        approve(&mut prompt, &mut vault, "confirm", false).unwrap();
+        approval_keys(&mut prompt, &vault, "confirm").unwrap();
         assert!(!vault.has_sensitive());
-        approve(&mut prompt, &mut vault, "pay", true).unwrap();
+        let keys = approval_keys(&mut prompt, &vault, "pay").unwrap();
+        take_sensitive(&mut vault, &keys).unwrap();
         assert!(vault.has_sensitive());
 
         prompt.stale(true);
         assert_eq!(
-            approve(&mut prompt, &mut vault, "stale", false),
-            Err(Refusal::OutOfDate)
+            approval_keys(&mut prompt, &vault, "stale").err(),
+            Some(Refusal::OutOfDate)
         );
         assert_eq!(
             touch_id_unlock(&mut prompt, &path, "stale").err(),
@@ -870,8 +857,8 @@ mod tests {
         prompt.stale(false);
         prompt.decline(true);
         assert_eq!(
-            approve(&mut prompt, &mut vault, "no", true),
-            Err(Refusal::Declined)
+            approval_keys(&mut prompt, &vault, "no").err(),
+            Some(Refusal::Declined)
         );
         assert_eq!(
             prompt.reasons(),

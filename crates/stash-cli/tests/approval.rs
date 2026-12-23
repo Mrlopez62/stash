@@ -370,6 +370,30 @@ fn declining_an_approval_stops_the_command() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "cards/visa\ntoken\n");
 }
 
+/// The unlock approves the import, but Touch ID data from before the second
+/// key can't unlock the cards. Declining the prompt for them still stops it.
+#[test]
+fn declining_the_cards_after_an_unlock_imports_nothing() {
+    let f = Fixture::new();
+    f.file("main-only", "");
+    f.approve_only(1);
+    let (shown, out) = f.run("0", &["import", "cards.json"], "");
+    assert_eq!(
+        shown,
+        [
+            "unlock your vault for “import 1 card, 1 login from cards.json”",
+            "use a card, bank account, or SSH key for “import 1 card, 1 login from cards.json”",
+        ]
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && stderr.contains("Touch ID was cancelled")
+            && !stderr.contains("Imported"),
+        "{stderr}"
+    );
+}
+
 /// Touch ID data from before the second key approves the import, but can't
 /// unlock the cards, and there's no terminal to type the password in.
 #[test]
