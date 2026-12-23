@@ -21,7 +21,7 @@ use crate::approval::{self, Request};
 use crate::{audit, items, read_input, stdin_is_terminal, text};
 
 /// How many uses to show before the rest are only counted.
-const USES_SHOWN: usize = 10;
+pub const USES_SHOWN: usize = 10;
 
 #[derive(Args, Debug)]
 pub struct RotateArgs {

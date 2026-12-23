@@ -150,7 +150,7 @@ After an unlock, `stash` starts `stash agent` in the background. The agent keeps
 - **Not covered: logins.** Changing a login's password, or deleting a login, needs only a session, even if a command uses it through a `stash://` reference. Keep keys that commands use as secrets.
 - **Confirming needs only an unlock.** A program that reaches a session could confirm falsely, which starts the 3 days.
 - **An AI agent that pipes in a new key** keeps it out of its conversation, but wrote the command that made it. It could save a copy, or supply a key it knows. Read the command before approving.
-- **A `key page` must be an `https` address,** and `stash rotate` prints it without opening it. If someone else wrote the item, check the address first.
+- **A `key page` must be an `https` address,** and `stash rotate` prints it without opening it. The Mac app opens it only when you click, and shows the whole address beside the button. If someone else wrote the item, check the address first.
 
 ## Clipboard copy (`--copy`)
 

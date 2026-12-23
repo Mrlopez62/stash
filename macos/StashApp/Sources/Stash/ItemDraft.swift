@@ -227,7 +227,7 @@ struct ItemDraft {
     }
 
     init(editing detail: ItemDetail) {
-        self.init(editing: detail.name, kind: detail.kind, fields: detail.fields,
+        self.init(editing: detail.name, kind: detail.kind, fields: detail.editableFields,
                   hasNotes: detail.hasNotes, cardBrand: detail.card?.brand)
     }
 

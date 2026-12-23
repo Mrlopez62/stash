@@ -1,6 +1,6 @@
 # Feature: guided rotation for API keys and tokens
 
-**Status:** phase 1 (the core and CLI) is built. The Mac app's part is next, and the two are released together.
+**Status:** built, in the core, the CLI, and the Mac app.
 
 ## Goal
 
@@ -58,9 +58,10 @@ When it is, run: stash rotate aws/key --revoked
 
 ## In the Mac app
 
-- **Replace Key…** in a secret's `…` menu opens a sheet with the same steps: revoke first if it leaked, a button for the key page, the known uses, and fields for the new value and visible fields.
-- **An unfinished rotation shows** as a mark on the item's row and a banner in the inspector: *"Old key not confirmed revoked. Replaced 22 December 2026."* Its buttons are **It's Revoked**, **Put Old Key Back**, and **Open Key Page**.
+- **Replace Key…** in a secret's `…` menu opens a sheet with the same steps: revoke first if it leaked, a button for the key page, the known uses, and fields for the new value and visible fields. Then it says what still has the old key, and asks whether that's revoked.
+- **An unfinished rotation shows** as a mark on the item's row and a banner in the inspector: *"Old key not confirmed revoked. Replaced 22 December 2026."* It holds the old key, hidden, and the buttons **It's Revoked**, **Put Old Key Back**, and **Open Key Page**. The first two say what they do before doing it. Replace Key and Delete are off until it's finished.
 - **After you confirm,** the inspector shows the old key, hidden, with the date it will be deleted.
+- **The core decides** which fields to ask about and which a rotation keeps, and sends both with the item.
 
 The iPhone app doesn't change, since secrets never go to the phone.
 

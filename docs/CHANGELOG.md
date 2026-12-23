@@ -6,7 +6,8 @@ All notable changes to stash. The format follows [Keep a Changelog](https://keep
 
 ### Added
 - **`stash rotate` replaces a leaked API key or token** and keeps track of the old one. It tells you to revoke a leaked key first, shows where the audit log saw it used, takes the new key, and keeps the old one until you confirm it's revoked at the provider (`--revoked`), then deletes it 3 days later. `--undo` puts the old key back if the new one doesn't work, and `stash rotate` alone lists unfinished rotations. It replaces a key pair's ID along with its secret, and can take the new key from another program, with `--json` for a pair. While a rotation is unfinished, the item can't be deleted or overwritten.
-- **A `key page` for secrets:** the https address where you manage a key, which `stash rotate` shows.
+- **Replace Key in the Mac app,** in a secret's `…` menu, does the same step by step. A secret whose old key isn't confirmed revoked is marked in the list, and its details show the old key with buttons to finish or undo.
+- **A `key page` for secrets:** the https address where you manage a key, which `stash rotate` shows and the Mac app can open.
 
 ### Changed
 - **Replacing a secret's value takes Touch ID (or your master password), even in an unlocked session.** `stash edit --password`, `stash edit --generate`, `stash add --force`, and the Mac app's editor now ask once before changing a key your commands use, and say that the old value isn't kept. Logins and scripts using `STASH_PASSWORD` work as before.

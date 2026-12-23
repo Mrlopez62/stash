@@ -7,11 +7,27 @@ enum EditChange: Equatable {
     case set(label: String, kind: FieldKind, value: String)
     /// Remove a field (one that's already gone is fine).
     case remove(label: String)
+    /// Replace a secret's key, keeping the old one, along with any visible
+    /// fields that belong to it.
+    case rotate(value: String, fields: [NewValue])
+    /// The user says the old key is revoked.
+    case confirmRevoked
+    /// Put the old key back, discarding the new one.
+    case undoRotation
+
+    struct NewValue: Equatable {
+        var label: String
+        var value: String
+    }
 
     var params: [String: Any] {
         switch self {
         case let .set(label, kind, value): ["op": "set", "label": label, "kind": kind.rawValue, "value": value]
         case let .remove(label): ["op": "remove", "label": label]
+        case let .rotate(value, fields):
+            ["op": "rotate", "value": value, "fields": fields.map { ["label": $0.label, "value": $0.value] }]
+        case .confirmRevoked: ["op": "confirm_revoked"]
+        case .undoRotation: ["op": "undo_rotation"]
         }
     }
 }
@@ -50,7 +66,7 @@ struct EditRequest: Equatable {
         rename = name == original.name ? nil : name
         let notesBefore = loadedNotes ?? (original.hasNotes ? nil : "")
         self.notes = notesBefore.flatMap { $0 == notes ? nil : notes }
-        changes = Self.changes(from: original.fields, to: fields)
+        changes = Self.changes(from: original.editableFields, to: fields)
     }
 
     init(name: String, rename: String? = nil, notes: String? = nil, changes: [EditChange]) {

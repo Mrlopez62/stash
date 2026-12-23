@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) use stash_core::date::format_utc;
 use stash_core::{AuditPublicKey, Vault, audit_hybrid_seed, crypto};
 
-use crate::filelock;
+use crate::{filelock, text};
 
 /// Binds sealed lines to this use.
 const SEAL_LABEL: &[u8] = b"stash/v3/audit-line";
@@ -302,9 +302,22 @@ pub struct Use {
 }
 
 impl Use {
+    /// For an app to show, with nothing in it that can't be seen.
+    pub fn view(&self) -> serde_json::Value {
+        serde_json::json!({
+            "day": self.day(),
+            "client": text::exact(&self.client),
+            "what": text::exact(&self.what),
+            "cwd": self.cwd.as_deref().map(text::exact),
+        })
+    }
+
+    fn day(&self) -> &str {
+        self.time.split('T').next().unwrap_or_default()
+    }
+
     pub fn describe(&self) -> String {
-        let day = self.time.split('T').next().unwrap_or_default();
-        let mut line = format!("{day}  {}  {}", self.client, self.what);
+        let mut line = format!("{}  {}  {}", self.day(), self.client, self.what);
         if let Some(cwd) = &self.cwd {
             line.push_str(&format!("  in {cwd}"));
         }

@@ -53,6 +53,31 @@ struct AppViewsTests {
         #expect(draft.cardColor == .plum)
     }
 
+    @Test func anUnfinishedRotationIsMarkedAndItsFieldsKeptApart() throws {
+        let fixture = try Self.fixture()
+        #expect(fixture.list.filter { $0.unfinishedRotation != nil }.map(\.name) == ["api/rotated"])
+        let item = fixture.items.first { $0.name == "api/rotated" }!
+        #expect(item.rotation?.state == .unfinished)
+        #expect(item.rotation?.replacedOn == "2023-11-14")
+        #expect(item.rotation?.keyPageURL?.absoluteString == "https://example.com/keys")
+        #expect(item.listedFields.map(\.label) == ["value", "key page"])
+        #expect(item.oldKeyFields.map(\.label) == ["value before rotation"])
+        #expect(ItemDetail.oldKeyTitle("value before rotation") == "Old value")
+        #expect(KeyReplacement(item) == nil)
+        // Only what can be replaced says so.
+        let replaceable = fixture.items.filter { KeyReplacement($0) != nil }.map(\.name)
+        #expect(replaceable == ["api/token"])
+    }
+
+    @Test func editingLeavesOutWhatARotationKeeps() throws {
+        let item = try Self.fixture().items.first { $0.name == "api/rotated" }!
+        var draft = ItemDraft(editing: item)
+        #expect(draft.custom.map(\.label) == ["key page"])
+        draft.secret.text = "typo-fixed"
+        guard case .edit(let request) = draft.request else { Issue.record("not an edit"); return }
+        #expect(request.changes == [.set(label: "value", kind: .concealed, value: "typo-fixed")])
+    }
+
     @Test func aBinarySecretIsMarked() throws {
         let items = try Self.fixture().items
         #expect(items.first { $0.name == "api/blob" }?.binary == true)

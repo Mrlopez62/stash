@@ -52,7 +52,8 @@ struct VaultView: View {
         .animation(.easeOut(duration: 0.18), value: model.detail?.name)
         // The password prompt sits over whatever is in front: the vault, or
         // the editor or import sheet.
-        .passwordPromptSheet(model, inFront: model.importFile == nil && model.editor == nil)
+        .passwordPromptSheet(model, inFront: model.importFile == nil && model.editor == nil && model.replacing == nil)
+        .sheet(item: $model.replacing) { ReplaceKeyView($0).passwordPromptSheet(model) }
         .sheet(item: $model.importFile) { ImportView(file: $0).passwordPromptSheet(model) }
         .sheet(item: $model.editor) { target in
             Group {
@@ -64,9 +65,9 @@ struct VaultView: View {
             }
             .passwordPromptSheet(model)
         }
-        // The editor and import sheet show their own failures.
+        // The sheets show their own failures.
         .overlay(alignment: .bottom) {
-            if let error = model.error, model.editor == nil, model.importFile == nil {
+            if let error = model.error, model.editor == nil, model.importFile == nil, model.replacing == nil {
                 ErrorBanner(text: error) { model.error = nil }
                     .padding(.bottom, model.toast == nil ? 24 : 72)
                     .padding(.horizontal, 24)
@@ -391,6 +392,13 @@ struct ItemTableRow: View {
                     .font(.mono(13, weight: .semibold))
                     .lineLimit(1)
                     .truncationMode(.middle)
+                if item.unfinishedRotation != nil {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.danger)
+                        .help("Old key not confirmed revoked")
+                        .accessibilityLabel("Old key not confirmed revoked")
+                }
                 Spacer(minLength: 4)
             }
             .frame(minWidth: 200, maxWidth: .infinity, alignment: .leading)

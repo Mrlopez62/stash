@@ -32,7 +32,7 @@ use stash_core::{card_scan, import};
 use zeroize::Zeroizing;
 
 use crate::unlock::{Guard, Needs, Open, Password, Policy, Prompt, Refusal, TouchId};
-use crate::{rotate_cmd, text, touchid};
+use crate::{audit, rotate_cmd, text, touchid};
 
 /// JSON-RPC error codes, so the app can react (e.g. show the lock screen).
 mod code {
@@ -207,6 +207,7 @@ impl<P: Prompt> Server<P> {
             "save" => self.save(&params),
             "edit" => self.edit(&params),
             "delete" => self.delete(&params),
+            "key_uses" => self.key_uses(&params),
             "ssh_generate" => self.ssh_generate(&params),
             "ssh_import" => self.ssh_import(&params),
             "import_preview" => import_preview(&params),
@@ -388,6 +389,20 @@ impl<P: Prompt> Server<P> {
         let name = name_param(params, "name")?;
         let totp = two_factor(&self.vault()?.item(&name)?, &name)?;
         Ok(json!(totp.at(stash_core::unix_now())))
+    }
+
+    /// Where a secret was used, latest first, as far as the audit log knows:
+    /// a few of them, and how many `more` there are.
+    fn key_uses(&mut self, params: &Value) -> Reply {
+        let name = name_param(params, "name")?;
+        let log = audit::path_for(&self.vault_path);
+        let uses = audit::uses(&log, &*self.vault()?.audit_secret()?, &name)?;
+        let shown: Vec<Value> = uses
+            .iter()
+            .take(rotate_cmd::USES_SHOWN)
+            .map(audit::Use::view)
+            .collect();
+        Ok(json!({ "more": uses.len() - shown.len(), "uses": shown }))
     }
 
     /// An `otpauth://` link for adding this item's 2FA to an authenticator
@@ -1098,6 +1113,41 @@ mod tests {
         typed["password"] = json!("correct horse");
         f.ok("edit", typed);
         assert_eq!(f.ok("reveal", value)["value"], "typed");
+    }
+
+    #[test]
+    fn says_where_a_key_was_used() {
+        let mut f = Fixture::new();
+        assert_eq!(
+            f.ok("key_uses", json!({ "name": "k" })),
+            json!({ "uses": [], "more": 0 })
+        );
+        let log = audit::path_for(&f.server.vault_path);
+        for i in 0..12 {
+            let event = audit::Event {
+                time: format!("2026-12-{:02}T00:00:00Z", i + 1),
+                client: "claude\u{202e}".into(),
+                tool: "run".into(),
+                secrets: vec!["k".into()],
+                command: Some(format!("deploy {i}")),
+                cwd: Some("~/code".into()),
+                env: Vec::new(),
+                outcome: "approved".into(),
+                exit_code: None,
+                detail: None,
+            };
+            audit::record(&log, &event).unwrap();
+        }
+        let found = f.ok("key_uses", json!({ "name": "k" }));
+        assert_eq!(found["more"], 2);
+        assert_eq!(found["uses"].as_array().unwrap().len(), 10);
+        assert_eq!(
+            found["uses"][0],
+            json!({ "day": "2026-12-12", "client": "claude<U+202E>", "what": "deploy 11", "cwd": "~/code" })
+        );
+        f.ok("lock", json!({}));
+        let (c, _) = f.err("key_uses", json!({ "name": "k" }));
+        assert_eq!(c, code::LOCKED);
     }
 
     #[test]

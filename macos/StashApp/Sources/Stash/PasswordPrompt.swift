@@ -1,5 +1,5 @@
 // The master password prompt: an Approval for one request to a card, bank
-// account, or SSH key, where Touch ID isn't set up or can't be used. The
+// account, or SSH key, or to change a secret's key, where Touch ID isn't set up or can't be used. The
 // call path in AppModel opens it and resends the request with what's typed.
 
 import SwiftUI
@@ -21,7 +21,7 @@ struct PasswordPromptForm: View {
                 Image(systemName: "lock")
                     .foregroundStyle(Color.inkSecondary)
             }
-            Text("Cards, bank accounts, and SSH keys need your master password each time Touch ID can't be used.")
+            Text("This needs your master password each time Touch ID can't be used.")
                 .font(.plex(12))
                 .foregroundStyle(Color.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)

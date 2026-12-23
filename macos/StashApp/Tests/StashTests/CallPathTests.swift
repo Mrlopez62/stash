@@ -53,6 +53,7 @@ final class ScriptedBackend: VaultBackend {
     }
     func otp(_ name: String) async throws -> OTPCode { try answer("otp"); return .init(code: "123456", remaining: 20, period: 30) }
     func otpLink(_ name: String) async throws -> OTPLink { try answer("otp_uri"); return .init(uri: "otpauth://", issuer: "x", account: "y") }
+    func keyUses(_ name: String) async throws -> KeyUses { try answer("key_uses"); return .init(uses: [], more: 0) }
     func suggestName(_ request: NameRequest) async throws -> String { try answer("suggest_name"); return "x" }
     func save(_ request: SaveRequest, password: String?) async throws { try answer("save", password: password) }
     func edit(_ request: EditRequest, password: String?) async throws { try answer("edit", password: password) }
@@ -128,6 +129,40 @@ struct CallPathTests {
         #expect(model.detail == nil && model.selection == nil)
         #expect(model.editor == nil && model.importFile == nil)
         #expect(model.error == nil)
+    }
+
+    @Test func replacingAKeyNamesWhatItAsksFor() async {
+        let model = AppModel(backend: MockBackend(locked: false))
+        await model.reload()
+        await model.select("openai/api-key")
+        var draft = KeyReplacement(model.detail!)!
+        draft.value = "new"
+        #expect(await model.replaceKey(draft))
+        #expect(model.detail?.rotation?.state == .unfinished)
+        #expect(model.items.first { $0.name == "openai/api-key" }?.unfinishedRotation != nil)
+        #expect(await model.confirmRevoked("openai/api-key"))
+        #expect(model.detail?.rotation?.state == .revoked)
+
+        for (ask, purpose) in [
+            ({ await self.model.replaceKey(draft) }, "Replace the key in openai/api-key"),
+            ({ await self.model.putOldKeyBack("k") }, "Put the old key back in k"),
+        ] as [(@MainActor () async -> Bool, String)] {
+            backend.script["edit"] = [ScriptedBackend.needsPassword]
+            async let done = ask()
+            #expect(await prompt()?.purpose == purpose)
+            self.model.answerPassword(nil)
+            #expect(await done == false)
+        }
+    }
+
+    @Test func lockingClosesTheKeySheet() async {
+        await model.reload()
+        model.replacing = KeyReplacement(ItemDetail(
+            name: "k", kind: .secret, subtitle: nil, card: nil, fields: [], hasNotes: false, binary: false,
+            rotation: RotationInfo(), created: 0, updated: 0))
+        #expect(model.replacing != nil)
+        await model.lock()
+        #expect(model.replacing == nil)
     }
 
     @Test func deletingAsksForThePasswordWhereTouchIDCant() async {

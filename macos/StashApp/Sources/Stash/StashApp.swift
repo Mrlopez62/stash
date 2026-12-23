@@ -346,6 +346,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let expected = ScannedCard(number: "4242424242424242", expiry: "08/29", cardholder: "SAMUS ARAN")
             say("\(scanned == expected ? "" : "FAIL: ")scan card: \(scanned)")
             try await b.delete("selftest/github", password: nil)
+            // A secret's key: replaced, put back, replaced again, and finished.
+            if !s.touchIdEnabled {
+                let pw = "selftest-password"
+                try await b.save(SaveRequest(name: "selftest/key", kind: .secret, fields: [
+                    .init(label: "value", kind: .concealed, value: "old"),
+                    .init(label: "key id", kind: .text, value: "id-old"),
+                    .init(label: "key page", kind: .text, value: "https://example.com/keys"),
+                ], notes: ""), password: nil)
+                func key() async throws -> ItemDetail { try await b.item("selftest/key") }
+                func value() async throws -> String { try await b.reveal("selftest/key", field: "value", password: nil) }
+                func edit(_ change: EditChange, _ password: String?) async throws {
+                    try await b.edit(EditRequest(name: "selftest/key", changes: [change]), password: password)
+                }
+                var draft = KeyReplacement(try await key())!
+                draft.value = "new"
+                draft.fields[0].text = "id-new"
+                do {
+                    try await b.edit(draft.request, password: nil)
+                    say("FAIL: a key replaced without Touch ID or the password")
+                } catch let e as BackendError where e.needsPassword {
+                    say("replacing a key asks for the password: ok")
+                }
+                try await b.edit(draft.request, password: pw)
+                var now = try await key()
+                var ok = try await value() == "new" && now.value("key id") == "id-new" && now.rotation?.state == .unfinished
+                    && now.oldKeyFields.count == 2 && now.rotation?.keyPageURL != nil
+                say("\(ok ? "" : "FAIL: ")key replaced, old one kept")
+                try await edit(.undoRotation, pw)
+                now = try await key()
+                ok = try await value() == "old" && now.value("key id") == "id-old" && now.rotation?.state == RotationInfo.State.none
+                say("\(ok ? "" : "FAIL: ")old key put back")
+                try await b.edit(draft.request, password: pw)
+                try await edit(.confirmRevoked, nil)
+                now = try await key()
+                say("\(now.rotation?.state == .revoked && now.rotation?.deletedOn != nil ? "" : "FAIL: ")old key confirmed revoked, without asking")
+                say("\(try await b.keyUses("selftest/key").uses.isEmpty ? "" : "FAIL: ")no uses in the audit log")
+                try await b.delete("selftest/key", password: pw)
+            }
             // A card needs Touch ID or the master password. Without Touch ID
             // set up (a throwaway vault), the backend asks for the password.
             if !s.touchIdEnabled {
@@ -398,6 +436,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 model.editor = .new(.login)
             } else if name.hasPrefix("new-"), let kind = ItemKind(rawValue: String(name.dropFirst(4))) {
                 model.editor = .new(kind)
+            } else if name == "replace" || name == "replaced" {
+                model.replacing = model.detail.flatMap(KeyReplacement.init)
+                model.replacing?.replaced = name == "replaced"
             } else if let detail = model.detail {
                 model.editor = .edit(detail)
             }
@@ -432,7 +473,7 @@ struct LaunchOptions {
     /// Snapshots: show the import sheet (sample data).
     var importPreview = false
     var appearance: String?
-    /// `new`, or `edit` (with --select).
+    /// `new`, or `edit`, `replace`, or `replaced` (with --select).
     var editor: String?
     /// `--size 900x600`, for checking narrow layouts.
     var size: NSSize?

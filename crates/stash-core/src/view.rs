@@ -4,7 +4,8 @@
 use serde::Serialize;
 
 use crate::field::label_key;
-use crate::item::{Field, Item, Kind, Summary};
+use crate::item::{Field, Item, KEY_PAGE, Kind, REPLACED_ON, Summary};
+use crate::rotation::{self, Rotation};
 
 /// One item, for an app to show. A hidden field has no `value`; the app
 /// reveals it on its own, one at a time.
@@ -20,8 +21,65 @@ pub struct ItemView {
     pub has_notes: bool,
     /// A secret that isn't text: it can be listed but not shown.
     pub binary: bool,
+    /// For a secret whose key can be replaced: where that is.
+    pub rotation: Option<RotationView>,
     pub created: u64,
     pub updated: u64,
+}
+
+/// Where a secret's rotation is, and which of its fields that involves, so
+/// the app needs no rules of its own (see [`crate::rotation`]).
+#[derive(Debug, Serialize)]
+pub struct RotationView {
+    pub state: RotationState,
+    /// The day the key was last replaced, while the old one is kept.
+    pub replaced_on: Option<String>,
+    /// When a confirmed old key is deleted (Unix seconds).
+    pub delete_at: Option<u64>,
+    /// Where to manage the key: always an `https` address.
+    pub key_page: Option<String>,
+    /// The visible fields to ask about when replacing the key.
+    pub asks: Vec<String>,
+    /// The fields the rotation keeps, which can't be edited.
+    pub keeps: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RotationState {
+    /// It holds no old key.
+    None,
+    /// The old key may still work.
+    Unfinished,
+    /// The user said the old key is revoked.
+    Revoked,
+}
+
+impl RotationView {
+    fn of(item: &Item) -> Option<Self> {
+        if item.kind != Kind::Secret {
+            return None;
+        }
+        let value = |label: &str| item.labeled(label).map(|f| f.value.clone());
+        let (state, delete_at) = match item.rotation() {
+            Rotation::None => (RotationState::None, None),
+            Rotation::Unfinished => (RotationState::Unfinished, None),
+            Rotation::Revoked { delete_at } => (RotationState::Revoked, delete_at),
+        };
+        Some(Self {
+            state,
+            replaced_on: value(REPLACED_ON),
+            delete_at,
+            key_page: value(KEY_PAGE),
+            asks: item.rotatable_fields().map(|f| f.label.clone()).collect(),
+            keeps: item
+                .fields
+                .iter()
+                .filter(|f| rotation::owns(item.kind, &f.label))
+                .map(|f| f.label.clone())
+                .collect(),
+        })
+    }
 }
 
 /// What's needed to draw a card face: its brand and last four digits.
@@ -79,6 +137,7 @@ impl ItemView {
                 .collect(),
             has_notes: !item.notes.is_empty(),
             binary: false,
+            rotation: RotationView::of(item),
             created: item.created,
             updated: item.updated,
         }
@@ -89,6 +148,7 @@ impl ItemView {
     pub(crate) fn binary(name: &str) -> Self {
         Self {
             binary: true,
+            rotation: None,
             ..Self::of(name, &Item::secret(""))
         }
     }
@@ -119,6 +179,62 @@ mod tests {
     fn add(vault: &mut Vault, name: &str, item: Value) {
         let item: crate::NewItem = serde_json::from_value(item).unwrap();
         vault.add_item(name, &item.into_item(), false).unwrap();
+    }
+
+    #[test]
+    fn a_secret_says_where_its_rotation_is() {
+        let (_dir, mut v) = vault();
+        v.add("aws", b"old", false).unwrap();
+        v.add("blob", &[0xff], false).unwrap();
+        add(
+            &mut v,
+            "note",
+            json!({"kind": "note", "fields": [], "notes": "x"}),
+        );
+        let change = |v: &mut Vault, change: Value| {
+            let edit: Edit = serde_json::from_value(json!({ "changes": change })).unwrap();
+            v.edit("aws", &edit).unwrap();
+        };
+        change(
+            &mut v,
+            json!([
+                {"op": "set", "label": "access key id", "value": "AKIAOLD"},
+                {"op": "set", "label": "key page", "value": "https://example.com/keys"},
+            ]),
+        );
+        let before = view(&v, "aws")["rotation"].clone();
+        assert_eq!(
+            before,
+            json!({"state": "none", "replaced_on": null, "delete_at": null,
+                "key_page": "https://example.com/keys", "asks": ["access key id"], "keeps": []})
+        );
+
+        change(
+            &mut v,
+            json!([{"op": "rotate", "value": "new",
+                "fields": [{"label": "access key id", "value": "AKIANEW"}]}]),
+        );
+        let during = view(&v, "aws")["rotation"].clone();
+        assert_eq!(during["state"], "unfinished");
+        assert!(during["replaced_on"].is_string() && during["delete_at"].is_null());
+        assert_eq!(during["asks"], json!(["access key id"]));
+        assert_eq!(
+            during["keeps"],
+            json!([
+                "value before rotation",
+                "access key id before rotation",
+                "replaced on"
+            ])
+        );
+
+        change(&mut v, json!([{"op": "confirm_revoked"}]));
+        let after = view(&v, "aws")["rotation"].clone();
+        assert_eq!(after["state"], "revoked");
+        assert!(after["delete_at"].as_u64() > Some(crate::unix_now()));
+
+        for other in ["blob", "note"] {
+            assert!(view(&v, other)["rotation"].is_null(), "{other}");
+        }
     }
 
     #[test]

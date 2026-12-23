@@ -215,6 +215,8 @@ stash rotate github/token --undo      # the new key doesn't work: put the old on
 stash rotate                          # rotations you haven't finished
 ```
 
+In the Mac app, choose **Replace Key…** from the secret's `…` menu. A secret with an unfinished rotation is marked in the list.
+
 - **You make and revoke keys at the provider;** stash never contacts it. A leak ends when the old key is revoked, so stash keeps the rotation unfinished until you say it is.
 - **The old key is kept** as `github/token#value-before-rotation`, and deleted 3 days after you confirm it's revoked. While a rotation is unfinished, the item can't be deleted or overwritten.
 - **It shows where the key was used,** as far as the audit log knows. That leaves out what you ran yourself, so it also gives you a `grep` for your projects.

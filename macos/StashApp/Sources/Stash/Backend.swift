@@ -13,8 +13,8 @@ struct BackendError: LocalizedError {
     var isCancelled: Bool { code == -32004 }
     var isWrongPassword: Bool { code == -32003 }
     var needsPassphrase: Bool { code == -32007 }
-    /// A card, bank account, or SSH key needs the master password: Touch ID
-    /// isn't set up or can't be used. Resend the request with `password`.
+    /// A card, bank account, or SSH key, or a change to a secret's key, needs
+    /// the master password: Touch ID isn't set up or can't be used. Resend the request with `password`.
     var needsPassword: Bool { code == -32008 }
 }
 
@@ -42,6 +42,8 @@ protocol VaultBackend: AnyObject {
     func reveal(_ name: String, field: String, password: String?) async throws -> String
     func otp(_ name: String) async throws -> OTPCode
     func otpLink(_ name: String) async throws -> OTPLink
+    /// Where a secret was used, as far as the audit log knows.
+    func keyUses(_ name: String) async throws -> KeyUses
     /// A free name for a new item, by the core's naming rule.
     func suggestName(_ request: NameRequest) async throws -> String
     /// Create an item.
@@ -204,6 +206,7 @@ final class RPCBackend: VaultBackend, @unchecked Sendable {
     }
     func otp(_ name: String) async throws -> OTPCode { try await call("otp", ["name": name], as: OTPCode.self) }
     func otpLink(_ name: String) async throws -> OTPLink { try await call("otp_uri", ["name": name], as: OTPLink.self) }
+    func keyUses(_ name: String) async throws -> KeyUses { try await call("key_uses", ["name": name], as: KeyUses.self) }
     func suggestName(_ request: NameRequest) async throws -> String {
         struct Wrapper: Decodable { let name: String }
         return try await call("suggest_name", request.params, as: Wrapper.self).name

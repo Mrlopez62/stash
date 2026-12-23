@@ -101,7 +101,9 @@ fn pin_times(value: &mut Value) {
             for (key, v) in map.iter_mut() {
                 if matches!(key.as_str(), "created" | "updated") && v.as_u64() != Some(0) {
                     *v = json!(1_700_000_000);
-                } else if key == "unfinished_rotation" && v.is_string() {
+                } else if matches!(key.as_str(), "unfinished_rotation" | "replaced_on")
+                    && v.is_string()
+                {
                     *v = json!("2023-11-14");
                 } else {
                     pin_times(v);
