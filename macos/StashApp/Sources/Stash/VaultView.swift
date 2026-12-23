@@ -32,8 +32,10 @@ struct VaultView: View {
                             .transition(.move(edge: .leading))
                         Rectangle().fill(Color.line).frame(width: 1)
                     }
-                    ItemsPane()
-                        .frame(minWidth: VaultLayout.itemsMin, maxWidth: .infinity)
+                    Group {
+                        if model.filter == .passwordCheck { PasswordCheckPane() } else { ItemsPane() }
+                    }
+                    .frame(minWidth: VaultLayout.itemsMin, maxWidth: .infinity)
                     if docked, let detail = model.detail {
                         Rectangle().fill(Color.line).frame(width: 1)
                         inspector(detail)
@@ -119,6 +121,9 @@ struct Sidebar: View {
                         row(.kind(.card), ItemKind.card.symbol)
                         row(.kind(.bank), ItemKind.bank.symbol)
                         row(.kind(.ssh), ItemKind.ssh.symbol)
+                    }
+                    SidebarSection(title: "Security") {
+                        row(.passwordCheck, "checkmark.shield")
                     }
                     if !model.folders.isEmpty {
                         SidebarSection(title: "Folders") {

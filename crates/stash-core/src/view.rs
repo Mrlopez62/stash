@@ -22,6 +22,9 @@ pub struct ItemView {
     pub binary: bool,
     pub created: u64,
     pub updated: u64,
+    /// When each password in a login's history was replaced, newest first
+    /// (0 when unknown). The passwords are revealed one at a time.
+    pub password_history: Vec<u64>,
 }
 
 /// What's needed to draw a card face: its brand and last four digits.
@@ -81,6 +84,7 @@ impl ItemView {
             binary: false,
             created: item.created,
             updated: item.updated,
+            password_history: item.password_history.iter().map(|o| o.replaced).collect(),
         }
     }
 

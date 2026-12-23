@@ -13,6 +13,7 @@
       "has_notes": false,
       "kind": "secret",
       "name": "api/blob",
+      "password_history": [],
       "subtitle": null,
       "updated": 0
     },
@@ -29,6 +30,7 @@
       "has_notes": false,
       "kind": "secret",
       "name": "api/token",
+      "password_history": [],
       "subtitle": null,
       "updated": 0
     },
@@ -61,6 +63,7 @@
       "has_notes": false,
       "kind": "bank",
       "name": "banks/chase",
+      "password_history": [],
       "subtitle": "Chase · Checking •••• 6789",
       "updated": 1700000000
     },
@@ -100,6 +103,7 @@
       "has_notes": false,
       "kind": "card",
       "name": "cards/visa",
+      "password_history": [],
       "subtitle": "Visa •••• 4242 · 08/27",
       "updated": 1700000000
     },
@@ -130,6 +134,7 @@
       "has_notes": true,
       "kind": "login",
       "name": "logins/github",
+      "password_history": [],
       "subtitle": null,
       "updated": 1700000000
     },
@@ -141,6 +146,7 @@
       "has_notes": true,
       "kind": "note",
       "name": "notes/wifi",
+      "password_history": [],
       "subtitle": null,
       "updated": 1700000000
     },
@@ -167,6 +173,7 @@
       "has_notes": false,
       "kind": "ssh",
       "name": "ssh/laptop",
+      "password_history": [],
       "subtitle": "Ed25519 · SHA256:INR0yPSk0yuh…",
       "updated": 1700000000
     }

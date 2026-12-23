@@ -327,6 +327,9 @@ pub struct EditArgs {
     /// Replace the notes (read from a prompt or stdin)
     #[arg(long)]
     pub notes: bool,
+    /// Clear a login's password history
+    #[arg(long)]
+    pub clear_history: bool,
 }
 
 pub fn edit(vault: &mut Vault, name: &str, args: &EditArgs) -> Result<()> {
@@ -343,7 +346,8 @@ pub fn edit(vault: &mut Vault, name: &str, args: &EditArgs) -> Result<()> {
         || touches_login
         || !args.set.is_empty()
         || !args.unset.is_empty()
-        || args.notes)
+        || args.notes
+        || args.clear_history)
     {
         bail!("nothing to change (see `stash edit --help`)");
     }
@@ -433,6 +437,9 @@ pub fn edit(vault: &mut Vault, name: &str, args: &EditArgs) -> Result<()> {
     }
     if args.notes {
         edit.notes = Some(read_text("Notes: ")?);
+    }
+    if args.clear_history {
+        edit.changes.push(Change::ClearPasswordHistory);
     }
     vault.edit(name, &edit)?;
     eprintln!("Updated {name}");
@@ -539,6 +546,15 @@ pub fn show(vault: &Vault, name: &str, reveal: bool) -> Result<()> {
         } else {
             writeln!(out, "  {:<width$}  (hidden; --reveal to show)", "notes")?;
         }
+    }
+    for (i, old) in item.password_history.iter().enumerate() {
+        let label = if i == 0 { "history" } else { "" };
+        let shown = if reveal { &old.password } else { HIDDEN };
+        let when = match old.replaced {
+            0 => "replaced earlier".to_owned(),
+            at => format!("replaced {}", crate::audit::format_utc(at)),
+        };
+        writeln!(out, "  {label:<width$}  {shown}  ({when})")?;
     }
     if item.updated > 0 {
         writeln!(

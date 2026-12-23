@@ -151,6 +151,33 @@ fn show_hides_secrets_unless_revealed() {
 }
 
 #[test]
+fn a_changed_password_keeps_the_old_one_until_its_cleared() {
+    let dir = init();
+    github(&dir);
+    stash(&dir)
+        .args(["edit", "github", "--password"])
+        .write_stdin("brand-new-1")
+        .assert()
+        .success();
+    let hidden = out(&dir, &["show", "github"]);
+    assert!(hidden.contains("history"), "{hidden}");
+    assert!(!hidden.contains("hunter2!"), "{hidden}");
+    let shown = out(&dir, &["show", "github", "--reveal"]);
+    assert!(shown.contains("hunter2!  (replaced "), "{shown}");
+    assert_eq!(out(&dir, &["get", "github#previous-password"]), "hunter2!");
+
+    stash(&dir)
+        .args(["edit", "github", "--clear-history"])
+        .assert()
+        .success();
+    let shown = out(&dir, &["show", "github", "--reveal"]);
+    assert!(
+        !shown.contains("hunter2!") && shown.contains("brand-new-1"),
+        "{shown}"
+    );
+}
+
+#[test]
 fn notes_store_text() {
     let dir = init();
     stash(&dir)

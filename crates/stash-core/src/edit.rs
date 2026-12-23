@@ -9,8 +9,8 @@ use serde::Deserialize;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::field::{self, label_key};
-use crate::item::{ACCOUNT_NUMBER, CARD_NUMBER, IBAN, PASSWORD, RECOVERY_CODES};
-use crate::{Error, Field, FieldKind, Item, Kind, Result};
+use crate::item::{ACCOUNT_NUMBER, CARD_NUMBER, Dismissed, IBAN, PASSWORD, RECOVERY_CODES};
+use crate::{Error, Field, FieldKind, Item, Kind, Result, unix_now};
 
 /// Changes to one existing item. Clients send it as JSON:
 /// `{"rename": "work/github", "notes": "…", "changes": [{"op": "set",
@@ -29,7 +29,8 @@ pub struct Edit {
 
 /// One change to an item's fields. Labels match ignoring case, spaces, `-`,
 /// and `_`. In JSON, `op` names the change: `set`, `set_main`, `remove`,
-/// `relabel`, or `make_login`.
+/// `relabel`, `make_login`, `clear_password_history`, `dismiss_finding`, or
+/// `restore_finding`.
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
@@ -54,6 +55,19 @@ pub enum Change {
     /// Turn a secret into a login: its value becomes the password. A login
     /// stays as it is; nothing else can change kind.
     MakeLogin,
+    /// Clear a login's password history, including a password this edit
+    /// replaces and an older version's `previous password` field.
+    ClearPasswordHistory,
+    /// Stop warning about a login's current password. `breached` says
+    /// whether the warning included a breach; if not, a breach warns again.
+    /// `password` is the one the warning was about: if the login has another
+    /// by now, this fails with [`Error::PasswordChanged`].
+    DismissFinding {
+        breached: bool,
+        password: Zeroizing<String>,
+    },
+    /// Undo `DismissFinding`.
+    RestoreFinding,
 }
 
 impl Change {
@@ -68,8 +82,10 @@ impl Change {
 
 impl Edit {
     /// Make these changes to `item`, stored as `name`. Not its name: the
-    /// vault does that.
+    /// vault does that. A login's replaced password goes to its history,
+    /// whichever client changed it.
     pub(crate) fn apply(&self, name: &str, item: &mut Item) -> Result<()> {
+        let before = current_password(item);
         for change in &self.changes {
             match change {
                 Change::Set { label, kind, value } => set(item, label, *kind, value)?,
@@ -77,7 +93,32 @@ impl Edit {
                 Change::Remove { label } => remove(name, item, label)?,
                 Change::Relabel { from, to } => relabel(name, item, from, to)?,
                 Change::MakeLogin => make_login(name, item)?,
+                // After the password change, below.
+                Change::ClearPasswordHistory => {}
+                Change::DismissFinding { breached, password } => {
+                    if before.as_ref() != Some(password) {
+                        return Err(Error::PasswordChanged(name.to_owned()));
+                    }
+                    item.dismissed = Some(Dismissed {
+                        breached: *breached,
+                    });
+                }
+                Change::RestoreFinding => item.dismissed = None,
             }
+        }
+        if current_password(item) != before {
+            // It was a choice about the old password.
+            item.dismissed = None;
+            if let Some(old) = before {
+                item.remember_password(&old, unix_now());
+            }
+        }
+        if self
+            .changes
+            .iter()
+            .any(|c| matches!(c, Change::ClearPasswordHistory) && item.kind == Kind::Login)
+        {
+            item.clear_password_history();
         }
         if let Some(notes) = &self.notes {
             item.notes.zeroize();
@@ -85,6 +126,13 @@ impl Edit {
         }
         Ok(())
     }
+}
+
+/// A login's password, if it has one.
+fn current_password(item: &Item) -> Option<Zeroizing<String>> {
+    item.labeled(PASSWORD)
+        .filter(|f| item.kind == Kind::Login && !f.value.is_empty())
+        .map(|f| Zeroizing::new(f.value.clone()))
 }
 
 fn invalid(why: impl Into<String>) -> Error {
@@ -317,6 +365,103 @@ mod tests {
         Change::SetMain {
             value: Zeroizing::new(value.into()),
         }
+    }
+
+    fn history(item: &Item) -> Vec<&str> {
+        item.password_history
+            .iter()
+            .map(|o| o.password.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_replaced_password_goes_to_the_history() {
+        let mut item = login();
+        apply(&mut item, vec![main("two")]).unwrap();
+        assert_eq!(history(&item), ["hunter2!"]);
+        assert!(item.password_history[0].replaced > 0);
+        // Setting the field, the same password again, and unrelated edits.
+        apply(
+            &mut item,
+            vec![Change::set(PASSWORD, FieldKind::Concealed, "three")],
+        )
+        .unwrap();
+        apply(&mut item, vec![main("three")]).unwrap();
+        apply(&mut item, vec![remove(USERNAME)]).unwrap();
+        assert_eq!(history(&item), ["two", "hunter2!"]);
+        // Only the newest five.
+        for p in ["4", "5", "6", "7"] {
+            apply(&mut item, vec![main(p)]).unwrap();
+        }
+        assert_eq!(history(&item), ["6", "5", "4", "three", "two"]);
+        // Going back to an old one doesn't list it twice.
+        apply(&mut item, vec![main("5")]).unwrap();
+        apply(&mut item, vec![main("8")]).unwrap();
+        assert_eq!(history(&item), ["5", "7", "6", "4", "three"]);
+        // Removing the password keeps it too.
+        apply(&mut item, vec![remove(PASSWORD)]).unwrap();
+        assert_eq!(history(&item)[0], "8");
+        // Clearing forgets everything, even what the same edit replaced.
+        apply(&mut item, vec![main("9")]).unwrap();
+        apply(&mut item, vec![Change::ClearPasswordHistory, main("10")]).unwrap();
+        assert!(history(&item).is_empty());
+    }
+
+    #[test]
+    fn the_old_previous_password_field_joins_the_history() {
+        let mut item = login();
+        item.set("Previous-Password", FieldKind::Concealed, "older");
+        apply(&mut item, vec![main("new")]).unwrap();
+        assert_eq!(history(&item), ["hunter2!", "older"]);
+        assert_eq!(item.password_history[1].replaced, 0);
+        assert!(item.labeled(crate::item::PREVIOUS_PASSWORD).is_none());
+        // Its reference still works.
+        assert!(matches!(
+            item.field("previous-password"),
+            Some(crate::item::FieldValue::Plain("hunter2!"))
+        ));
+    }
+
+    #[test]
+    fn clearing_the_history_forgets_the_old_field_too() {
+        let mut item = login();
+        item.set("previous password", FieldKind::Concealed, "older");
+        apply(&mut item, vec![Change::ClearPasswordHistory]).unwrap();
+        assert!(history(&item).is_empty());
+        assert!(item.field("previous-password").is_none());
+        assert_eq!(item.primary(), Some("hunter2!"));
+    }
+
+    #[test]
+    fn only_logins_keep_a_history() {
+        let mut secret = Item::secret("a");
+        apply(&mut secret, vec![main("b")]).unwrap();
+        assert!(secret.password_history.is_empty());
+    }
+
+    #[test]
+    fn a_dismissed_finding_comes_back_with_a_new_password() {
+        let dismiss = |breached, password: &str| Change::DismissFinding {
+            breached,
+            password: Zeroizing::new(password.to_owned()),
+        };
+        let mut item = login();
+        let password = current_password(&item).unwrap();
+        apply(&mut item, vec![dismiss(false, &password)]).unwrap();
+        apply(&mut item, vec![remove(USERNAME)]).unwrap();
+        assert!(item.dismissed.is_some());
+        apply(&mut item, vec![main("new")]).unwrap();
+        assert!(item.dismissed.is_none());
+        // A warning about the password from before says nothing about this one.
+        assert!(matches!(
+            apply(&mut item, vec![dismiss(true, &password)]),
+            Err(Error::PasswordChanged(_))
+        ));
+        assert!(item.dismissed.is_none());
+        apply(&mut item, vec![dismiss(true, "new")]).unwrap();
+        assert!(item.dismissed.is_some());
+        apply(&mut item, vec![Change::RestoreFinding]).unwrap();
+        assert!(item.dismissed.is_none());
     }
 
     fn labels(item: &Item) -> Vec<&str> {
