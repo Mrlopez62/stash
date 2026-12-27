@@ -7,6 +7,9 @@ import Foundation
 struct BackendError: LocalizedError {
     let code: Int
     let message: String
+    /// What the master password would approve, where the backend says so:
+    /// "edit k, replacing its current value without keeping it".
+    var approves: String? = nil
 
     var errorDescription: String? { message }
     var isLocked: Bool { code == -32001 }
@@ -158,7 +161,8 @@ final class RPCBackend: VaultBackend, @unchecked Sendable {
         if let error = message["error"] as? [String: Any] {
             continuation.resume(throwing: BackendError(
                 code: error["code"] as? Int ?? -32000,
-                message: error["message"] as? String ?? "Unknown error"))
+                message: error["message"] as? String ?? "Unknown error",
+                approves: (error["data"] as? [String: Any])?["approves"] as? String))
         } else {
             let result = message["result"] ?? [:]
             let data = (try? JSONSerialization.data(withJSONObject: result, options: [.fragmentsAllowed])) ?? Data()

@@ -47,7 +47,7 @@ When it is, run: stash rotate aws/key --revoked
 | `stash rotate <name>` | The flow above. With the new value on stdin, it asks nothing and leaves the rotation unfinished |
 | `stash rotate <name> --json` | Reads the new value and visible fields together from stdin: `{"value": "…", "access key id": "…"}`. A name that isn't one of the item's visible fields is an error |
 | `stash rotate <name> --revoked` | Confirms the old key is revoked, which finishes the rotation |
-| `stash rotate <name> --undo` | Puts the old key back, if the new one doesn't work. Discards the new key, and says to revoke that one too. Only for an unfinished rotation |
+| `stash rotate <name> --undo` | Puts the old key back, if the new one doesn't work. Discards the new key, and says to revoke that one too. Visible fields changed since, such as a new ID filled in later, go back too. Only for an unfinished rotation |
 | `stash rotate` | Lists unfinished rotations |
 
 **There's no "it leaked" option.** The advice to revoke first is always the first line, because someone in a hurry won't look for a flag.
@@ -91,10 +91,11 @@ The iPhone app doesn't change, since secrets never go to the phone.
 | Confirm it's revoked, or list unfinished rotations | No | An unlock is enough: neither changes a key in use |
 
 - **Deleting, renaming, and becoming a login ask because** each would otherwise let the key be replaced in two steps without asking.
-- **An approval is a fresh Touch ID,** or the master password if Touch ID doesn't work. A session isn't enough. Cancelling Touch ID in an unlocked session stops the command.
+- **An approval is a fresh Touch ID,** or the master password if Touch ID doesn't work. The Mac app's password prompt says the same as Touch ID's. A session isn't enough. Cancelling Touch ID in an unlocked session stops the command.
 - **`--force` replaces only what was approved.** What's under the name is checked again as the new item is stored, so a secret added while the command waits for its value isn't replaced.
+- **An edit is saved only as it was approved.** If the item became a secret, or its rotation started or ended, since the prompt was worded, nothing is saved and you're told to try again. Otherwise an edit approved as keeping the old key could replace it, if `--undo` ran meanwhile.
 - **What can't be done is refused first,** in an unlocked session, so nobody approves something that then fails.
-- **At most one prompt per command.** If the vault is locked, the unlock's prompt carries this wording and approves both.
+- **At most one prompt per command.** If the vault is locked, the unlock's prompt carries this wording and approves both. stash can't tell yet what kind of item it is, so for `edit` and `add --login --force` the prompt says what's true of any: “edit github/token, replacing its current value, which is kept only if it's a login, and still keeping any old key from a rotation”.
 - **`edit` and `add --force` are included** because they'd otherwise be a way around the rule. They only ask for secrets. They stay a plain overwrite: if they kept the old value, fixing a typo would push out the real old key. Their help points to `stash rotate`.
 - **Scripts using `STASH_PASSWORD`** aren't asked, as today.
 
@@ -130,7 +131,7 @@ New standard fields, for secrets only:
 |---|---|---|
 | `key page` | URL, `https` only | Where to manage the key |
 | `value before rotation` | Concealed | The old value |
-| `<field> before rotation` | Text | The old value of each visible field that changed |
+| `<field> before rotation` | Text | The old value of each visible field changed by the rotation, or by an edit while it's unfinished |
 | `replaced on` | Text | When the key was replaced (UTC) |
 | `old key revoked` | Text | When you confirmed it (UTC). **Without this, a rotation with an old value is unfinished** |
 

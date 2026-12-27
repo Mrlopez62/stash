@@ -279,8 +279,7 @@ impl<P: Prompt> Approver<P> {
     fn open_partly(&mut self, request: &Request) -> Result<(Vault, Option<anyhow::Error>)> {
         let purpose = &request.purpose;
         let (mut vault, approved) = self.unlock(purpose)?;
-        // Tidying up: if it can't be written now, the next command tries.
-        let _ = vault.delete_due_old_keys(stash_core::unix_now());
+        unlock::delete_due_old_keys(&mut vault);
         let changes = match &request.look {
             Some(look) => look(&vault)?,
             None => None,
@@ -410,8 +409,8 @@ impl<P: Prompt> Approver<P> {
                 self.terminal.password()?
             }
         };
-        let vault = Vault::open(&self.path, password.as_bytes())?;
-        key_change::opened(&self.path, &vault);
+        let mut vault = Vault::open(&self.path, password.as_bytes())?;
+        key_change::opened(&self.path, &mut vault);
         Ok(vault)
     }
 

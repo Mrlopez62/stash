@@ -13,7 +13,7 @@ use stash_core::field::{self, Shown};
 use stash_core::generate::{self, Rules};
 use stash_core::item::{CARD_NUMBER, ONE_TIME_PASSWORD, USERNAME, WEBSITE};
 use stash_core::otp::Totp;
-use stash_core::{Change, Edit, FieldKind, Item, Kind, Replace, Vault};
+use stash_core::{Change, Edit, FieldKind, Item, Kind, Replace, Seen, Vault};
 use zeroize::Zeroizing;
 
 use crate::{read_input, stdin_is_terminal, ui};
@@ -62,6 +62,21 @@ pub struct LoginArgs {
     pub generate: bool,
     #[command(flatten)]
     pub rules: GenerateArgs,
+}
+
+impl LoginArgs {
+    /// An error if they can't make a new login, whatever is typed.
+    pub fn check_new(&self) -> Result<()> {
+        self.check_rules()?;
+        check_one_piped_secret(!self.generate, self.otp)
+    }
+
+    fn check_rules(&self) -> Result<()> {
+        if self.generate {
+            generate::password(self.rules.rules())?;
+        }
+        Ok(())
+    }
 }
 
 fn read_otp() -> Result<Zeroizing<String>> {
@@ -123,9 +138,9 @@ fn check_one_piped_secret(needs_password: bool, otp: bool) -> Result<()> {
     Ok(())
 }
 
-/// Checks to run before asking for any secret, so you're never made to type
-/// a password only to hit an error.
-fn check_can_add(vault: &Vault, name: &str, replace: Replace, structured: bool) -> Result<()> {
+/// Checks to run before asking for an approval or any secret, so you never
+/// approve something, or type a password, only to hit an error.
+pub fn check_can_add(vault: &Vault, name: &str, replace: Replace, structured: bool) -> Result<()> {
     if replace == Replace::Nothing && vault.contains(name)? {
         bail!("{name} already exists (use --force to overwrite)");
     }
@@ -136,8 +151,6 @@ fn check_can_add(vault: &Vault, name: &str, replace: Replace, structured: bool) 
 }
 
 pub fn add_login(vault: &mut Vault, name: &str, login: &LoginArgs, replace: Replace) -> Result<()> {
-    check_can_add(vault, name, replace, true)?;
-    check_one_piped_secret(!login.generate, login.otp)?;
     let password = new_password(login)?;
     let mut item = Item::login(login.username.as_deref(), &password, login.url.as_deref());
     if login.otp {
@@ -182,6 +195,37 @@ pub struct PaymentArgs {
     /// account number
     #[arg(long)]
     pub iban: bool,
+}
+
+impl PaymentArgs {
+    /// An error if no card can have these details, whatever is typed.
+    pub fn check_card(&self) -> Result<()> {
+        Item::card(&stash_core::item::CardDetails {
+            cardholder: self.cardholder.as_deref(),
+            // A number that passes, in place of the one that's asked for.
+            number: "4242424242424242",
+            expiry: self.expiry.as_deref(),
+            cvv: None,
+            pin: None,
+            billing_zip: self.zip.as_deref(),
+        })?;
+        Ok(())
+    }
+
+    /// The same for a bank account.
+    pub fn check_bank(&self) -> Result<()> {
+        Item::bank(&stash_core::item::BankDetails {
+            bank: self.bank_name.as_deref(),
+            holder: self.holder.as_deref(),
+            account_type: self.account_type.as_deref(),
+            routing: self.routing.as_deref(),
+            account_number: Some("12345678"),
+            iban: None,
+            swift: self.swift.as_deref(),
+            pin: None,
+        })?;
+        Ok(())
+    }
 }
 
 /// Secret values for one command: hidden prompts on a terminal, otherwise
@@ -237,7 +281,6 @@ impl Secrets {
 }
 
 pub fn add_card(vault: &mut Vault, name: &str, p: &PaymentArgs, replace: Replace) -> Result<()> {
-    check_can_add(vault, name, replace, true)?;
     let mut secrets = Secrets::new()?;
     let cardholder = secrets.detail(
         p.cardholder.as_deref(),
@@ -272,7 +315,6 @@ pub fn add_card(vault: &mut Vault, name: &str, p: &PaymentArgs, replace: Replace
 }
 
 pub fn add_bank(vault: &mut Vault, name: &str, p: &PaymentArgs, replace: Replace) -> Result<()> {
-    check_can_add(vault, name, replace, true)?;
     let mut secrets = Secrets::new()?;
     let account = secrets.next(if p.iban {
         "Account number (Enter to skip): "
@@ -304,7 +346,6 @@ pub fn add_bank(vault: &mut Vault, name: &str, p: &PaymentArgs, replace: Replace
 }
 
 pub fn add_note(vault: &mut Vault, name: &str, replace: Replace) -> Result<()> {
-    check_can_add(vault, name, replace, true)?;
     let text = read_text("Note: ")?;
     vault.add_item(name, &Item::note(text.as_str()), replace)?;
     eprintln!("Saved note {name}");
@@ -345,18 +386,50 @@ impl EditArgs {
         self.login.username.is_some() || self.login.url.is_some() || self.login.otp
     }
 
-    /// Whether it turns the secret `name` into a login, which takes an
-    /// approval. An error if the secret can't become one.
-    pub fn makes_login(&self, vault: &Vault, name: &str) -> Result<bool> {
-        if !self.touches_login() || vault.kind(name)? != Kind::Secret {
-            return Ok(false);
+    /// An error if it can't be done whatever the item is.
+    pub fn check(&self) -> Result<()> {
+        let inputs = [self.password, self.login.otp, self.notes];
+        if inputs.iter().filter(|&&x| x).count() > 1 && !stdin_is_terminal() {
+            bail!("only one of --password, --otp, and --notes can read from piped stdin at a time");
         }
-        let edit = Edit {
-            changes: vec![Change::MakeLogin],
-            ..Edit::default()
+        if !(self.changes_password()
+            || self.touches_login()
+            || !self.set.is_empty()
+            || !self.unset.is_empty()
+            || self.notes
+            || self.clear_history)
+        {
+            bail!("nothing to change (see `stash edit --help`)");
+        }
+        self.login.check_rules()
+    }
+
+    /// An error if it can't be done to `name`, as far as can be told before
+    /// anyone is asked for an approval or a value.
+    pub fn check_can_edit(&self, vault: &Vault, name: &str) -> Result<()> {
+        if !vault.is_current() {
+            return Err(vault.upgrade_error().into());
+        }
+        let kind = vault.kind(name)?;
+        self.check_kind(name, kind)?;
+        if kind.is_sensitive() {
+            // Its fields can't be read yet. `edit` checks them.
+            return Ok(());
+        }
+        let item = vault.item(name)?;
+        self.check_item(name, &item)?;
+        // Stand-ins that are allowed, for what's asked for later.
+        let typed = Typed {
+            password: self
+                .changes_password()
+                .then(|| Zeroizing::new("a new value".to_owned())),
+            otp: self
+                .login
+                .otp
+                .then(|| Zeroizing::new("JBSWY3DPEHPK3PXP".to_owned())),
+            notes: None,
         };
-        vault.replaces_secret(name, &edit)?;
-        Ok(true)
+        Ok(vault.check_edit(name, &self.changes(&item, typed)?)?)
     }
 
     /// Whether it replaces the value of a secret, which takes an approval.
@@ -378,119 +451,122 @@ impl EditArgs {
     }
 }
 
-pub fn edit(vault: &mut Vault, name: &str, args: &EditArgs) -> Result<()> {
-    let login = &args.login;
-    let changes_password = args.changes_password();
-    let touches_login = args.touches_login();
-    let inputs = [changes_password && !login.generate, login.otp, args.notes];
-    if inputs.iter().filter(|&&x| x).count() > 1 && !stdin_is_terminal() {
-        bail!("only one of --password, --otp, and --notes can read from piped stdin at a time");
-    }
-    if !(changes_password
-        || touches_login
-        || !args.set.is_empty()
-        || !args.unset.is_empty()
-        || args.notes
-        || args.clear_history)
-    {
-        bail!("nothing to change (see `stash edit --help`)");
+/// What an edit asks for.
+struct Typed {
+    password: Option<Zeroizing<String>>,
+    otp: Option<Zeroizing<String>>,
+    notes: Option<Zeroizing<String>>,
+}
+
+impl EditArgs {
+    /// An error if it can't be done to any item of this kind.
+    fn check_kind(&self, name: &str, kind: Kind) -> Result<()> {
+        if kind.is_payment() && self.touches_login() {
+            bail!(
+                "{name} is a {}, which has no username, website, or 2FA",
+                kind
+            );
+        }
+        if kind == Kind::Ssh && (self.touches_login() || self.changes_password()) {
+            bail!(
+                "{name} is an SSH key; to replace it, use `stash ssh generate` or `stash ssh import` with --force"
+            );
+        }
+        if kind == Kind::Note && (self.changes_password() || self.login.otp) {
+            bail!("{name} is a note, which has no password or 2FA");
+        }
+        Ok(())
     }
 
-    let item = vault.item(name)?;
-    // `Vault::edit` has the last word on what's allowed. These checks only
-    // come first so that no secret is asked for before an error.
-    if !vault.is_current() {
-        return Err(vault.upgrade_error().into());
+    /// An error if it can't be done to `item`. `Vault::edit` has the last
+    /// word on what's allowed: these say it in the command's own terms.
+    fn check_item(&self, name: &str, item: &Item) -> Result<()> {
+        for pair in &self.set {
+            let label = pair
+                .split_once('=')
+                .map_or(pair.as_str(), |(l, _)| l)
+                .trim();
+            check_settable(item, label)?;
+        }
+        // A secret's first field *is* its value: removing it would quietly make
+        // the next field the secret.
+        for label in &self.unset {
+            let is_value = item.kind == Kind::Secret
+                && item.labeled(label).is_some_and(|f| {
+                    std::ptr::eq(f, item.fields.first().expect("labeled found a field"))
+                });
+            if is_value {
+                bail!("that's {name}'s value; to delete the item, use `stash rm {name}`");
+            }
+            if item.labeled(label).is_none() {
+                bail!("{name} has no field `{label}`");
+            }
+        }
+        Ok(())
     }
-    for pair in &args.set {
-        let label = pair
-            .split_once('=')
-            .map_or(pair.as_str(), |(l, _)| l)
-            .trim();
-        check_settable(&item, label)?;
-    }
-    // A secret's first field *is* its value: removing it would quietly make
-    // the next field the secret.
-    for label in &args.unset {
-        let is_value = item.kind == Kind::Secret
-            && item.labeled(label).is_some_and(|f| {
-                std::ptr::eq(f, item.fields.first().expect("labeled found a field"))
+
+    fn changes(&self, item: &Item, typed: Typed) -> Result<Edit> {
+        let login = &self.login;
+        let mut edit = Edit::default();
+        // A secret that gains login details becomes a login.
+        if item.kind == Kind::Secret && self.touches_login() {
+            edit.changes.push(Change::MakeLogin);
+        }
+        if let Some(value) = typed.password {
+            edit.changes.push(Change::SetMain { value });
+        }
+        if let Some(username) = &login.username {
+            let kind = if username.contains('@') {
+                FieldKind::Email
+            } else {
+                FieldKind::Text
+            };
+            edit.changes.push(Change::set(USERNAME, kind, username));
+        }
+        if let Some(url) = &login.url {
+            edit.changes.push(Change::set(WEBSITE, FieldKind::Url, url));
+        }
+        if let Some(otp) = &typed.otp {
+            edit.changes
+                .push(Change::set(ONE_TIME_PASSWORD, FieldKind::Otp, otp));
+        }
+        for pair in &self.set {
+            let (label, value) = pair
+                .split_once('=')
+                .with_context(|| format!("--set expects LABEL=VALUE, got `{pair}`"))?;
+            edit.changes.push(Change::Set {
+                label: label.trim().to_owned(),
+                // Updating a visible field keeps its type (a website stays a URL).
+                kind: None,
+                value: Zeroizing::new(value.to_owned()),
             });
-        if is_value {
-            bail!("that's {name}'s value; to delete the item, use `stash rm {name}`");
         }
-        if item.labeled(label).is_none() {
-            bail!("{name} has no field `{label}`");
+        for label in &self.unset {
+            edit.changes.push(Change::Remove {
+                label: label.clone(),
+            });
         }
+        edit.notes = typed.notes;
+        if self.clear_history {
+            edit.changes.push(Change::ClearPasswordHistory);
+        }
+        Ok(edit)
     }
-    if item.kind.is_payment() && touches_login {
-        bail!(
-            "{name} is a {}, which has no username, website, or 2FA",
-            item.kind
-        );
-    }
-    if item.kind == Kind::Ssh && (touches_login || changes_password) {
-        bail!(
-            "{name} is an SSH key; to replace it, use `stash ssh generate` or `stash ssh import` with --force"
-        );
-    }
-    if item.kind == Kind::Note && (changes_password || login.otp) {
-        bail!("{name} is a note, which has no password or 2FA");
-    }
+}
 
-    let mut edit = Edit::default();
-    // A secret that gains login details becomes a login.
-    if item.kind == Kind::Secret && touches_login {
-        edit.changes.push(Change::MakeLogin);
-    }
-    if changes_password {
-        edit.changes.push(Change::SetMain {
-            value: new_password(login)?,
-        });
-    }
-    if let Some(username) = &login.username {
-        let kind = if username.contains('@') {
-            FieldKind::Email
-        } else {
-            FieldKind::Text
-        };
-        edit.changes.push(Change::set(USERNAME, kind, username));
-    }
-    if let Some(url) = &login.url {
-        edit.changes.push(Change::set(WEBSITE, FieldKind::Url, url));
-    }
-    if login.otp {
-        edit.changes
-            .push(Change::set(ONE_TIME_PASSWORD, FieldKind::Otp, &read_otp()?));
-    }
-    for pair in &args.set {
-        let (label, value) = pair
-            .split_once('=')
-            .with_context(|| format!("--set expects LABEL=VALUE, got `{pair}`"))?;
-        edit.changes.push(Change::Set {
-            label: label.trim().to_owned(),
-            // Updating a visible field keeps its type (a website stays a URL).
-            kind: None,
-            value: Zeroizing::new(value.to_owned()),
-        });
-    }
-    for label in &args.unset {
-        edit.changes.push(Change::Remove {
-            label: label.clone(),
-        });
-    }
-    if args.notes {
-        edit.notes = Some(read_text("Notes: ")?);
-    }
-    if args.clear_history {
-        edit.changes.push(Change::ClearPasswordHistory);
-    }
-    // Nobody approved changing a secret, if it became one while this waited
-    // for the new values.
-    if item.kind != Kind::Secret && vault.kind(name)? == Kind::Secret {
-        return Err(stash_core::Error::BecameSecret(name.to_owned()).into());
-    }
-    vault.edit(name, &edit)?;
+/// Make an edit that was approved for the item as it was `seen`.
+pub fn edit(vault: &mut Vault, name: &str, args: &EditArgs, seen: Seen) -> Result<()> {
+    let item = vault.item(name)?;
+    args.check_item(name, &item)?;
+    let typed = Typed {
+        password: args
+            .changes_password()
+            .then(|| new_password(&args.login))
+            .transpose()?,
+        otp: args.login.otp.then(read_otp).transpose()?,
+        notes: args.notes.then(|| read_text("Notes: ")).transpose()?,
+    };
+    vault.edit_approved(name, &args.changes(&item, typed)?, seen)?;
     eprintln!("Updated {name}");
     Ok(())
 }

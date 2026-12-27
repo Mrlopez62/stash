@@ -293,6 +293,34 @@ impl From<bool> for Replace {
     }
 }
 
+/// What the wording of an approval to edit an item rests on, as it was then
+/// (see [`Vault::seen`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    secret: bool,
+    unfinished_rotation: bool,
+}
+
+impl Seen {
+    fn of(stored: &Stored) -> Self {
+        Self {
+            secret: stored.kind() == Kind::Secret,
+            unfinished_rotation: stored.rotation() == Rotation::Unfinished,
+        }
+    }
+
+    /// An error if what was approved isn't what would happen to `name` now.
+    fn check(self, name: &str, now: Self) -> Result<()> {
+        if self == now {
+            Ok(())
+        } else if now.secret && !self.secret {
+            Err(Error::BecameSecret(name.to_owned()))
+        } else {
+            Err(Error::ChangedMeanwhile(name.to_owned()))
+        }
+    }
+}
+
 impl Vault {
     /// Create a new, empty vault at `path`, protected by `password`.
     ///
@@ -640,6 +668,32 @@ impl Vault {
     /// fails with [`Error::AlreadyExists`]. Sensitive items need the
     /// sensitive key ([`Error::SensitiveLocked`] otherwise).
     pub fn edit(&mut self, name: &str, edit: &Edit) -> Result<()> {
+        self.edit_if(name, edit, None)
+    }
+
+    /// [`Vault::edit`], after someone approved it for the item as it was
+    /// `seen`. Another program can change the item while a prompt shows or a
+    /// value is typed, so that's checked in the transaction that saves it:
+    /// otherwise an edit approved as keeping the old key could replace it.
+    pub fn edit_approved(&mut self, name: &str, edit: &Edit, seen: Seen) -> Result<()> {
+        self.edit_if(name, edit, Some(seen))
+    }
+
+    /// The item `name`, as far as approving an edit of it goes. Look before
+    /// wording the prompt, and pass it to [`Vault::edit_approved`].
+    pub fn seen(&self, name: &str) -> Result<Seen> {
+        let stored = self
+            .stored(name, false)?
+            .ok_or_else(|| Error::NotFound(name.to_owned()))?;
+        Ok(Seen::of(&stored))
+    }
+
+    /// An error if `edit` can't be made to `name`. Changes nothing.
+    pub fn check_edit(&self, name: &str, edit: &Edit) -> Result<()> {
+        edit.apply(name, &mut self.item(name)?, unix_now())
+    }
+
+    fn edit_if(&mut self, name: &str, edit: &Edit, seen: Option<Seen>) -> Result<()> {
         validate_name(name)?;
         let new_name = edit.rename.as_deref().unwrap_or(name);
         validate_name(new_name)?;
@@ -648,9 +702,12 @@ impl Vault {
         }
         let sensitive = self.sensitive.as_ref();
         let tx = begin_write(&mut self.conn, &self.keys, sensitive)?;
-        let mut item = read_stored(&tx, &self.keys, sensitive, name, true)?
-            .ok_or_else(|| Error::NotFound(name.to_owned()))?
-            .into_item(name)?;
+        let stored = read_stored(&tx, &self.keys, sensitive, name, true)?
+            .ok_or_else(|| Error::NotFound(name.to_owned()))?;
+        if let Some(seen) = seen {
+            seen.check(name, Seen::of(&stored))?;
+        }
+        let mut item = stored.into_item(name)?;
         edit.apply(name, &mut item, unix_now())?;
         let sealed = seal_item(&self.keys, sensitive, new_name, &item)?;
         if new_name != name {
@@ -683,7 +740,7 @@ impl Vault {
         let stored = self
             .stored(name, false)?
             .ok_or_else(|| Error::NotFound(name.to_owned()))?;
-        Ok(stored.structured().map_or(Rotation::None, Item::rotation))
+        Ok(stored.rotation())
     }
 
     /// Delete the old keys that were confirmed revoked long enough before
@@ -1684,6 +1741,10 @@ enum Stored {
 impl Stored {
     fn kind(&self) -> Kind {
         self.structured().map_or(Kind::Secret, |item| item.kind)
+    }
+
+    fn rotation(&self) -> Rotation {
+        self.structured().map_or(Rotation::None, Item::rotation)
     }
 
     fn structured(&self) -> Option<&Item> {

@@ -319,6 +319,28 @@ struct CallPathTests {
         #expect(model.failures.isEmpty)
     }
 
+    @Test func thePromptSaysWhatThePasswordApproves() async {
+        func needs(_ approves: String) -> BackendError {
+            BackendError(code: -32008, message: "needs the master password", approves: approves)
+        }
+        let model = await opened()
+        backend.script["edit"] = [needs("edit k, correcting its new key and still keeping the old one"),
+                                  needs("edit k, replacing its current value without keeping it")]
+
+        async let saved = model.edit(EditRequest(name: "k", rename: nil, changes: [.undoRotation]))
+        #expect(await prompt()?.purpose == "Edit k, correcting its new key and still keeping the old one")
+        model.answerPassword("hunter2")
+
+        // It changed meanwhile, so that password approved something else.
+        let again = await prompt()
+        #expect(again?.purpose == "Edit k, replacing its current value without keeping it")
+        #expect(again?.wrong == false)
+        model.answerPassword("hunter2")
+
+        #expect(await saved)
+        #expect(backend.sent.filter { $0.hasPrefix("edit") } == ["edit", "edit(hunter2)", "edit(hunter2)"])
+    }
+
     @Test func cancellingThePromptIsSilent() async {
         let model = await opened()
         backend.script["edit"] = [ScriptedBackend.needsPassword]

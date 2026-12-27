@@ -7,6 +7,7 @@ use assert_cmd::Command;
 use assert_cmd::cargo::cargo_bin;
 use predicates::prelude::*;
 use predicates::str::contains;
+use stash_core::{FieldKind, Vault};
 use tempfile::TempDir;
 
 fn stash(dir: &TempDir) -> Command {
@@ -221,4 +222,39 @@ fn saying_its_revoked_finishes_it_at_once() {
     assert!(shown.contains("deletes the old key in 3 days"), "{shown}");
     assert_eq!(ok(&dir, &["rotate"], ""), "");
     refused(&dir, &["rotate", "aws", "--undo"], "", "already confirmed");
+}
+
+#[test]
+fn an_id_filled_in_afterwards_is_undone_with_the_key() {
+    let dir = init();
+    ok(&dir, &["rotate", "aws"], "new-secret");
+    ok(&dir, &["edit", "aws", "--set", "access key id=AKIANEW"], "");
+    ok(&dir, &["rotate", "aws", "--undo"], "");
+    assert_eq!(ok(&dir, &["get", "aws"], ""), "old-secret");
+    assert_eq!(ok(&dir, &["get", "aws#access-key-id"], ""), "AKIAOLD");
+}
+
+/// Every command that opens the vault deletes an old key that's due, also
+/// those that replace the vault's keys.
+#[test]
+fn a_due_old_key_goes_with_passwd_and_rekey() {
+    const PASSWORD: &str = "test-master-password";
+    for command in ["passwd", "rekey"] {
+        let dir = init();
+        ok(&dir, &["rotate", "aws"], "new-secret");
+        let open = || Vault::open(&dir.path().join("vault.db"), PASSWORD.as_bytes()).unwrap();
+        let mut vault = open();
+        let mut item = vault.item("aws").unwrap();
+        item.set("old key revoked", FieldKind::Text, "2026-01-01T00:00:00Z");
+        vault.put("aws/due", &item, false).unwrap();
+        drop(vault);
+        stash(&dir)
+            .arg(command)
+            .env("STASH_NEW_PASSWORD", PASSWORD)
+            .assert()
+            .success();
+        let item = open().item("aws/due").unwrap();
+        assert_eq!(item.primary(), Some("new-secret"));
+        assert!(item.labeled("value before rotation").is_none(), "{command}");
+    }
 }

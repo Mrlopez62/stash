@@ -247,6 +247,36 @@ impl Item {
         Ok(())
     }
 
+    /// Call before an ordinary edit changes or removes the field at `at`.
+    /// While a rotation is unfinished, a visible field's old value is kept
+    /// with the old key, as if the rotation had changed it: its new ID may
+    /// only be filled in afterwards, and undoing has to restore the pair.
+    pub(crate) fn keep_for_undo(&mut self, at: usize) {
+        if at == 0 || self.rotation() != Rotation::Unfinished || !rotatable(&self.fields[at]) {
+            return;
+        }
+        let field = &self.fields[at];
+        let label = format!("{}{BEFORE}", field.label);
+        // Only the first is from before the rotation.
+        if self.labeled(&label).is_none() {
+            let kept = Field::new(&label, field.kind, field.value.clone());
+            self.fields.push(kept);
+        }
+    }
+
+    /// Call before the field at `at` is renamed `to`: its kept old value goes
+    /// with it, or undoing would bring back a second field.
+    pub(crate) fn relabel_kept(&mut self, at: usize, to: &str) {
+        let from = label_key(&format!("{}{BEFORE}", self.fields[at].label));
+        let to = format!("{to}{BEFORE}");
+        if self.rotation() != Rotation::Unfinished || self.labeled(&to).is_some() {
+            return;
+        }
+        if let Some(kept) = self.fields.iter_mut().find(|f| label_key(&f.label) == from) {
+            kept.label = to;
+        }
+    }
+
     /// Drop the old key if it was confirmed revoked long enough ago.
     /// Whether it did.
     pub(crate) fn drop_due_old_key(&mut self, now: u64) -> bool {
@@ -344,6 +374,74 @@ mod tests {
         let mut item = aws();
         item.rotate("aws", "new", &id("AKIAOLD"), NOW).unwrap();
         assert_eq!(value(&item, "access key id before rotation"), None);
+    }
+
+    #[test]
+    fn undoing_restores_fields_edited_since() {
+        let set = |label: &str, value: &str| Change::set(label, FieldKind::Text, value);
+        let apply = |item: &mut Item, change: Change| {
+            edit(vec![change]).apply("aws", item, NOW).unwrap();
+        };
+        // The new key's ID is filled in afterwards, then corrected.
+        let mut item = aws();
+        item.rotate("aws", "new", &[], NOW).unwrap();
+        apply(&mut item, set("access key id", "AKIATYPO"));
+        apply(&mut item, set("access key id", "AKIANEW"));
+        apply(&mut item, set("team", "core"));
+        assert_eq!(
+            value(&item, "access key id before rotation"),
+            Some("AKIAOLD")
+        );
+        assert_eq!(value(&item, "team before rotation"), None);
+        let removed = Change::Remove {
+            label: "team".into(),
+        };
+        apply(&mut item, removed);
+        item.undo_rotation("aws").unwrap();
+        assert_eq!(item, aws());
+
+        // A renamed field keeps its new name, and there's only one.
+        item.rotate("aws", "new", &id("AKIANEW"), NOW).unwrap();
+        let renamed = Change::Relabel {
+            from: "access key id".into(),
+            to: "key id".into(),
+        };
+        apply(&mut item, renamed);
+        item.undo_rotation("aws").unwrap();
+        assert_eq!(value(&item, "key id"), Some("AKIAOLD"));
+        assert_eq!(item.fields.len(), aws().fields.len());
+
+        // Otherwise an edit keeps nothing.
+        apply(&mut item, set("key id", "AKIAOTHER"));
+        assert_eq!(item.fields.len(), aws().fields.len());
+    }
+
+    #[test]
+    fn an_edit_is_saved_only_as_it_was_approved() {
+        let (_dir, mut v) = vault();
+        let main = |value: &str| {
+            edit(vec![Change::SetMain {
+                value: Zeroizing::new(value.into()),
+            }])
+        };
+        v.add("k", b"old", false).unwrap();
+        v.edit("k", &rotate("new")).unwrap();
+        let correcting = v.seen("k").unwrap();
+        v.edit_approved("k", &main("newer"), correcting).unwrap();
+
+        // Undone while the approved edit waits: it would replace the old key.
+        v.edit("k", &edit(vec![Change::UndoRotation])).unwrap();
+        let refused = v.edit_approved("k", &main("typed"), correcting);
+        assert!(matches!(refused, Err(Error::ChangedMeanwhile(_))));
+        assert_eq!(v.item("k").unwrap().primary(), Some("old"));
+
+        // And a login that became a secret.
+        v.put("l", &Item::login(None, "pw", None), false).unwrap();
+        let login = v.seen("l").unwrap();
+        v.add("l", b"key", true).unwrap();
+        let refused = v.edit_approved("l", &main("typed"), login);
+        assert!(matches!(refused, Err(Error::BecameSecret(_))));
+        assert_eq!(v.item("l").unwrap().primary(), Some("key"));
     }
 
     #[test]

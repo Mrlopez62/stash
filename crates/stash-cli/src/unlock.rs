@@ -249,8 +249,8 @@ impl<P: Prompt> Guard<P> {
         self.expire();
         match &mut self.unlocked {
             None => {
-                let vault = Vault::open(&self.path, password)?;
-                crate::key_change::opened(&self.path, &vault);
+                let mut vault = Vault::open(&self.path, password)?;
+                crate::key_change::opened(&self.path, &mut vault);
                 self.adopt(vault);
             }
             Some((vault, _)) => {
@@ -311,8 +311,8 @@ impl<P: Prompt> Guard<P> {
     fn unlock(&mut self, reason: &str) -> Result<bool, Refusal> {
         let (mut vault, approved) = match &self.policy.password {
             Password::Unlocks(password) | Password::Approves(password) => {
-                let vault = Vault::open(&self.path, password.as_bytes())?;
-                crate::key_change::opened(&self.path, &vault);
+                let mut vault = Vault::open(&self.path, password.as_bytes())?;
+                crate::key_change::opened(&self.path, &mut vault);
                 let approves = matches!(self.policy.password, Password::Approves(_));
                 (vault, approves)
             }
@@ -344,7 +344,7 @@ impl<P: Prompt> Guard<P> {
 }
 
 /// Tidying up at an unlock: if it can't be written now, the next one tries.
-fn delete_due_old_keys(vault: &mut Vault) {
+pub fn delete_due_old_keys(vault: &mut Vault) {
     let _ = vault.delete_due_old_keys(stash_core::unix_now());
 }
 
@@ -512,6 +512,7 @@ pub mod testing {
         decline_after: Option<usize>,
         stale: bool,
         not_set_up: bool,
+        unavailable: bool,
         main_only: bool,
         password: Option<String>,
         reasons: Vec<String>,
@@ -533,6 +534,10 @@ pub mod testing {
         /// Act as if Touch ID unlock isn't set up for the vault.
         pub fn not_set_up(&self, not_set_up: bool) {
             self.0.lock().unwrap().not_set_up = not_set_up;
+        }
+        /// Act as if this Mac has no Touch ID to use, even just to approve.
+        pub fn unavailable(&self, unavailable: bool) {
+            self.0.lock().unwrap().unavailable = unavailable;
         }
         /// Answer with the main key alone, like Touch ID data from before
         /// the sensitive key.
@@ -575,6 +580,9 @@ pub mod testing {
 
         fn confirm(&mut self, reason: &str) -> Result<(), Refusal> {
             let mut s = self.0.lock().unwrap();
+            if s.unavailable {
+                return Err(Refusal::Unavailable("no Touch ID here".into()));
+            }
             s.reasons.push(reason.to_owned());
             if s.decline || s.decline_after.is_some_and(|n| s.reasons.len() > n) {
                 return Err(Refusal::Declined);

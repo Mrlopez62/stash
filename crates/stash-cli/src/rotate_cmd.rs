@@ -89,11 +89,14 @@ pub fn secret_edit_wording(
     (!parts.is_empty()).then(|| parts.join(", and "))
 }
 
-/// What `stash edit` says when it unlocks the vault, before it can tell
-/// whether `name` is a secret.
+/// What `stash edit` says when it unlocks the vault. It can't tell yet what
+/// `name` is, so this has to be true of any item: a login keeps its last
+/// password, and a secret may hold an old key.
 pub fn edit_purpose(name: &str, changes_password: bool, touches_login: bool) -> String {
     let edit = if changes_password {
-        edit_wording(name, Rotation::None)
+        format!(
+            "edit {name}, replacing its current value, which is kept only if it's a login, and still keeping any old key from a rotation"
+        )
     } else {
         format!("edit {name}")
     };
@@ -113,6 +116,12 @@ pub fn delete_wording(name: &str) -> String {
 /// github/token".
 pub fn overwrite_wording(add: &str) -> String {
     format!("{add}, replacing any item already there without keeping it")
+}
+
+/// The same for a login, before the vault is open: if one is already there,
+/// its password goes to the new one's history.
+pub fn overwrite_with_login_wording(add: &str) -> String {
+    format!("{add}, replacing any item already there and keeping only a login's old password")
 }
 
 /// What `--force` may replace once the vault is open: a secret, only if

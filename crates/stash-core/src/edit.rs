@@ -189,6 +189,9 @@ fn set(item: &mut Item, label: &str, kind: Option<FieldKind>, value: &str) -> Re
             .insert(codes.unwrap_or(item.fields.len()), field);
         return item.check_secret();
     };
+    if item.fields[at].value != value {
+        item.keep_for_undo(at);
+    }
     let field = &mut item.fields[at];
     if let Some(kind) = kind
         && (kind.is_sensitive() || !field.kind.is_sensitive())
@@ -246,6 +249,7 @@ fn remove(name: &str, item: &mut Item, label: &str) -> Result<()> {
             "`{label}` is {name}'s value, so it can't be removed"
         )));
     }
+    item.keep_for_undo(at);
     item.fields.remove(at);
     Ok(())
 }
@@ -262,6 +266,7 @@ fn relabel(name: &str, item: &mut Item, from: &str, to: &str) -> Result<()> {
         )));
     }
     check_free(item, at, to)?;
+    item.relabel_kept(at, to);
     item.fields[at].label = to.to_owned();
     field::check(item.kind, &item.fields[at])
 }

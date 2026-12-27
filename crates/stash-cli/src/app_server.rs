@@ -59,6 +59,9 @@ mod code {
 struct Failure {
     code: i64,
     message: String,
+    /// What a password would approve, where the app has to ask for one (or
+    /// for another), if its own words for the request don't say all of it.
+    approves: Option<String>,
 }
 
 impl Failure {
@@ -66,6 +69,7 @@ impl Failure {
         Self {
             code,
             message: message.into(),
+            approves: None,
         }
     }
 
@@ -163,6 +167,8 @@ struct Server<P: Prompt> {
     guard: Guard<P>,
     /// Which passwords were in breaches, for this run of the app.
     breaches: Breaches,
+    /// What the app was told the password it's asking for approves.
+    asked: Option<String>,
 }
 
 impl<P: Prompt> Server<P> {
@@ -180,6 +186,7 @@ impl<P: Prompt> Server<P> {
             vault_path,
             idle_timeout,
             breaches: Breaches::default(),
+            asked: None,
         }
     }
 
@@ -234,7 +241,14 @@ impl<P: Prompt> Server<P> {
         };
         Some(match reply {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err(f) => error(id, f.code, &f.message),
+            Err(f) => {
+                let mut reply = error(id, f.code, &f.message);
+                if let Some(approves) = f.approves {
+                    reply["error"]["data"] = json!({ "approves": approves });
+                    self.asked = Some(approves);
+                }
+                reply
+            }
         })
     }
 
@@ -258,18 +272,32 @@ impl<P: Prompt> Server<P> {
     }
 
     /// The unlocked vault for one request that has to be approved, in the
-    /// same ways.
+    /// same ways. `wording` says what for. Where the app asks for the
+    /// password, it shows that too, so one typed for something else isn't
+    /// taken: the app has to ask again.
     fn approved_vault(
         &mut self,
         params: &Value,
-        reason: &str,
+        wording: &str,
     ) -> std::result::Result<Open<'_, P>, Failure> {
+        const WHAT: &str = "Replacing, renaming, or deleting a secret needs";
+        let refused = |refusal| {
+            let mut failure = asking_failure(refusal, WHAT);
+            if matches!(failure.code, code::NEEDS_PASSWORD | code::WRONG_PASSWORD) {
+                failure.approves = Some(wording.to_owned());
+            }
+            failure
+        };
+        let asked = self.asked.take();
+        if params.get("password").is_some() && asked.is_some_and(|asked| asked != wording) {
+            return Err(refused(Some(Refusal::NotSetUp)));
+        }
         let needs = Needs {
             approval: true,
             sensitive: false,
         };
-        self.asking_vault(params, reason, needs)
-            .map_err(|why| asking_failure(why, "Replacing, renaming, or deleting a secret needs"))
+        let reason = format!("{wording}, in the stash app");
+        self.asking_vault(params, &reason, needs).map_err(refused)
     }
 
     fn asking_vault(
@@ -352,8 +380,8 @@ impl<P: Prompt> Server<P> {
         let password = password_param(params)?;
         let helper = touchid::helper()
             .ok_or_else(|| Failure::new(code::FAILED, "the Touch ID helper is missing"))?;
-        let vault = Vault::open(&self.vault_path, password.as_bytes())?;
-        crate::key_change::opened(&self.vault_path, &vault);
+        let mut vault = Vault::open(&self.vault_path, password.as_bytes())?;
+        crate::key_change::opened(&self.vault_path, &mut vault);
         touchid::enroll(&helper, &self.vault_path, &vault.keys())?;
         Ok(json!({}))
     }
@@ -464,14 +492,19 @@ impl<P: Prompt> Server<P> {
             let reason = format!("save changes to “{name}” in the stash app");
             self.sensitive_vault(params, &reason)?.edit(&name, &edit)?;
         } else {
-            let wording = secret_edit_wording(&*self.vault()?, &name, &edit)?;
+            let (seen, wording) = {
+                let vault = self.vault()?;
+                // First, so that a change after it is noticed.
+                let seen = vault.seen(&name)?;
+                (seen, secret_edit_wording(&vault, &name, &edit)?)
+            };
             if let Some(wording) = wording {
                 // It changes the key your commands use, or would let the next
                 // edit do so without asking, so an unlock isn't enough.
-                let reason = format!("{wording}, in the stash app");
-                self.approved_vault(params, &reason)?.edit(&name, &edit)?;
+                self.approved_vault(params, &wording)?
+                    .edit_approved(&name, &edit, seen)?;
             } else {
-                self.vault()?.edit(&name, &edit)?;
+                self.vault()?.edit_approved(&name, &edit, seen)?;
             }
         }
         Ok(json!({}))
@@ -531,8 +564,7 @@ impl<P: Prompt> Server<P> {
         };
         if asks {
             let wording = rotate_cmd::delete_wording(&name);
-            let reason = format!("{wording}, in the stash app");
-            self.approved_vault(params, &reason)?.remove(&name)?;
+            self.approved_vault(params, &wording)?.remove(&name)?;
         } else {
             self.vault()?.remove(&name)?;
         }
@@ -1335,6 +1367,61 @@ mod tests {
         typed["password"] = json!("correct horse");
         f.ok("edit", typed);
         assert_eq!(f.ok("reveal", value)["value"], "typed");
+    }
+
+    #[test]
+    fn the_password_approves_only_what_was_asked() {
+        let mut f = Fixture::new();
+        f.ok(
+            "save",
+            json!({ "name": "k", "kind": "secret", "fields": [
+            { "label": "value", "kind": "concealed", "value": "one" }] }),
+        );
+        let edit = |change: Value, password: Option<&str>| {
+            let mut params = json!({ "name": "k", "edit": { "changes": [change] } });
+            if let Some(password) = password {
+                params["password"] = json!(password);
+            }
+            params
+        };
+        let main = |password| edit(json!({ "op": "set_main", "value": "typed" }), password);
+        let change = |op: &str| edit(json!({ "op": op, "value": "two" }), Some("correct horse"));
+        let undo = edit(json!({ "op": "undo_rotation" }), Some("correct horse"));
+        let refused = |f: &mut Fixture, params: Value| {
+            let error = f.call("edit", params)["error"].clone();
+            (error["code"].clone(), error["data"]["approves"].clone())
+        };
+        let correcting = "edit k, correcting its new key and still keeping the old one";
+        let replacing = "edit k, replacing its current value without keeping it";
+
+        f.prompt.unavailable(true);
+        f.ok("edit", change("rotate"));
+        assert_eq!(
+            refused(&mut f, main(None)),
+            (json!(code::NEEDS_PASSWORD), json!(correcting))
+        );
+        assert_eq!(
+            refused(&mut f, main(Some("wrong"))),
+            (json!(code::WRONG_PASSWORD), json!(correcting))
+        );
+        // The rotation is undone elsewhere while the app's prompt is open.
+        let mut other = Vault::open(&f.server.vault_path, b"correct horse").unwrap();
+        let undone: Edit = serde_json::from_value(undo["edit"].clone()).unwrap();
+        other.edit("k", &undone).unwrap();
+        assert_eq!(
+            refused(&mut f, main(Some("correct horse"))),
+            (json!(code::NEEDS_PASSWORD), json!(replacing))
+        );
+        let value = json!({ "name": "k", "field": "value" });
+        assert_eq!(f.ok("reveal", value.clone())["value"], "one");
+        // Asked again, it's approved as it is now.
+        f.ok("edit", main(Some("correct horse")));
+        assert_eq!(f.ok("reveal", value)["value"], "typed");
+        let deleting = f.call("delete", json!({ "name": "k" }));
+        assert_eq!(
+            deleting["error"]["data"]["approves"],
+            "delete k, which can't be undone"
+        );
     }
 
     #[test]

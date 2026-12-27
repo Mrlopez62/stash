@@ -77,6 +77,10 @@ pub enum Error {
         "`{0}` became a secret in the meantime, so nothing was changed. Run this again to approve replacing it"
     )]
     BecameSecret(String),
+    #[error(
+        "`{0}` changed in the meantime, so nothing was saved. Try again to approve changing it as it is now"
+    )]
+    ChangedMeanwhile(String),
     #[error("invalid secret name `{0}`: {1}")]
     InvalidName(String, &'static str),
     #[error("a vault already exists at {0}")]

@@ -207,8 +207,9 @@ final class AppModel: ObservableObject {
     /// nothing to show for it: the vault was locked (the lock screen is up),
     /// the user cancelled Touch ID or the password prompt, or it failed and
     /// `failures[place]` says why. Where the backend needs the master
-    /// password, this asks for it in `place`, naming `purpose`, and runs
-    /// `request` again with it; the password is used for that request only.
+    /// password, this asks for it in `place` and runs `request` again with
+    /// it; the password is used for that request only. The prompt says what
+    /// the backend says it approves, as Touch ID would, or else `purpose`.
     private func call<T>(
         _ place: Place = .window,
         _ purpose: String = "Continue",
@@ -223,6 +224,7 @@ final class AppModel: ObservableObject {
         }
         failures[place] = nil
         var password: String?
+        var purpose = purpose
         let promptID = UUID()
         while true {
             do {
@@ -234,6 +236,7 @@ final class AppModel: ObservableObject {
                 // The user dismissed Touch ID: not an error worth shouting about.
                 return nil
             } catch let e as BackendError where e.needsPassword || (e.isWrongPassword && password != nil) {
+                if let approves = e.approves { purpose = approves.prefix(1).uppercased() + approves.dropFirst() }
                 guard let typed = await askPassword(promptID, place, purpose, wrong: e.isWrongPassword) else { return nil }
                 password = typed
             } catch {

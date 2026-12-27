@@ -9,6 +9,7 @@ use std::process::Output;
 
 use assert_cmd::Command;
 use assert_cmd::cargo::cargo_bin;
+use stash_core::Vault;
 use tempfile::TempDir;
 
 const PASSWORD: &str = "test-master-password";
@@ -311,6 +312,7 @@ fn without_a_session_one_unlock_covers_the_whole_request() {
 const ROTATE_PIPED: &str = "replace the key your commands get from token with one from another program, not typed by you, and keep the old one";
 const UNDO: &str = "put the old key back in token, which is still unsafe if it leaked";
 const EDIT: &str = "edit token, replacing its current value without keeping it";
+const EDIT_LOCKED: &str = "edit token, replacing its current value, which is kept only if it's a login, and still keeping any old key from a rotation";
 const OVERWRITE: &str = "add token, replacing any item already there without keeping it";
 
 #[test]
@@ -349,7 +351,11 @@ fn changing_a_key_your_commands_use_asks_once_and_says_why() {
         &[
             (&["rotate", "token"], "tok_7", &[&unlock(ROTATE_PIPED)]),
             (&["rotate", "token", "--undo"], "", &[&unlock(UNDO)]),
-            (&["edit", "token", "--password"], "t", &[&unlock(EDIT)]),
+            (
+                &["edit", "token", "--password"],
+                "t",
+                &[&unlock(EDIT_LOCKED)],
+            ),
             (&["add", "token", "--force"], "t2", &[&unlock(OVERWRITE)]),
             (
                 &["rm", "token"],
@@ -388,12 +394,27 @@ fn making_a_secret_a_login_asks_but_editing_a_login_doesnt() {
     // A locked vault can't tell yet what the item is.
     f.check(
         "0",
-        &[(
-            &["edit", "third", "--username", "me"],
-            "",
-            &["unlock your vault for “edit third, turning it into a login if it's a secret”"],
-        )],
+        &[
+            (
+                &["edit", "third", "--username", "me"],
+                "",
+                &["unlock your vault for “edit third, turning it into a login if it's a secret”"],
+            ),
+            (
+                &["edit", "third", "--password"],
+                "y",
+                &["unlock your vault for “edit third, replacing its current value, which is kept only if it's a login, and still keeping any old key from a rotation”"],
+            ),
+            (
+                &["add", "third", "--login", "--force"],
+                "z",
+                &["unlock your vault for “add third, replacing any item already there and keeping only a login's old password”"],
+            ),
+        ],
     );
+    // As they said, both passwords are in the login's history.
+    let vault = Vault::open(&f.dir.path().join("vault.db"), PASSWORD.as_bytes()).unwrap();
+    assert_eq!(vault.item("third").unwrap().password_history.len(), 2);
 }
 
 #[test]
@@ -416,6 +437,38 @@ fn what_cant_be_done_is_refused_before_asking() {
     refused(&["rotate", "nope"], "no secret named");
     refused(&["rm", "nope"], "no secret named");
     refused(&["rotate", "token", "--undo"], "no unfinished rotation");
+    let binary = f
+        .stash("30")
+        .args(["add", "blob"])
+        .write_stdin([0xff])
+        .output();
+    assert!(binary.unwrap().status.success());
+    refused(&["edit", "blob", "--password"], "holds binary data");
+    for (change, says) in [
+        (&["--set", "replaced on=x"][..], "stash rotate"),
+        (&["--set", "key page=http://a.example"], "https"),
+        (&["--set", "team"], "LABEL=VALUE"),
+        (&["--unset", "nope"], "no field"),
+        (&["--unset", "value"], "stash rm token"),
+        (&["--otp"], "only one of"),
+    ] {
+        refused(&[&["edit", "token", "--password"], change].concat(), says);
+    }
+    refused(
+        &["edit", "token", "--generate", "--length", "1"],
+        "password",
+    );
+    refused(&["edit", "cards/visa", "--username", "me"], "no username");
+    let add = |more: &[&'static str]| [&["add", "token", "--force"], more].concat();
+    for (more, says) in [
+        (&["--username", "me"][..], "need --login"),
+        (&["--login", "--otp"], "stdin can supply"),
+        (&["--card", "--expiry", "13/99"], "expiry"),
+        (&["--bank", "--routing", "123"], "routing"),
+    ] {
+        refused(&add(more), says);
+    }
+    refused(&["ssh", "generate", "token"], "already exists");
     f.run("30", &["rotate", "token"], "tok_2");
     for args in [
         &["rotate", "token"][..],
@@ -496,6 +549,60 @@ fn a_secret_added_while_a_command_waits_isnt_replaced() {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "key", "{args:?}");
     }
     assert_eq!(f.prompts().len(), before);
+}
+
+/// The prompt says the old key is still kept. If it's put back before the
+/// new value is typed, that would replace it.
+#[test]
+fn an_edit_isnt_saved_if_the_rotation_was_undone_meanwhile() {
+    let f = Fixture::new();
+    f.run("30", &["rotate", "token"], "tok_new");
+    let mut cmd = f.configure(std::process::Command::new(cargo_bin("stash")), "30");
+    cmd.args(["edit", "token", "--password"]);
+    let undo = || {
+        let (_, out) = f.run("30", &["rotate", "token", "--undo"], "");
+        assert!(out.status.success(), "{out:?}");
+        "typed".to_owned()
+    };
+    let step = terminal::Step {
+        prompt: "Password",
+        hidden: true,
+        answer: Box::new(undo),
+    };
+    let (shown, status) = terminal::run(cmd, &mut [step]);
+    assert!(
+        !status.success() && shown.contains("changed in the meantime"),
+        "{shown}"
+    );
+    let (_, out) = f.run("30", &["get", "token"], "");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "tok_123");
+}
+
+#[test]
+fn a_secret_added_while_an_ssh_import_waits_isnt_replaced() {
+    let f = Fixture::new();
+    f.file(
+        "key.pem",
+        include_str!("../../stash-core/tests/data/ed25519-encrypted"),
+    );
+    let mut cmd = f.configure(std::process::Command::new(cargo_bin("stash")), "30");
+    cmd.args(["ssh", "import", "later", "key.pem", "--force"]);
+    let step = terminal::Step {
+        prompt: "Passphrase for",
+        hidden: true,
+        answer: Box::new(|| {
+            let (_, out) = f.run("30", &["add", "later"], "key");
+            assert!(out.status.success(), "{out:?}");
+            "correct horse".to_owned()
+        }),
+    };
+    let (shown, status) = terminal::run(cmd, &mut [step]);
+    assert!(
+        !status.success() && shown.contains("became a secret"),
+        "{shown}"
+    );
+    let (_, out) = f.run("30", &["get", "later"], "");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "key");
 }
 
 #[test]

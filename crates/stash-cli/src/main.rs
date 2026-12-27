@@ -504,10 +504,29 @@ fn run(cli: Cli) -> Result<ExitCode> {
             payment,
         } => {
             stash_core::validate_name(&name)?;
+            let structured = login || note || card || bank;
+            if login {
+                fields.check_new()?;
+            } else if card {
+                payment.check_card()?;
+            } else if bank {
+                payment.check_bank()?;
+            } else if !note
+                && (fields.username.is_some()
+                    || fields.url.is_some()
+                    || fields.otp
+                    || fields.generate)
+            {
+                bail!("--username, --url, --otp, and --generate need --login");
+            }
             // Replacing a secret changes the key your commands use.
             let add = format!("add {name}");
             let wording = rotate_cmd::overwrite_wording(&add);
-            let purpose = if force { wording.clone() } else { add };
+            let purpose = match (force, login) {
+                (false, _) => add,
+                (true, false) => wording.clone(),
+                (true, true) => rotate_cmd::overwrite_with_login_wording(&add),
+            };
             // Settled before the prompt, since what's there can change while
             // this waits for the new value.
             let replace = Cell::new(Replace::Nothing);
@@ -515,6 +534,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 if force {
                     replace.set(rotate_cmd::overwrites(vault, &name)?);
                 }
+                items::check_can_add(vault, &name, replace.get(), structured)?;
                 Ok((replace.get() == Replace::Anything).then(|| wording.clone()))
             });
             let mut vault = approval::open(&path, &request)?;
@@ -528,16 +548,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else if note {
                 items::add_note(&mut vault, &name, replace)?;
             } else {
-                if fields.username.is_some()
-                    || fields.url.is_some()
-                    || fields.otp
-                    || fields.generate
-                {
-                    bail!("--username, --url, --otp, and --generate need --login");
-                }
-                if !force && vault.contains(&name)? {
-                    bail!("{name} already exists (use --force to overwrite)");
-                }
                 let value = read_value(&name)?;
                 vault.add(&name, &value, replace)?;
                 eprintln!("Saved {name}");
@@ -545,10 +555,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::Edit { name, args } => {
             stash_core::validate_name(&name)?;
+            args.check()?;
             let purpose =
                 rotate_cmd::edit_purpose(&name, args.changes_password(), args.touches_login());
+            // What the prompt's wording is based on, which can change while
+            // this waits for the new value.
+            let seen = Cell::new(None);
             let request = Request::new(purpose).items([name.as_str()]).look(|vault| {
-                let login = args.makes_login(vault, &name)?;
+                seen.set(Some(vault.seen(&name)?));
+                args.check_can_edit(vault, &name)?;
+                let login = args.touches_login() && vault.kind(&name)? == Kind::Secret;
                 let value = if args.replaces_secret(vault, &name)? {
                     Some(rotate_cmd::edit_wording(&name, vault.rotation(&name)?))
                 } else {
@@ -557,7 +573,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 Ok(rotate_cmd::secret_edit_wording(&name, value, login, None))
             });
             let mut vault = approval::open(&path, &request)?;
-            items::edit(&mut vault, &name, &args)?;
+            let seen = seen.get().expect("an open request has looked");
+            items::edit(&mut vault, &name, &args, seen)?;
         }
         Command::Rotate { args } => rotate_cmd::rotate(&args, &path)?,
         Command::Show { name, reveal } => {
@@ -850,15 +867,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     force,
                 } => {
                     stash_core::validate_name(&name)?;
-                    let request = ssh_cmd::adding(format!("add SSH key {name}"), &name, force);
+                    let replace = Cell::new(Replace::Nothing);
+                    let add = format!("add SSH key {name}");
+                    let request = ssh_cmd::adding(add, &name, force, &replace);
                     let mut vault = approval::open(&path, &request)?;
-                    ssh_cmd::generate(&mut vault, &name, comment.as_deref(), force)?;
+                    ssh_cmd::generate(&mut vault, &name, comment.as_deref(), replace.get())?;
                 }
                 SshAction::Import { name, file, force } => {
                     stash_core::validate_name(&name)?;
-                    let request = ssh_cmd::adding(format!("import SSH key {name}"), &name, force);
+                    let replace = Cell::new(Replace::Nothing);
+                    let add = format!("import SSH key {name}");
+                    let request = ssh_cmd::adding(add, &name, force, &replace);
                     let mut vault = approval::open(&path, &request)?;
-                    ssh_cmd::import(&mut vault, &name, &file, force)?;
+                    ssh_cmd::import(&mut vault, &name, &file, replace.get())?;
                 }
                 SshAction::Public { name } => {
                     let vault =
@@ -906,19 +927,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
         },
         Command::Upgrade => {
             let password = read_password(&path, "upgrade the vault")?;
-            let vault = Vault::open(&path, password.as_bytes())?;
-            if vault.upgrade_backup().is_some() {
-                key_change::opened(&path, &vault);
-            } else if !vault.is_current() {
+            let mut vault = Vault::open(&path, password.as_bytes())?;
+            key_change::opened(&path, &mut vault);
+            if !vault.is_current() {
                 return Err(vault.upgrade_error().into());
-            } else {
+            }
+            if vault.upgrade_backup().is_none() {
                 eprintln!("Your vault is already in the current format.");
             }
         }
         Command::Passwd => {
             let password = read_password(&path, "change the master password")?;
             let mut vault = Vault::open(&path, password.as_bytes())?;
-            key_change::opened(&path, &vault);
+            key_change::opened(&path, &mut vault);
             let new = match std::env::var("STASH_NEW_PASSWORD") {
                 Ok(p) => Zeroizing::new(p),
                 Err(_) => {
@@ -941,7 +962,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Rekey => {
             let password = read_password(&path, "replace the vault's keys")?;
             let mut vault = Vault::open(&path, password.as_bytes())?;
-            key_change::opened(&path, &vault);
+            key_change::opened(&path, &mut vault);
             key_change::replace(&path, &mut vault, password.as_bytes(), None)?;
             eprintln!("Replaced the vault's keys and re-encrypted every item.");
         }

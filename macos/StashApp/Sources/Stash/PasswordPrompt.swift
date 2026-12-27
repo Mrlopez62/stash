@@ -17,6 +17,8 @@ struct PasswordPromptForm: View {
                 Text(prompt.purpose)
                     .font(.plex(13.5, weight: .semibold))
                     .foregroundStyle(Color.ink)
+                    // It says what's lost, so it's never cut short.
+                    .fixedSize(horizontal: false, vertical: true)
             } icon: {
                 Image(systemName: "lock")
                     .foregroundStyle(Color.inkSecondary)

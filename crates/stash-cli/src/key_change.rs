@@ -20,11 +20,13 @@ use std::path::{Path, PathBuf};
 
 use stash_core::Vault;
 
-use crate::{agent, audit, touchid, trust};
+use crate::{agent, audit, touchid, trust, unlock};
 
 /// After an unlock with the master password: if it upgraded the vault,
-/// say so, and bring sessions and Touch ID along.
-pub fn opened(path: &Path, vault: &Vault) {
+/// say so, and bring sessions and Touch ID along. Like any unlock, it also
+/// deletes the old keys that are due.
+pub fn opened(path: &Path, vault: &mut Vault) {
+    unlock::delete_due_old_keys(vault);
     // Most unlocks upgrade nothing: look nothing up for them.
     if let Some(backup) = vault.upgrade_backup() {
         KeyHolders::default().upgraded(path, vault, backup);
@@ -317,9 +319,9 @@ mod tests {
 
     #[test]
     fn an_unlock_that_upgraded_nothing_changes_nothing() {
-        let s = Setup::new(|dir| fake_helper(dir, true));
+        let mut s = Setup::new(|dir| fake_helper(dir, true));
         let (touch_id, log) = (s.touch_id(), s.audit_log());
-        opened(&s.path, &s.vault);
+        opened(&s.path, &mut s.vault);
         assert_eq!(s.touch_id(), touch_id);
         assert_eq!(s.audit_log(), log);
         assert!(s.trusted_files_kept());
