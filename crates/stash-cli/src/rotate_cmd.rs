@@ -184,9 +184,9 @@ fn check_can_rotate(vault: &Vault, name: &str) -> Result<()> {
     if kind != Kind::Secret {
         bail!("{name} is a {kind} item; only secrets, like API keys and tokens, can be rotated");
     }
-    if vault.rotation(name)? == Rotation::Unfinished {
-        return Err(stash_core::Error::UnfinishedRotation(name.to_owned()).into());
-    }
+    vault
+        .rotation(name)?
+        .check_can_start(name, stash_core::unix_now())?;
     // Binary secrets can't be edited either.
     vault.item(name)?;
     Ok(())

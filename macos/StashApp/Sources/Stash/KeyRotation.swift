@@ -30,9 +30,9 @@ struct KeyReplacement: Identifiable {
     var id: String { name }
 
     /// Nil if the item's key can't be replaced now: it isn't a secret, it's
-    /// binary, or its last rotation is unfinished.
+    /// binary, or it still keeps its last old key.
     init?(_ detail: ItemDetail) {
-        guard let rotation = detail.rotation, rotation.state != .unfinished else { return nil }
+        guard let rotation = detail.rotation, rotation.canReplace else { return nil }
         name = detail.name
         valueLabel = detail.fields.first?.label ?? "value"
         keyPage = rotation.keyPageURL
@@ -385,6 +385,10 @@ struct OldKeyPanel: View {
                     Text("Old key").font(.plex(13, weight: .semibold)).foregroundStyle(Color.ink)
                     Text(rotation.deletedOn.map { "You said it's revoked. stash deletes it after \($0)." } ?? "You said it's revoked.")
                         .modifier(Prose())
+                    if !rotation.canReplace {
+                        Text("This secret's key can't be replaced again before then. If the new key leaks, revoke it, then change the value with Edit.")
+                            .modifier(Prose())
+                    }
                 }
             }
             VStack(spacing: 0) {
@@ -405,7 +409,7 @@ struct OldKeyPanel: View {
         .confirmationDialog("Is the old key revoked where you made it?", isPresented: $confirmRevoked) {
             Button("It's Revoked") { Task { _ = await model.confirmRevoked(detail.name) } }
         } message: {
-            Text("stash can't check. It deletes the old key in 3 days, and you can't put it back into use after this.")
+            Text("stash can't check. It deletes the old key in 3 days, and until then you can't put it back into use or replace this key again.")
         }
         .confirmationDialog("Put the old key back?", isPresented: $confirmUndo) {
             Button("Put Old Key Back") { Task { _ = await model.putOldKeyBack(detail.name) } }

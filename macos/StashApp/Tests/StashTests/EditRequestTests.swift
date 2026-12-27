@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import Stash
 
@@ -50,6 +51,15 @@ struct EditRequestTests {
         ])
         #expect(draft.searchCommand == "grep -rnF 'stash://aws' .")
         #expect(KeyReplacement(github) == nil)
+    }
+
+    @Test func aKeyCantBeReplacedWhileItsLastOldOneIsKept() {
+        let now = Int(Date().timeIntervalSince1970)
+        #expect(RotationInfo().canReplace)
+        #expect(!RotationInfo(state: .unfinished).canReplace)
+        #expect(!RotationInfo(state: .revoked, deleteAt: now + 60).canReplace)
+        // It's due, and the next unlock deletes it.
+        #expect(RotationInfo(state: .revoked, deleteAt: now - 60).canReplace)
     }
 
     @Test func anUntouchedFormSendsNothing() {

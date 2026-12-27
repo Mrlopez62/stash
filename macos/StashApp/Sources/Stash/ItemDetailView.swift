@@ -36,10 +36,10 @@ struct InspectorView: View {
                             .disabled(detail.binary)
                         Menu {
                             Button("Copy reference") { model.copyPlain("stash://\(detail.name)", label: "reference") }
-                            if detail.rotation != nil {
-                                // The banner says how to finish an unfinished one.
+                            if let rotation = detail.rotation {
+                                // If it can't be, the old key's panel says why.
                                 Button("Replace Key…") { model.replacing = KeyReplacement(detail) }
-                                    .disabled(unfinished)
+                                    .disabled(!rotation.canReplace)
                             }
                             Divider()
                             Button("Delete Item…", role: .destructive) { confirmDelete = true }

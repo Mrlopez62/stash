@@ -220,7 +220,7 @@ stash rotate                          # rotations you haven't finished
 In the Mac app, choose **Replace Key…** from the secret's `…` menu. A secret with an unfinished rotation is marked in the list.
 
 - **You make and revoke keys at the provider;** stash never contacts it. A leak ends when the old key is revoked, so stash keeps the rotation unfinished until you say it is.
-- **The old key is kept** as `github/token#value-before-rotation`, and deleted 3 days after you confirm it's revoked. While a rotation is unfinished, the item can't be deleted or overwritten.
+- **The old key is kept** as `github/token#value-before-rotation`, and deleted 3 days after you confirm it's revoked. While a rotation is unfinished, the item can't be deleted or overwritten. It can't be rotated again until the old key is deleted; if the new key leaks before then, revoke it and use `stash edit github/token --password`.
 - **It shows where the key was used,** as far as the audit log knows. That leaves out what you ran yourself, so it also gives you a `grep` for your projects.
 - **Key pairs change together.** Keep the ID as a field on the secret (`stash edit aws/key --set 'access key id=AKIA…'`), and `stash rotate` asks for both.
 - **From another program,** without the new key being shown to you or an AI agent:

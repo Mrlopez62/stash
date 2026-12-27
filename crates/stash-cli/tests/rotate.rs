@@ -93,6 +93,17 @@ fn confirming_finishes_it_and_keeps_the_old_key_for_now() {
         "old-secret"
     );
     refused(&dir, &["rotate", "aws", "--undo"], "", "already confirmed");
+    // Another rotation would push the old key out early. A new key that
+    // leaks can still be changed.
+    refused(
+        &dir,
+        &["rotate", "aws"],
+        "new-secret-2",
+        "still keeps its last old key",
+    );
+    refused(&dir, &["rotate", "aws"], "x", "`stash edit aws --password`");
+    ok(&dir, &["edit", "aws", "--password"], "new-secret-2");
+    assert_eq!(ok(&dir, &["get", "aws"], ""), "new-secret-2");
     refused(
         &dir,
         &["rotate", "aws", "--revoked"],

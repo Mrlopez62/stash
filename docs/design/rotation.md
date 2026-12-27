@@ -60,7 +60,7 @@ When it is, run: stash rotate aws/key --revoked
 
 - **Replace Key…** in a secret's `…` menu opens a sheet with the same steps: revoke first if it leaked, a button for the key page, the known uses, and fields for the new value and visible fields. Then it says what still has the old key, and asks whether that's revoked.
 - **An unfinished rotation shows** as a mark on the item's row and a banner in the inspector: *"Old key not confirmed revoked. Replaced 22 December 2026."* It holds the old key, hidden, and the buttons **It's Revoked**, **Put Old Key Back**, and **Open Key Page**. The first two say what they do before doing it. Replace Key and Delete are off until it's finished.
-- **After you confirm,** the inspector shows the old key, hidden, with the date it will be deleted.
+- **After you confirm,** the inspector shows the old key, hidden, with the date it will be deleted. Replace Key is off until then.
 - **The core decides** which fields to ask about and which a rotation keeps, and sends both with the item.
 
 The iPhone app doesn't change, since secrets never go to the phone.
@@ -70,7 +70,7 @@ The iPhone app doesn't change, since secrets never go to the phone.
 1. **While the rotation is unfinished,** the old key is kept with no time limit. A timer could delete the only copy of a key that still works.
 2. **When you confirm it's revoked,** it's kept for 3 more days, in case you revoked the wrong key or confirmed by mistake. You can look it up, but `--undo` no longer works, so a revoked key can't go back into use by accident.
 3. **After the 3 days,** the next command or unlock deletes it. stash has nothing running while the vault is locked that could delete it on the hour.
-4. **Sooner than that,** another rotation of the item replaces it, and deleting the item deletes it.
+4. **Until then, the item can't be rotated again,** since that would push the old key out early. If the new key leaks in those 3 days, revoke it, then change the value with `stash edit <name> --password` or the app's editor. That doesn't keep the leaked key, and leaves the older one alone. Deleting or overwriting the item still deletes both, after asking.
 
 ## When stash asks for approval
 
@@ -101,7 +101,7 @@ The iPhone app doesn't change, since secrets never go to the phone.
 ## The rules
 
 1. **Everything is saved together.** The new key, its visible fields, and the kept old ones are saved in one transaction, and undone in one.
-2. **One unfinished rotation per item.** Starting another is refused until the first is confirmed or undone, so an old key that still works is never pushed out. To fix a mistyped new value, use `stash edit <name> --password`.
+2. **One unfinished rotation per item.** Starting another is refused until the first is confirmed or undone, and then until the old key's 3 days are up, so an old key is never pushed out. To fix a mistyped new value, use `stash edit <name> --password`.
 3. **The same value is refused.** Pasting the old key again isn't a rotation.
 4. **Deleting or overwriting waits.** `stash rm`, `stash add --force`, and Delete in the app are refused while a rotation is unfinished, and say how to finish it.
 5. **The list of uses never claims to be complete.** It covers approved requests in the audit log, under the item's current name. It misses your own `stash run` and `stash inject`, values you copied, and uses from before a rename.
@@ -177,7 +177,7 @@ The two are released together, so the app never shows an unfinished rotation it 
 - If anything fails before the save, the item is unchanged.
 - `--undo` restores the exact old value and visible fields, and is refused once the old key is confirmed revoked.
 - A confirmed old key is still there just before 3 days and gone after the first command or unlock from then on. An unconfirmed one is never deleted by time.
-- A second rotation, the same value, an empty value, `rm`, and `add --force` are each refused without changing anything during an unfinished rotation.
+- A second rotation, the same value, an empty value, `rm`, and `add --force` are each refused without changing anything during an unfinished rotation. A second rotation is also refused until a confirmed old key's 3 days are up.
 - In an unlocked session, each action in the approval table asks exactly as often as it says, with that wording. From a locked vault, no command asks twice.
 - An item with an unfinished rotation survives an ordinary edit, a rename, `stash passwd`, and `stash rekey`.
 - No prompt, error, or log line contains a secret value.

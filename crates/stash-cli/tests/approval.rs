@@ -333,9 +333,13 @@ fn changing_a_key_your_commands_use_asks_once_and_says_why() {
             (&["edit", "token", "--password"], "tok_4", &[EDIT]),
             (&["add", "token", "--force"], "tok_5", &[OVERWRITE]),
             (&["add", "new", "--force"], "x", &[]),
-            (&["rotate", "token"], "tok_6", &[ROTATE_PIPED]),
+            (
+                &["rotate", "new"],
+                "y",
+                &[&ROTATE_PIPED.replace("token", "new")],
+            ),
             // It changes no key in use.
-            (&["rotate", "token", "--revoked"], "", &[]),
+            (&["rotate", "new", "--revoked"], "", &[]),
         ],
     );
     // Without a session, the unlock's one prompt says the same.
@@ -425,6 +429,12 @@ fn what_cant_be_done_is_refused_before_asking() {
         &["edit", "token", "--username", "me"],
         "can't become a login",
     );
+
+    // Nor can one start while a confirmed old key is kept.
+    f.run("30", &["add", "done"], "a");
+    f.run("30", &["rotate", "done"], "b");
+    f.run("30", &["rotate", "done", "--revoked"], "");
+    refused(&["rotate", "done"], "still keeps its last old key");
 
     // Declining changes nothing.
     f.run("30", &["add", "spare"], "kept");

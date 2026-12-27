@@ -114,6 +114,16 @@ struct RotationInfo: Decodable, Equatable {
         keyPage.flatMap(URL.init(string:)).flatMap { $0.scheme?.lowercased() == "https" ? $0 : nil }
     }
 
+    /// Whether the key can be replaced now. Not while the last old one is
+    /// kept: that would push it out early.
+    var canReplace: Bool {
+        switch state {
+        case .none: true
+        case .unfinished: false
+        case .revoked: deleteAt.map { TimeInterval($0) <= Date().timeIntervalSince1970 } ?? true
+        }
+    }
+
     /// The day a revoked old key is deleted, here.
     var deletedOn: String? {
         deleteAt.map {

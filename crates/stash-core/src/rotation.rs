@@ -47,6 +47,25 @@ pub enum Rotation {
     Revoked { delete_at: Option<u64> },
 }
 
+impl Rotation {
+    /// An error if another rotation of `name` can't start at `now`, since it
+    /// would push out an old key that's still kept: one that may work, or
+    /// one confirmed revoked less than 3 days ago, maybe by mistake.
+    pub fn check_can_start(self, name: &str, now: u64) -> Result<()> {
+        match self {
+            Self::Unfinished => Err(Error::UnfinishedRotation(name.to_owned())),
+            Self::Revoked {
+                delete_at: Some(at),
+            } if now < at => Err(Error::OldKeyKept {
+                name: name.to_owned(),
+                until: date::format_utc(at),
+            }),
+            // Without a date it would never end.
+            Self::Revoked { .. } | Self::None => Ok(()),
+        }
+    }
+}
+
 /// Whether `label` names a field that only a rotation writes.
 pub(crate) fn owns(kind: Kind, label: &str) -> bool {
     let key = label_key(label);
@@ -112,7 +131,7 @@ impl Item {
     }
 
     /// Replace a secret's value, and any of its visible fields, keeping the
-    /// old ones. Refused while another rotation is unfinished.
+    /// old ones. Refused while the last old key is kept.
     pub(crate) fn rotate(
         &mut self,
         name: &str,
@@ -126,9 +145,7 @@ impl Item {
                 self.kind.with_article()
             )));
         }
-        if self.rotation() == Rotation::Unfinished {
-            return Err(Error::UnfinishedRotation(name.to_owned()));
-        }
+        self.rotation().check_can_start(name, now)?;
         if value.is_empty() {
             return Err(invalid("a secret needs a value"));
         }
@@ -389,11 +406,17 @@ mod tests {
     }
 
     #[test]
-    fn another_rotation_replaces_a_confirmed_old_key() {
+    fn another_rotation_waits_until_a_confirmed_old_key_is_due() {
         let mut item = Item::secret("a");
         item.rotate("k", "b", &[], NOW).unwrap();
         item.confirm_revoked("k", NOW).unwrap();
-        item.rotate("k", "c", &[], NOW).unwrap();
+        let kept = item.clone();
+        let due = NOW + KEEP_REVOKED;
+        let refused = why(item.rotate("k", "c", &[], due - 1));
+        assert!(refused.contains("2026-10-20T13:24:02Z"), "{refused}");
+        assert_eq!(item, kept);
+        // If nothing has deleted it since then, this does.
+        item.rotate("k", "c", &[], due).unwrap();
         assert_eq!(item.rotation(), Rotation::Unfinished);
         assert_eq!(value(&item, VALUE_BEFORE_ROTATION), Some("b"));
         assert_eq!(item.fields.len(), 3);
