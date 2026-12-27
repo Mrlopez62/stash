@@ -150,14 +150,13 @@ impl KeyHolders {
 mod tests {
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc;
 
     use tempfile::TempDir;
 
     use super::*;
-    use crate::touchid::tests::{fake_helper, fake_wrapped};
+    use crate::touchid::tests::{fake_helper, fake_wrapped, write_program};
     use stash_core::VaultKeys;
 
     const PASSWORD: &[u8] = b"password";
@@ -185,8 +184,7 @@ mod tests {
     /// A Touch ID helper that fails everything.
     fn broken_helper(dir: &TempDir) -> PathBuf {
         let path = dir.path().join("broken-touchid");
-        fs::write(&path, "#!/bin/sh\necho 'no Secure Enclave' >&2\nexit 1\n").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&path, "#!/bin/sh\necho 'no Secure Enclave' >&2\nexit 1\n");
         path
     }
 
