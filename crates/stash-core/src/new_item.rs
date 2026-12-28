@@ -11,7 +11,7 @@ use serde::Deserialize;
 use zeroize::Zeroize;
 
 use crate::field::{self, label_key};
-use crate::{Error, Field, Item, Kind, Result};
+use crate::{Error, Field, Item, Kind, Result, rotation};
 
 /// A new item as the apps send it: `{"kind": "login", "fields": [{"label":
 /// "username", "kind": "text", "value": "octocat"}], "notes": "…"}`.
@@ -64,6 +64,7 @@ pub(crate) fn check(item: &mut Item) -> Result<()> {
                 f.label
             )));
         }
+        rotation::check_not_owned(item, &f.label)?;
         field::check(item.kind, f)?;
     }
     item.check_secret()

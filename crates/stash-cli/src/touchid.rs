@@ -241,6 +241,23 @@ pub(crate) mod tests {
     const MAIN: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     const SENSITIVE: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
+    /// Write a script that can be run at once. A shell writes it, so this
+    /// process never has it open: another test starting a program just then
+    /// would pass the open file on, and Linux won't run a file that's open
+    /// for writing ("Text file busy").
+    pub(crate) fn write_program(path: &Path, script: &str) {
+        let mut shell = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = shell.stdin.take().unwrap();
+        stdin.write_all(script.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(shell.wait().unwrap().success());
+    }
+
     /// A stand-in for the Swift helper: unwraps any blob to fixed keys,
     /// wraps to `stash-touchid-v<version>:` plus the keys it was given, and
     /// logs each call.
@@ -259,8 +276,7 @@ pub(crate) mod tests {
             version = if hybrid { 2 } else { 1 },
             hybrid_code = if hybrid { 0 } else { 3 },
         );
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&path, &script);
         path
     }
 
@@ -281,7 +297,10 @@ pub(crate) mod tests {
     fn unlock_ok(helper: &Path, vault: &Path) -> VaultKeys {
         match unlock(helper, vault, "test") {
             Ok(keys) => keys,
-            Err(_) => panic!("unlock failed"),
+            Err(UnlockError::Cancelled) => panic!("unlock cancelled"),
+            Err(UnlockError::Unavailable(why) | UnlockError::Failed(why)) => {
+                panic!("unlock failed: {why}")
+            }
         }
     }
 
