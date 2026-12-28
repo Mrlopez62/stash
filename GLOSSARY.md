@@ -28,6 +28,14 @@ _Avoid_: Save, update
 An item being written in a form: a new one, or an edit in progress. It knows what stops it being saved. Each hidden field in a draft of an existing item is untouched, replaced, or removed, and only replaced and removed ones change.
 _Avoid_: Form state, editor model
 
+**Rotation**:
+Replacing a secret's value with a new key from its provider, and revoking the old key there. It's unfinished until the user confirms the old key is revoked, which stash can't check.
+_Avoid_: Refresh, renewal, "rotated" for a value that has only been replaced
+
+**Old key**:
+The value a rotation replaced, with any visible fields that changed with it. It's kept while the rotation is unfinished, and for three days after the user confirms it's revoked.
+_Avoid_: Previous password (a login's), backup, history
+
 **Hidden field**:
 A field whose value stays masked until someone asks to reveal it, such as a password or a 2FA secret. It can be in any kind of item.
 _Avoid_: Sensitive field, concealed field

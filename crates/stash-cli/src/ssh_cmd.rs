@@ -1,6 +1,7 @@
 //! `stash ssh`: SSH keys in the vault, the agent that serves them, and git
 //! commit signing with them.
 
+use std::cell::Cell;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -10,17 +11,47 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use stash_core::ssh::KeyPair;
-use stash_core::{Item, Kind, Vault};
+use stash_core::{Item, Kind, Replace, Vault};
 use zeroize::Zeroizing;
 
-use crate::ssh_agent;
+use crate::approval::Request;
+use crate::{items, rotate_cmd, ssh_agent};
 
 const LAUNCH_AGENT_LABEL: &str = "dev.stash.ssh-agent";
 
-pub fn generate(vault: &mut Vault, name: &str, comment: Option<&str>, force: bool) -> Result<()> {
-    check_can_add(vault, name, force)?;
+/// The request that adds an SSH key. It always asks, since it takes the
+/// sensitive key, so with `force` its prompt also says what that replaces.
+/// `replace` is set to what that approves replacing.
+pub fn adding<'a>(
+    add: String,
+    name: &'a str,
+    force: bool,
+    replace: &'a Cell<Replace>,
+) -> Request<'a> {
+    let purpose = if force {
+        rotate_cmd::overwrite_wording(&add)
+    } else {
+        add
+    };
+    Request::new(purpose.clone())
+        .sensitive(true)
+        .look(move |vault| {
+            if force {
+                replace.set(rotate_cmd::overwrites(vault, name)?);
+            }
+            items::check_can_add(vault, name, replace.get(), true)?;
+            Ok((replace.get() == Replace::Anything).then(|| purpose.clone()))
+        })
+}
+
+pub fn generate(
+    vault: &mut Vault,
+    name: &str,
+    comment: Option<&str>,
+    replace: Replace,
+) -> Result<()> {
     let pair = KeyPair::generate(comment.unwrap_or(name))?;
-    vault.add_item(name, &Item::ssh_key(&pair), force)?;
+    vault.add_item(name, &Item::ssh_key(&pair), replace)?;
     eprintln!("Saved SSH key {name} ({})", pair.fingerprint());
     eprintln!(
         "Add this public key to GitHub (Settings → SSH and GPG keys) or a server's authorized_keys:"
@@ -29,8 +60,7 @@ pub fn generate(vault: &mut Vault, name: &str, comment: Option<&str>, force: boo
     Ok(())
 }
 
-pub fn import(vault: &mut Vault, name: &str, file: &Path, force: bool) -> Result<()> {
-    check_can_add(vault, name, force)?;
+pub fn import(vault: &mut Vault, name: &str, file: &Path, replace: Replace) -> Result<()> {
     let text = Zeroizing::new(
         fs::read_to_string(file).with_context(|| format!("could not read {}", file.display()))?,
     );
@@ -44,23 +74,13 @@ pub fn import(vault: &mut Vault, name: &str, file: &Path, force: bool) -> Result
         }
         other => other?,
     };
-    vault.add_item(name, &Item::ssh_key(&pair), force)?;
+    vault.add_item(name, &Item::ssh_key(&pair), replace)?;
     eprintln!("Imported SSH key {name} ({})", pair.fingerprint());
     eprintln!(
         "The key is now in your vault. Once the stash agent works for you, you can delete {} \
          (keep a backup until then).",
         file.display()
     );
-    Ok(())
-}
-
-fn check_can_add(vault: &Vault, name: &str, force: bool) -> Result<()> {
-    if !force && vault.contains(name)? {
-        bail!("{name} already exists (use --force to overwrite)");
-    }
-    if !vault.is_current() {
-        return Err(vault.upgrade_error().into());
-    }
     Ok(())
 }
 

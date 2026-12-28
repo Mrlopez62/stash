@@ -65,6 +65,22 @@ pub enum Error {
     NotFound(String),
     #[error("a secret named `{0}` already exists (use --force to overwrite)")]
     AlreadyExists(String),
+    #[error(
+        "`{0}` has an unfinished rotation, and its old key may still work. First confirm it's revoked (`stash rotate {0} --revoked`) or put it back (`stash rotate {0} --undo`)"
+    )]
+    UnfinishedRotation(String),
+    #[error(
+        "`{name}` still keeps its last old key, until {until}, so it can't be rotated again before then. If its current key leaked, revoke that at the provider now, then set a new one with `stash edit {name} --password`, which doesn't keep the one it replaces"
+    )]
+    OldKeyKept { name: String, until: String },
+    #[error(
+        "`{0}` became a secret in the meantime, so nothing was changed. Run this again to approve replacing it"
+    )]
+    BecameSecret(String),
+    #[error(
+        "`{0}` changed in the meantime, so nothing was saved. Try again to approve changing it as it is now"
+    )]
+    ChangedMeanwhile(String),
     #[error("invalid secret name `{0}`: {1}")]
     InvalidName(String, &'static str),
     #[error("a vault already exists at {0}")]

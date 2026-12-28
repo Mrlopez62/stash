@@ -20,11 +20,13 @@ use std::path::{Path, PathBuf};
 
 use stash_core::Vault;
 
-use crate::{agent, audit, touchid, trust};
+use crate::{agent, audit, touchid, trust, unlock};
 
 /// After an unlock with the master password: if it upgraded the vault,
-/// say so, and bring sessions and Touch ID along.
-pub fn opened(path: &Path, vault: &Vault) {
+/// say so, and bring sessions and Touch ID along. Like any unlock, it also
+/// deletes the old keys that are due.
+pub fn opened(path: &Path, vault: &mut Vault) {
+    unlock::delete_due_old_keys(vault);
     // Most unlocks upgrade nothing: look nothing up for them.
     if let Some(backup) = vault.upgrade_backup() {
         KeyHolders::default().upgraded(path, vault, backup);
@@ -148,14 +150,13 @@ impl KeyHolders {
 mod tests {
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc;
 
     use tempfile::TempDir;
 
     use super::*;
-    use crate::touchid::tests::{fake_helper, fake_wrapped};
+    use crate::touchid::tests::{fake_helper, fake_wrapped, write_program};
     use stash_core::VaultKeys;
 
     const PASSWORD: &[u8] = b"password";
@@ -183,8 +184,7 @@ mod tests {
     /// A Touch ID helper that fails everything.
     fn broken_helper(dir: &TempDir) -> PathBuf {
         let path = dir.path().join("broken-touchid");
-        fs::write(&path, "#!/bin/sh\necho 'no Secure Enclave' >&2\nexit 1\n").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&path, "#!/bin/sh\necho 'no Secure Enclave' >&2\nexit 1\n");
         path
     }
 
@@ -317,9 +317,9 @@ mod tests {
 
     #[test]
     fn an_unlock_that_upgraded_nothing_changes_nothing() {
-        let s = Setup::new(|dir| fake_helper(dir, true));
+        let mut s = Setup::new(|dir| fake_helper(dir, true));
         let (touch_id, log) = (s.touch_id(), s.audit_log());
-        opened(&s.path, &s.vault);
+        opened(&s.path, &mut s.vault);
         assert_eq!(s.touch_id(), touch_id);
         assert_eq!(s.audit_log(), log);
         assert!(s.trusted_files_kept());
