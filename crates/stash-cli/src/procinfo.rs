@@ -451,11 +451,9 @@ mod tests {
 
     /// A stand-in AI agent: a shell script with the watched name.
     fn fake_agent(path: &std::path::Path) {
-        use std::os::unix::fs::PermissionsExt;
         // `read` waits on stdin without starting child processes (a loop
         // of `sleep` would fork copies of the shell, with the same name).
-        std::fs::write(path, "#!/bin/sh\nread x\n").unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::touchid::tests::write_program(path, "#!/bin/sh\nread x\n");
     }
 
     #[test]

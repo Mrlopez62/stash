@@ -81,6 +81,9 @@ struct ItemListTests {
         #expect(login.spoken == "work/aws, \(ItemKind.login.title), sam, aws.amazon.com, has 2FA, updated 2d ago")
         let bare = ItemSummary(name: "token", kind: .secret, username: nil, url: nil, hasOtp: false, updated: 0)
         #expect(bare.spoken == "token, \(ItemKind.secret.title)")
+        var rotating = bare
+        rotating.unfinishedRotation = "2026-12-19"
+        #expect(rotating.spoken == "token, old key not confirmed revoked, \(ItemKind.secret.title)")
     }
 
     @Test func anEmptyCategorySaysWhatIsMissing() {

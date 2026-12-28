@@ -22,7 +22,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::item::{BankDetails, CardDetails, FieldKind, Item, Kind};
-use crate::{Error, name, otp, site};
+use crate::{Error, name, otp, rotation, site};
 
 const OTP_LABEL: &str = "one-time password";
 
@@ -212,6 +212,10 @@ impl LoginParts {
                 if taken.is_none_or(|f| f.value != value.trim()) {
                     left_out.push(quoted(&name));
                 }
+                continue;
+            }
+            if !rotation::importable(item.kind, &label, value.trim()) {
+                left_out.push(quoted(&name));
                 continue;
             }
             let kind = if concealed {
@@ -1385,6 +1389,36 @@ mod tests {
         assert_eq!(import.entries[1].item.url(), Some("https://a.example"));
         let empty: Vec<bool> = import.skipped.iter().map(|s| s.empty).collect();
         assert_eq!(empty, [true, false]);
+    }
+
+    /// A made-up date in `old key revoked` would let the key's next
+    /// rotation look finished, and its old key be deleted.
+    #[test]
+    fn a_secret_cant_bring_what_only_a_rotation_writes() {
+        let data = r#"{"accounts": [{"vaults": [{"items": [
+            {"categoryUuid": "112", "overview": {"title": "Key"}, "details": {"sections": [{"fields": [
+              {"id": "credential", "title": "credential", "value": {"concealed": "tok"}},
+              {"id": "a", "title": "Old Key Revoked", "value": {"string": "2020-01-01T00:00:00Z"}},
+              {"id": "b", "title": "value before rotation", "value": {"concealed": "planted"}},
+              {"id": "c", "title": "key page", "value": {"string": "http://phish.example/keys"}},
+              {"id": "d", "title": "team", "value": {"string": "core"}}]}]}},
+            {"categoryUuid": "112", "overview": {"title": "Good"}, "details": {"sections": [{"fields": [
+              {"id": "credential", "title": "credential", "value": {"concealed": "tok"}},
+              {"id": "c", "title": "key page", "value": {"string": "https://example.com/keys"}}]}]}}
+          ]}]}]}"#;
+        let import = read(&pux(data)).unwrap();
+        assert_eq!(
+            left_out(&import),
+            ["“Old Key Revoked”, “value before rotation”, “key page”", ""]
+        );
+        let key = &import.entries[0].item;
+        assert_eq!(key.kind, Kind::Secret);
+        assert_eq!(key.rotation(), crate::rotation::Rotation::None);
+        assert_eq!(value(&import.entries[0], "team"), "core");
+        assert_eq!(
+            import.entries[1].item.key_page(),
+            Some("https://example.com/keys")
+        );
     }
 
     #[test]

@@ -7,14 +7,17 @@ import Foundation
 struct BackendError: LocalizedError {
     let code: Int
     let message: String
+    /// What the master password would approve, where the backend says so:
+    /// "edit k, replacing its current value without keeping it".
+    var approves: String? = nil
 
     var errorDescription: String? { message }
     var isLocked: Bool { code == -32001 }
     var isCancelled: Bool { code == -32004 }
     var isWrongPassword: Bool { code == -32003 }
     var needsPassphrase: Bool { code == -32007 }
-    /// A card, bank account, or SSH key needs the master password: Touch ID
-    /// isn't set up or can't be used. Resend the request with `password`.
+    /// A card, bank account, or SSH key, or a change to a secret's key, needs
+    /// the master password: Touch ID isn't set up or can't be used. Resend the request with `password`.
     var needsPassword: Bool { code == -32008 }
 }
 
@@ -42,13 +45,15 @@ protocol VaultBackend: AnyObject {
     func reveal(_ name: String, field: String, password: String?) async throws -> String
     func otp(_ name: String) async throws -> OTPCode
     func otpLink(_ name: String) async throws -> OTPLink
+    /// Where a secret was used, as far as the audit log knows.
+    func keyUses(_ name: String) async throws -> KeyUses
     /// A free name for a new item, by the core's naming rule.
     func suggestName(_ request: NameRequest) async throws -> String
     /// Create an item.
     func save(_ request: SaveRequest, password: String?) async throws
     /// Change an existing one.
     func edit(_ request: EditRequest, password: String?) async throws
-    func delete(_ name: String) async throws
+    func delete(_ name: String, password: String?) async throws
     /// What's wrong with the logins' passwords. Says nothing about breaches
     /// unless asked to.
     func findings(breaches: Bool) async throws -> [PasswordFinding]
@@ -156,7 +161,8 @@ final class RPCBackend: VaultBackend, @unchecked Sendable {
         if let error = message["error"] as? [String: Any] {
             continuation.resume(throwing: BackendError(
                 code: error["code"] as? Int ?? -32000,
-                message: error["message"] as? String ?? "Unknown error"))
+                message: error["message"] as? String ?? "Unknown error",
+                approves: (error["data"] as? [String: Any])?["approves"] as? String))
         } else {
             let result = message["result"] ?? [:]
             let data = (try? JSONSerialization.data(withJSONObject: result, options: [.fragmentsAllowed])) ?? Data()
@@ -214,6 +220,7 @@ final class RPCBackend: VaultBackend, @unchecked Sendable {
     }
     func otp(_ name: String) async throws -> OTPCode { try await call("otp", ["name": name], as: OTPCode.self) }
     func otpLink(_ name: String) async throws -> OTPLink { try await call("otp_uri", ["name": name], as: OTPLink.self) }
+    func keyUses(_ name: String) async throws -> KeyUses { try await call("key_uses", ["name": name], as: KeyUses.self) }
     func suggestName(_ request: NameRequest) async throws -> String {
         struct Wrapper: Decodable { let name: String }
         return try await call("suggest_name", request.params, as: Wrapper.self).name
@@ -230,7 +237,9 @@ final class RPCBackend: VaultBackend, @unchecked Sendable {
     func importItems(path: String, indices: [Int], names: [String], password: String?) async throws -> ImportResult {
         try await call("import", approved(["path": path, "indices": indices, "names": names], password), as: ImportResult.self)
     }
-    func delete(_ name: String) async throws { _ = try await call("delete", ["name": name]) }
+    func delete(_ name: String, password: String?) async throws {
+        _ = try await call("delete", approved(["name": name], password))
+    }
     func findings(breaches: Bool) async throws -> [PasswordFinding] {
         struct Wrapper: Decodable { let findings: [PasswordFinding] }
         return try await call("findings", ["breaches": breaches], as: Wrapper.self).findings

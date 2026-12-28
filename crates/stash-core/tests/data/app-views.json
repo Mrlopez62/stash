@@ -14,8 +14,51 @@
       "kind": "secret",
       "name": "api/blob",
       "password_history": [],
+      "rotation": null,
       "subtitle": null,
       "updated": 0
+    },
+    {
+      "binary": false,
+      "card": null,
+      "created": 1700000000,
+      "fields": [
+        {
+          "kind": "concealed",
+          "label": "value"
+        },
+        {
+          "kind": "url",
+          "label": "key page",
+          "value": "https://example.com/keys"
+        },
+        {
+          "kind": "concealed",
+          "label": "value before rotation"
+        },
+        {
+          "kind": "text",
+          "label": "replaced on",
+          "value": "2023-11-14"
+        }
+      ],
+      "has_notes": false,
+      "kind": "secret",
+      "name": "api/rotating",
+      "password_history": [],
+      "rotation": {
+        "asks": [],
+        "delete_at": null,
+        "keeps": [
+          "value before rotation",
+          "replaced on"
+        ],
+        "key_page": "https://example.com/keys",
+        "replaced_on": "2023-11-14",
+        "state": "unfinished"
+      },
+      "subtitle": null,
+      "updated": 1700000000
     },
     {
       "binary": false,
@@ -31,6 +74,14 @@
       "kind": "secret",
       "name": "api/token",
       "password_history": [],
+      "rotation": {
+        "asks": [],
+        "delete_at": null,
+        "keeps": [],
+        "key_page": null,
+        "replaced_on": null,
+        "state": "none"
+      },
       "subtitle": null,
       "updated": 0
     },
@@ -64,6 +115,7 @@
       "kind": "bank",
       "name": "banks/chase",
       "password_history": [],
+      "rotation": null,
       "subtitle": "Chase · Checking •••• 6789",
       "updated": 1700000000
     },
@@ -104,6 +156,7 @@
       "kind": "card",
       "name": "cards/visa",
       "password_history": [],
+      "rotation": null,
       "subtitle": "Visa •••• 4242 · 08/27",
       "updated": 1700000000
     },
@@ -135,6 +188,7 @@
       "kind": "login",
       "name": "logins/github",
       "password_history": [],
+      "rotation": null,
       "subtitle": null,
       "updated": 1700000000
     },
@@ -147,6 +201,7 @@
       "kind": "note",
       "name": "notes/wifi",
       "password_history": [],
+      "rotation": null,
       "subtitle": null,
       "updated": 1700000000
     },
@@ -174,6 +229,7 @@
       "kind": "ssh",
       "name": "ssh/laptop",
       "password_history": [],
+      "rotation": null,
       "subtitle": "Ed25519 · SHA256:INR0yPSk0yuh…",
       "updated": 1700000000
     }
@@ -184,6 +240,7 @@
       "kind": "secret",
       "name": "api/blob",
       "subtitle": null,
+      "unfinished_rotation": null,
       "updated": 0,
       "url": null,
       "username": null
@@ -191,8 +248,19 @@
     {
       "has_otp": false,
       "kind": "secret",
+      "name": "api/rotating",
+      "subtitle": null,
+      "unfinished_rotation": "2023-11-14",
+      "updated": 1700000000,
+      "url": "https://example.com/keys",
+      "username": null
+    },
+    {
+      "has_otp": false,
+      "kind": "secret",
       "name": "api/token",
       "subtitle": null,
+      "unfinished_rotation": null,
       "updated": 0,
       "url": null,
       "username": null
@@ -202,6 +270,7 @@
       "kind": "bank",
       "name": "banks/chase",
       "subtitle": "Chase · Checking •••• 6789",
+      "unfinished_rotation": null,
       "updated": 1700000000,
       "url": null,
       "username": null
@@ -211,6 +280,7 @@
       "kind": "card",
       "name": "cards/visa",
       "subtitle": "Visa •••• 4242 · 08/27",
+      "unfinished_rotation": null,
       "updated": 1700000000,
       "url": null,
       "username": null
@@ -220,6 +290,7 @@
       "kind": "login",
       "name": "logins/github",
       "subtitle": null,
+      "unfinished_rotation": null,
       "updated": 1700000000,
       "url": "https://github.com",
       "username": "samus@example.com"
@@ -229,6 +300,7 @@
       "kind": "note",
       "name": "notes/wifi",
       "subtitle": null,
+      "unfinished_rotation": null,
       "updated": 1700000000,
       "url": null,
       "username": null
@@ -238,6 +310,7 @@
       "kind": "ssh",
       "name": "ssh/laptop",
       "subtitle": "Ed25519 · SHA256:INR0yPSk0yuh…",
+      "unfinished_rotation": null,
       "updated": 1700000000,
       "url": null,
       "username": null
